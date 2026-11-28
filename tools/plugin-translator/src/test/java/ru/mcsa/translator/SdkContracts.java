@@ -1,11 +1,21 @@
 package ru.mcsa.translator;
 import org.bukkit.NamespacedKey;
+import org.bukkit.attribute.Attribute;
 import net.kyori.adventure.text.*;
 import net.kyori.adventure.text.format.*;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import ru.mcsa.bukkit.Text;
 public final class SdkContracts {
  private static int checks;private static void check(boolean value){checks++;if(!value)throw new AssertionError("check "+checks);}
+ @SuppressWarnings("deprecation")
+ private static void checkLegacyAttributes(){
+  check(Attribute.GENERIC_MAX_HEALTH==Attribute.MAX_HEALTH);
+  check(Attribute.GENERIC_SCALE==Attribute.SCALE);
+  check(Attribute.PLAYER_BLOCK_INTERACTION_RANGE==Attribute.BLOCK_INTERACTION_RANGE);
+  check(Attribute.PLAYER_ENTITY_INTERACTION_RANGE==Attribute.ENTITY_INTERACTION_RANGE);
+  Attribute[] attributes=Attribute.values();
+  check(java.util.Arrays.stream(attributes).map(Attribute::getKey).distinct().count()==attributes.length);
+ }
  @SuppressWarnings("deprecation")
  private static void checkLegacyDurability(org.bukkit.inventory.ItemStack original, NamespacedKey marker){
   int[] writes={0};
@@ -28,6 +38,7 @@ public final class SdkContracts {
  private static java.util.List<String> styledRuns(Component component){java.util.List<String> out=new java.util.ArrayList<>();styledRuns(ru.mcsa.bukkit.Yaml.parse(Text.json(component)),new java.util.HashMap<>(),out);return out;}
  private static void styledRuns(java.util.Map<?,?> node,java.util.Map<String,Object> parent,java.util.List<String> out){java.util.Map<String,Object> style=new java.util.HashMap<>(parent);for(String key:java.util.List.of("color","bold","italic"))if(node.containsKey(key))style.put(key,node.get(key));Object text=node.get("text");if(text!=null&&!text.equals(""))out.add(text+"|"+style.get("color")+"|"+style.get("bold")+"|"+style.get("italic"));Object children=node.get("extra");if(children instanceof java.util.List)for(Object child:(java.util.List<?>)children)styledRuns((java.util.Map<?,?>)child,style,out);}
  public static void main(String[] args){
+  checkLegacyAttributes();
   check(org.bukkit.Material.matchMaterial(null)==null);check(org.bukkit.Material.matchMaterial("not_a_material")==null);check(org.bukkit.Material.matchMaterial("minecraft:nEtHeRrAcK")==org.bukkit.Material.NETHERRACK);check(org.bukkit.Material.matchMaterial("STONE")==org.bukkit.Material.STONE);
   check(NamespacedKey.minecraft("a/b").toString().equals("minecraft:a/b"));
   check(NamespacedKey.fromString("STONE")==null);

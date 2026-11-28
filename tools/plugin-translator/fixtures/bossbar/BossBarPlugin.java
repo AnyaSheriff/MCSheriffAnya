@@ -10,6 +10,8 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Particle;
 import org.bukkit.Sound;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.boss.*;
 import org.bukkit.command.*;
 import org.bukkit.entity.Player;
@@ -93,6 +95,21 @@ public final class BossBarPlugin extends JavaPlugin implements Listener {
   player.playerListName(Component.text("TabAlias"));
   player.sendPlayerListHeaderAndFooter(Component.text("TabHead").append(Component.newline()).append(Component.text("LineTwo")), Component.text("TabFoot"));
  }
+ private static void checkLegacyAttribute(Player player, Attribute legacy, Attribute current, double delta) {
+  AttributeInstance fromLegacy = player.getAttribute(legacy);
+  AttributeInstance fromCurrent = player.getAttribute(current);
+  double original = fromCurrent.getBaseValue();
+  check(fromLegacy.getBaseValue() == original);
+  fromLegacy.setBaseValue(original + delta);
+  check(fromCurrent.getBaseValue() == original + delta);
+ }
+ @SuppressWarnings("deprecation")
+ private static void changeRaceAttributes(Player player, double direction) {
+  checkLegacyAttribute(player, Attribute.GENERIC_MAX_HEALTH, Attribute.MAX_HEALTH, 4 * direction);
+  checkLegacyAttribute(player, Attribute.GENERIC_SCALE, Attribute.SCALE, 0.25 * direction);
+  checkLegacyAttribute(player, Attribute.PLAYER_BLOCK_INTERACTION_RANGE, Attribute.BLOCK_INTERACTION_RANGE, direction);
+  checkLegacyAttribute(player, Attribute.PLAYER_ENTITY_INTERACTION_RANGE, Attribute.ENTITY_INTERACTION_RANGE, direction);
+ }
  @SuppressWarnings("deprecation")
  private static void checkRacePresentation(Player player) {
   check(player.hasPotionEffect(PotionEffectType.SPEED) && !player.hasPotionEffect(PotionEffectType.POISON));
@@ -115,6 +132,7 @@ public final class BossBarPlugin extends JavaPlugin implements Listener {
   check(equipped.hasItemMeta() && equipped.getItemMeta().isUnbreakable());
   equipped.setDurability((short)0);
   check(inventory.getItemInMainHand().getDurability() == 0);
+  changeRaceAttributes(player, 1);
   check(inventory.getArmorContents()[1].getType() == Material.IRON_LEGGINGS);
   inventory.setLeggings(null);
   check(inventory.getArmorContents()[1] == null);
@@ -205,6 +223,7 @@ public final class BossBarPlugin extends JavaPlugin implements Listener {
   }
   switch (args[0]) {
    case "race-presentation": checkRacePresentation(player); sender.sendMessage("Race presentation checked"); return true;
+   case "race-attributes-reset": changeRaceAttributes(player, -1); sender.sendMessage("Race attributes restored"); return true;
    case "board-main": setMainBoard(player); sender.sendMessage("Board main"); return true;
    case "board-private": setPrivateBoard(player); sender.sendMessage("Board private"); return true;
    case "board-clear": clearMainBoard(player); sender.sendMessage("Board cleared"); return true;
