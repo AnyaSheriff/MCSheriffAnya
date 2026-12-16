@@ -172,8 +172,8 @@ def project_record(record,decoder,scenario,data,output,sounds,warnings=None):
                 if e['name']=='sync_entity_position' and value.get('positionType')=='stepped':
                     steps=value.pop('steps')
                     if len(steps)!=1:raise ValueError('multi-step sync_entity_position not yet projected')
-                    # Поля старого Sync из единственного шага; исходный payload
-                    # со смещением интерполяции остаётся в сырой записи.
+                    # Вместе с координатами сохраняем tickOffset. При контакте
+                    # с землёй один и тот же сдвиг занимает от 1 до 3 тактов.
                     value.update(steps[0])
                 packets.append({'client':i,'at':e['at'],'name':e['name'],'value':value})
             except Exception as error:errors.append({'client':i,'name':e['name'],'error':repr(error)})

@@ -312,7 +312,9 @@ for (const name of ['entity_teleport', 'sync_entity_position']) {
     if (!padCarts.has(p.entityId)) return;
     cartAt.set(p.entityId, { x: p.x, y: p.y, z: p.z });
     if (!inPad(p)) return;
-    note('cart', { ent: entKind.get(p.entityId), what: name === 'entity_teleport' ? 'tp' : 'sync', id: p.entityId, at: rel(p).map(round3), v: [p.dx, p.dy, p.dz].map(round3), yaw: round3(p.yaw), pitch: round3(p.pitch), ground: p.onGround });
+    note('cart', { ent: entKind.get(p.entityId), what: name === 'entity_teleport' ? 'tp' : 'sync', id: p.entityId,
+      at: rel(p).map(round3), v: [p.dx, p.dy, p.dz].map(round3), tickOffset: p.tickOffset,
+      yaw: round3(p.yaw), pitch: round3(p.pitch), ground: p.onGround });
   });
 }
 // Взрыв приходит своим пакетом: звук и вспышка — в нём же. Число блоков

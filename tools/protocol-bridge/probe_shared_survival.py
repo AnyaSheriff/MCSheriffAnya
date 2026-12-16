@@ -296,9 +296,9 @@ class Session:
 
     def test(self, name):
         self.phase(name)
-        if name in ('apple-early', 'apple-hud', 'effects', 'respawn', 'mob-steps'):
-            if name == 'mob-steps':
-                run_fall(self)
+        if name in ('apple-early', 'apple-hud', 'effects', 'respawn', 'mob-steps', 'mob-landings'):
+            if name in ('mob-steps', 'mob-landings'):
+                run_fall(self, matrix=name == 'mob-landings')
             elif name == 'respawn':
                 run_respawn(self)
             elif name == 'effects':
@@ -409,6 +409,8 @@ def run(args):
             'сценарии AppleSkin предназначены для пары клиентов на проверяемом ядре')
     require('apple-early' not in cases or cases == ['apple-early'],
             'раннюю регистрацию нужно проверять отдельно на чистом входе')
+    require('mob-landings' not in cases or cases == ['mob-landings'],
+            'падение с разных высот проверяется отдельно с двумя наблюдателями')
     if any(case in ('race-demo', 'race-absent') for case in cases):
         require(not original and len(cases) == 1, 'меню проверяется отдельно на чистом сервере ядра')
     if 'pat' in cases:
@@ -528,7 +530,8 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--version', type=int, required=True, choices=(774, 777))
     parser.add_argument('--port', type=int, required=True)
-    parser.add_argument('--cases', nargs='+', choices=(*CASES, 'apple-hud', 'apple-early', 'race-demo', 'race-absent', 'pat', 'mob-steps'))
+    parser.add_argument('--cases', nargs='+', choices=(*CASES, 'apple-hud', 'apple-early', 'race-demo',
+                                                        'race-absent', 'pat', 'mob-steps', 'mob-landings'))
     parser.add_argument('--keepalive', action='store_true')
     parser.add_argument('--check-appearances', action='store_true', help='сверить внешний вид мобов по версиям при входе')
     parser.add_argument('--debug-server', action='store_true', help='подробный лог локального ядра')

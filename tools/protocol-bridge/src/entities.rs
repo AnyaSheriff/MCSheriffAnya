@@ -47,7 +47,7 @@ impl Tracker {
     pub fn translate_packets<'a>(&mut self,from:JavaVersion,to:JavaVersion,body:&'a [u8],context:wire::Context)->Result<Vec<Cow<'a,[u8]>>,wire::Error>{
         supported_payload(from, to)?;
         if from==JavaVersion::V26_1_2 && to==JavaVersion::V26_3 && body.first()==Some(&0x23){
-            let mut packets=crate::entity_sync::upgrade(body)?;
+            let mut packets=crate::entity_sync::upgrade(body,context.entity_step_ticks)?;
             let mut motion=Cursor::new(&packets[1]);motion.uint()?;
             let entity=motion.uint()?;let speed=motion.rest.to_vec();
             // Абсолютная позиция775 несла скорость сама. Если отдельная

@@ -348,7 +348,7 @@ python3 tools/blackbox/record777.py --data /path/to/candidate-json \
   --jar /path/to/server.jar --binary target/release/mcsheriffanya \
   --output tools/blackbox/reports/mob-tracking-777 --isolate-vitals \
   mob-first-attributes-777 mob-early-changes-777 mob-effect-visibility-777 \
-  mob-final-movement-777 mob-final-fall-777 mob-timed-fall-777
+  mob-final-movement-777 mob-final-fall-777 mob-timed-fall-777 mob-landing-777
 python3 tools/blackbox/analyze777.py tools/blackbox/reports/mob-tracking-777 \
   --protocol /path/to/candidate-json/protocol.json
 ```
@@ -362,6 +362,12 @@ python3 tools/blackbox/analyze777.py tools/blackbox/reports/mob-tracking-777 \
 В шестом корова и свинья падают рядом. Свечение коровы меняется во время
 падения. Сверяем `tickOffset` каждого шага. Если координаты совпали, а длина
 шага в тактах различается или потеряна, сравнение покажет расхождение.
+В седьмом сценарии телята падают с высоты 30, 32, 33 и 32,026 блока.
+В абсолютной позиции `sync_entity_position` сравниваем координаты и время
+шага. На дробной высоте проверяем также, как округление сопротивления
+воздуха влияет на два соседних сдвига в полёте.
+Контакт с землёй на разных высотах можно повторить с двумя клиентами
+в [сценарии mob-landings](../protocol-bridge/observations-shared-survival.md#приземление-мобов).
 
 `--core-debug` сохраняет подробную причину ошибки протокола в частном логе.
 Lookup звуков777 снимается обычными consumable.sound для всех прежних имён.

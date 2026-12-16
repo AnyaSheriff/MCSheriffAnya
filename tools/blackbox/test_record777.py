@@ -468,6 +468,13 @@ class HarnessTests(unittest.TestCase):
             'packet_rel_entity_move': packet(entityId='varint', move='entityDelta'),
             'packet_entity_move_look': packet(entityId='varint', move='entityDelta', yaw='i8', pitch='i8'),
         }
+        position_type = ['mapper', dict(type='varint', mappings={'0': 'linear', '1': 'stepped'})]
+        step = packet(x='f64', y='f64', z='f64', tickOffset='varint')
+        fields = dict(linear=packet(x='f64', y='f64', z='f64'),
+                      stepped=packet(steps=['array', dict(countType='varint', type=step)]))
+        sync = packet(entityId='varint', positionType=position_type, yaw='f32', pitch='f32', onGround='bool')
+        sync[1].insert(2, dict(anon=True, type=['switch', dict(compareTo='positionType', fields=fields)]))
+        packets['packet_sync_entity_position'] = sync
         decoder = Decoder({'types': {}, 'play': {'toClient': {'types': packets}, 'toServer': {'types': {}}}})
         tools = Path(__file__).parent
         scenario = json.loads((tools/'scenarios/mob-timed-fall-777.json').read_text())
@@ -476,20 +483,26 @@ class HarnessTests(unittest.TestCase):
             for name in ('items', 'blocks'):
                 (data/f'{name}.json').write_text('[]')
             (data/'entities.json').write_text('[{"id": 30, "name": "cow"}]')
-            def project(ticks, label='sample'):
+            def project(ticks, label='sample', landing=2):
                 flags = bytes([0] if ticks is None else [2, ticks])
                 delta = bytes([42]) + flags + struct.pack('>hhh', 0, -957, 0)
+                point = struct.pack('>ddd', 101.5, -59., 101.5)
+                contact = b'\0' + point if landing is None else b'\1\1' + point + bytes([landing])
                 events = [
                     dict(at=.01, name='spawn_entity', hex=struct.pack('>BBddd', 42, 30, 101.5, -27., 101.5).hex()),
                     dict(at=.15, name='rel_entity_move', hex=delta.hex()),
                     dict(at=.3, name='entity_move_look', hex=(delta + bytes([64, 224])).hex()),
+                    dict(at=.4, name='sync_entity_position', hex=(bytes([42])+contact+struct.pack('>ffB', 90., 0., 1)).hex()),
                 ]
                 record = dict(protocol=777, origin=[100, -59, 100], initial=[{'entity': 1}],
                               clients=[dict(events=events)], start=0,
                               sent=[dict(at=0, tick=0, action=scenario['actions'][0])])
                 path = data/f'{label}-{ticks}.json'
                 self.assertEqual(project_record(record, decoder, scenario, data, path, {}), [])
-                moves = [e for e in json.loads(path.read_text())['events'] if e.get('what') == 'move']
+                events = json.loads(path.read_text())['events']
+                moves = [e for e in events if e.get('what') == 'move']
+                touch, = [e for e in events if e.get('what') == 'sync']
+                self.assertEqual((touch.get('tickOffset'), touch['at'], touch['ground']), (landing, [1.5, 0, 1.5], True))
                 self.assertEqual([(e.get('tickOffset'), e['d']) for e in moves], [(ticks, [0, -957, 0])]*2)
                 self.assertEqual((moves[-1]['yaw'], moves[-1]['pitch']), (64, -32))
                 return path
@@ -499,6 +512,13 @@ class HarnessTests(unittest.TestCase):
                                         text=True, capture_output=True, check=False)
                 difference = 0 if ticks == 3 else 2
                 self.assertEqual(result.returncode, int(difference != 0), result.stderr)
+                self.assertIn(f'Нет у нас: {difference}. Лишнее у нас: {difference}.', result.stdout, result.stderr)
+            for landing in (None, 0, 1, 2, 3):
+                result = subprocess.run(['node', tools/'compare.js', scenario['name'], '--files',
+                                         reference, project(3, 'landing', landing)],
+                                        text=True, capture_output=True, check=False)
+                difference = int(landing != 2)
+                self.assertEqual(result.returncode, difference, result.stderr)
                 self.assertIn(f'Нет у нас: {difference}. Лишнее у нас: {difference}.', result.stdout, result.stderr)
 
     def test_jukebox_projection_uses_the_advertised_song_name(self):

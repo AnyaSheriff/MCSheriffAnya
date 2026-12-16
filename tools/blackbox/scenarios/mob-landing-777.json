@@ -1,0 +1,29 @@
+{
+  "name": "mob-landing-777",
+  "pad_up": 36,
+  "about": "Сверить интервалы в один, два и три такта при контакте с камнем. Дробная начальная высота проверяет округление сопротивления воздуха.",
+  "blocks": [],
+  "setup": [
+    "difficulty normal",
+    "gamemode spectator $(bot)",
+    "fill $(-4,-1,-4) $(6,-1,6) stone",
+    "fill $(-4,0,-4) $(6,36,6) air",
+    "tp $(bot) $(3.5,0,3.5) 180 0"
+  ],
+  "actions": [
+    {"after": 1, "cmd": "summon cow $(-1.5,30,1.5) {Silent:1b,Age:-24000}"},
+    {"after": 2, "cmd": "summon cow $(1.5,32,1.5) {Silent:1b,Age:-24000}"},
+    {"after": 3, "cmd": "summon cow $(4.5,33,1.5) {Silent:1b,Age:-24000}"},
+    {"after": 4, "cmd": "summon cow $(-1.5,32.026,-1.5) {Silent:1b,Age:-24000}"}
+  ],
+  "record_ticks": 43,
+  "cleanup": [
+    "kill @e[type=cow,distance=..48]",
+    "gamemode creative $(bot)",
+    "fill $(-4,-1,-4) $(6,0,6) air",
+    "difficulty peaceful"
+  ],
+  "track_self": true,
+  "track_mobs": true,
+  "exclusive": true
+}

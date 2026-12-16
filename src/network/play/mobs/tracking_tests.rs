@@ -17,6 +17,7 @@ fn wire(version: JavaVersion, id: i32) -> i32 {
         ENTITY_EVENT => (0x22, 0x22),
         ENTITY_POSITION => (0x33, 0x36),
         ENTITY_POSITION_AND_ROTATION => (0x34, 0x37),
+        TELEPORT_ENTITY => (0x23, 0x23),
         REMOVE_ENTITIES => (0x4b, 0x4e),
         SET_ENTITY_DATA => (0x61, 0x65),
         0x65 => (0x63, 0x67),
@@ -182,6 +183,59 @@ async fn motion_time_counts_tracking_ticks_even_without_a_packet_and_keeps_angle
             if version == JavaVersion::V1_21_11 { expected.push(1); }
             let kind = if tick == 4 { ENTITY_POSITION_AND_ROTATION } else { ENTITY_POSITION };
             assert_eq!(moves, [(wire(version, kind), expected)], "{version:?} {tick}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn landing_is_timed_once_but_an_explicit_teleport_is_linear() {
+    let vertical = -crate::mob::GRAVITY * crate::mob::VERTICAL_DRAG;
+    assert_eq!(vertical, -0.0784000015258789);
+    for version in [JavaVersion::V26_3, JavaVersion::V1_21_11] {
+        for (elapsed, teleport) in [(1u8, false), (2, false), (3, false), (2, true)] {
+            let (shared, mut player, mut out) = setup(version);
+            let mut cow = Mob::new(42, Kind::Cow, (1.5, 65.0, 2.5));
+            cow.on_ground = false;
+            {
+                let mut items = shared.items_in(player.dimension).lock().unwrap();
+                items.add_mob(cow);
+                items.snapshot_mobs();
+            }
+            send_mob_ticks(&mut out, &shared, &mut player).await.unwrap();
+            let prefix = out.queued().len();
+            {
+                let mut items = shared.items_in(player.dimension).lock().unwrap();
+                let mob = &mut items.mobs_mut()[0];
+                mob.ticks = u64::from(elapsed);
+                if elapsed < 3 { mob.vitals.health -= 1.0; }
+                mob.y = 64.0;
+                mob.vy = vertical;
+                mob.on_ground = true;
+                mob.yaw = 45.0;
+                mob.pitch = -15.0;
+                mob.teleports += u32::from(teleport);
+                items.snapshot_mobs();
+            }
+            send_mob_ticks(&mut out, &shared, &mut player).await.unwrap();
+            let rows = packets(&out.queued()[prefix..]).await;
+            let positions: Vec<_> = rows.iter().filter(|(id, _)| *id == wire(version, TELEPORT_ENTITY)).collect();
+            let speeds: Vec<_> = rows.iter().filter(|(id, _)| *id == wire(version, 0x65)).collect();
+            assert_eq!(speeds.len(), 1);
+            assert_eq!(positions.len(), 1);
+            let mut expected = vec![42];
+            if version == JavaVersion::V26_3 {
+                if teleport { expected.push(0); } else { expected.extend([1, 1]); }
+            }
+            for value in [1.5_f64, 64.0, 2.5] { expected.extend(value.to_be_bytes()); }
+            if version == JavaVersion::V1_21_11 {
+                for value in [0.0, vertical, 0.0] { expected.extend(value.to_be_bytes()); }
+            } else if !teleport {
+                expected.push(elapsed);
+            }
+            expected.extend(45f32.to_be_bytes());
+            expected.extend((-15f32).to_be_bytes());
+            expected.push(1);
+            assert_eq!(positions[0].1, expected, "{version:?} {elapsed} {teleport}");
         }
     }
 }

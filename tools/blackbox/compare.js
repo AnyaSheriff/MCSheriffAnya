@@ -114,7 +114,7 @@ const describeCart = (e) => {
     case 'rot': return `${who} поворот ${e.yaw}/${e.pitch}${ground}`;
     case 'vel': return `${who} скорость ${e.v.join(',')}`;
     case 'tp': return `${who} перенос (${e.at.join(',')}) скорость ${e.v.join(',')}${ground}`;
-    case 'sync': return `${who} сверка (${e.at.join(',')}) скорость ${e.v.join(',')} поворот ${e.yaw}/${e.pitch}${ground}`;
+    case 'sync': return `${who} сверка (${e.at.join(',')}) скорость ${e.v.join(',')} поворот ${e.yaw}/${e.pitch}${ground}${interval}`;
     case 'gone': return e.ent ? `${e.ent} убран` : 'вагонетка убрана';
     case 'status': return `${who} событие ${e.status}`;
     case 'text': return `${who} ${e.text}`;

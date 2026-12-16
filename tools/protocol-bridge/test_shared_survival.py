@@ -11,7 +11,7 @@ from probe_gameplay import packed, string
 from shared_appearances import Appearances, REFERENCE, check_registry
 from shared_effects import effect_rows
 from shared_hud import EXH, REGEN, SAT, hud_update
-from shared_motion import check_fall, movement, run_fall
+from shared_motion import check_fall, check_ground, movement, run_fall
 from shared_pats import ACK, EVENT, REQUEST, pat_frame
 from shared_pickups import _collects
 from shared_races import REGISTER, SELECT, STATE, race_frame
@@ -28,11 +28,16 @@ def row(name, payload, peer='Alice'):
 class SharedMotion(unittest.TestCase):
     @staticmethod
     def falling(version, entity=42):
-        records = [dict(name='spawn_entity', entity=entity, position=[1.5, 132., 2.5])]
-        for i, dy in enumerate((0, -957, -3733, -6347, -8806, -11121, -13300, -15350)):
+        records = [dict(name='spawn_entity', entity=entity, entity_type=30, position=[1.5, 132., 2.5])]
+        for i, dy in enumerate((0, -957, -3733, -6347, -8806, -11121, -13300, -15350, -17280, -19097, -20806)):
             delta = struct.pack('>hhh', 0, dy, 0)
             data = delta + b'\0' if version == 774 else (b'\2\3' if i else b'\0') + delta
             records.append(dict(name='rel_entity_move', entity=entity, movement_hex=data.hex()))
+        xyz = struct.pack('>ddd', 1.5, 100., 2.5)
+        sync = (b'\1\1' + xyz + b'\2' if version == 777 else
+                xyz + bytes.fromhex('0000000000000000 bfb41205c28f5c29 0000000000000000'))
+        records.append(dict(name='sync_entity_position', entity=entity,
+                            movement_hex=(sync + bytes(8) + b'\1').hex()))
         return records
 
     def test_move_look_has_version_specific_ground_and_timing(self):
@@ -54,11 +59,33 @@ class SharedMotion(unittest.TestCase):
             rows = self.falling(version)
             other = dict(rows[2], entity=13)
             self.assertEqual(check_fall(peer, [rows[1], *rows[:2], other, *rows[2:]]),
-                             (42, rows[1:]))
+                             (42, rows[1:-1]))
             for bad in (rows[1:], [rows[0], *rows], rows[:-1], [*rows[:2], other, *rows[3:]],
+                        [dict(rows[0], entity_type=29), *rows[1:]],
                         [*rows[:2], rows[3], rows[2], *rows[4:]]):
                 with self.subTest(version=version, rows=bad), self.assertRaises(ValueError):
                     check_fall(peer, bad)
+
+    def test_ground_checks_timing_ground_flag_speed_and_exactly_one_step(self):
+        for version in (774, 777):
+            peer = SimpleNamespace(name='Alice', version=version)
+            rows = self.falling(version)
+            sync = rows[-1]
+            body = bytes.fromhex(sync['movement_hex'])
+            malformed = [body[:-1], body[:-1]+b'\0', body+b'\0',
+                         body[:-9]+struct.pack('>ffB', float('nan'), 0., 1)]
+            if version == 777:
+                malformed.extend([b'\0'+body[2:26]+body[-9:], b'\1\2'+body[2:],
+                                  body[:26]+b'\3'+body[-9:]])
+            else:
+                malformed.append(body[:32]+struct.pack('>d', -0.0784)+body[40:])
+            for bad in malformed:
+                with self.subTest(version=version, bad=bad), self.assertRaises(ValueError):
+                    check_fall(peer, [*rows[:-1], dict(sync, movement_hex=bad.hex())])
+            turned = dict(sync, movement_hex=(body[:-9]+struct.pack('>ffB', 0., 15., 1)).hex())
+            check_ground(peer, turned, rows[0]['position'], 2, False)
+            with self.assertRaises(ValueError):
+                check_ground(peer, turned, rows[0]['position'], 2, True)
     def test_exact_delta_cannot_hide_missing_time_or_early_landing(self):
         peer = SimpleNamespace(name='Alice', version=777)
         rows = self.falling(777)
@@ -73,16 +100,37 @@ class SharedMotion(unittest.TestCase):
         entity = 42
 
         def append_records(*commands):
+            if not commands[0].startswith('summon '):
+                return
             alice.records.extend(self.falling(777))
             bob.records.extend(self.falling(774, entity))
 
         session = SimpleNamespace(clients=[alice, bob], command=append_records, report={},
-                                  pump=lambda delay: None, check_chat=lambda: None)
+                                  pump=lambda delay, ready: self.assertTrue(ready()), check_chat=lambda: None)
         run_fall(session)
         self.assertEqual(session.report['fall'], {'Alice': self.falling(777), 'Bob': self.falling(774)})
         entity = 43
         with self.assertRaisesRegex(ValueError, 'разное падение'):
             run_fall(session)
+
+    def test_waits_for_both_contacts_and_keeps_incomplete_evidence(self):
+        alice = SimpleNamespace(name='Alice', version=777, records=[])
+        bob = SimpleNamespace(name='Bob', version=774, records=self.falling(774))
+        current = self.falling(774)
+
+        def partial(delay, ready):
+            self.assertFalse(ready())
+            alice.records.extend(self.falling(777))
+            bob.records.extend([current[-1], *current[:-1], dict(current[-1], entity=13)])
+            self.assertFalse(ready())
+            raise TimeoutError
+
+        session = SimpleNamespace(clients=[alice, bob], command=lambda *args: None,
+                                  report={}, pump=partial)
+        with self.assertRaises(TimeoutError):
+            run_fall(session)
+        self.assertEqual(session.report['fall']['Alice'], alice.records)
+        self.assertEqual(session.report['fall']['Bob'], bob.records[len(current):])
 
 
 class SharedSurvival(unittest.TestCase):

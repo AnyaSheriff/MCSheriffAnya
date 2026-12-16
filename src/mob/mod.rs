@@ -1319,7 +1319,9 @@ pub const BASE_KNOCKBACK: f64 = 0.4;
 /// Тяжесть живой сущности за такт и сопротивление воздуха по вертикали
 /// (вики, Entity, «Motion»: gravity 0.08, drag 0.98).
 pub const GRAVITY: f64 = 0.08;
-pub const VERTICAL_DRAG: f64 = 0.98;
+// В 1.21.11 после приземления на камень скорость равна -0.0784000015258789
+// на всех 25 высотах. До умножения округляется только коэффициент.
+pub const VERTICAL_DRAG: f64 = 0.98_f32 as f64;
 
 /// Память об уроне: вики, Java Edition 24w21a, «2 seconds».
 /// https://minecraft.wiki/w/Java_Edition_24w21a

@@ -18,15 +18,19 @@ pub fn push_velocity(out:&mut Vec<u8>, x:f64, y:f64, z:f64) {
 
 /// Один775 sync нельзя заменить только777 position: клиент продолжит старую
 /// скорость. Возвращаем позицию и обязательный motion, в том числе нулевой.
-pub(crate) fn upgrade(body:&[u8])->Result<Vec<Vec<u8>>,Error> {
+pub(crate) fn upgrade(body:&[u8], ticks:u8)->Result<Vec<Vec<u8>>,Error> {
     let from=JavaVersion::V26_1_2;let to=JavaVersion::V26_3;
     let mut input=Cursor::new(body);if input.uint()?!=0x23{return Err(Error::Invalid);}
     let entity=input.uint()?;let mut position=Vec::new();
     uint(&mut position,ids::translate(RegistryKind::PlayClientbound,from,to,0x23)?);
-    uint(&mut position,entity);uint(&mut position,0); // linear
+    uint(&mut position,entity);
+    // В sync_entity_position интервал следует за тремя координатами.
+    // Тип 1 означает список шагов. Здесь за сверку передаётся один шаг.
+    if ticks == 0 {position.push(0);} else {position.extend([1,1]);}
     for _ in 0..3 {
         let bytes=input.take(8)?;if !f64::from_be_bytes(bytes.try_into().map_err(|_|Error::Invalid)?).is_finite(){return Err(Error::Invalid);}position.extend(bytes);
     }
+    if ticks != 0 {uint(&mut position,u32::from(ticks));}
     let mut velocity=[0.0;3];
     for value in &mut velocity {
         *value=f64::from_be_bytes(input.take(8)?.try_into().map_err(|_|Error::Invalid)?);
@@ -50,10 +54,26 @@ mod tests {
     }
     #[test]
     fn position_and_speed_are_both_sent_even_when_stopping() {
-        let moving=upgrade(&body([0.5,-0.25,0.0])).unwrap();let stopped=upgrade(&body([0.0;3])).unwrap();
+        let moving=upgrade(&body([0.5,-0.25,0.0]),0).unwrap();let stopped=upgrade(&body([0.0;3]),0).unwrap();
         assert_eq!(moving.len(),2);assert_eq!(moving[0],stopped[0]);assert_eq!(&moving[0][1..3],&[7,0]);
         assert_eq!(&stopped[1][1..],&[7,0]);assert!(moving[1].len()>stopped[1].len());
-        let packet=body([0.0;3]);for n in 0..packet.len(){assert!(upgrade(&packet[..n]).is_err());}
-        assert!(upgrade(&body([f64::NAN,0.0,0.0])).is_err());
+        let packet=body([0.0;3]);for n in 0..packet.len(){assert!(upgrade(&packet[..n],0).is_err());}
+        assert!(upgrade(&body([f64::NAN,0.0,0.0]),0).is_err());
+    }
+
+    #[test]
+    fn absolute_step_puts_time_after_coordinates_and_keeps_motion() {
+        let packet = body([0.0, -0.0784000015258789, 0.0]);
+        let linear = upgrade(&packet, 0).unwrap();
+        for (ticks, encoded) in [(1, &[1][..]), (2, &[2]), (3, &[3]), (128, &[128, 1])] {
+            let pair = upgrade(&packet, ticks).unwrap();
+            let mut expected = vec![0x23, 7, 1, 1];
+            expected.extend_from_slice(&packet[2..26]);
+            expected.extend_from_slice(encoded);
+            expected.extend_from_slice(&packet[50..]);
+            assert_eq!(pair[0], expected);
+            assert_eq!(pair[1], linear[1]);
+        }
+        for n in 0..packet.len() {assert!(upgrade(&packet[..n], 2).is_err());}
     }
 }

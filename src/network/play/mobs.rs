@@ -1567,8 +1567,18 @@ async fn send_motion(
         let step = (grid.0 - shown.grid.0, grid.1 - shown.grid.1, grid.2 - shown.grid.2);
         let fits = |value: i64| i16::try_from(value).is_ok();
 
-        if mob.teleports != shown.teleports || (mob.kind == Kind::HappyGhast && mob.still) || whole.on_ground != shown.on_ground || !(fits(step.0) && fits(step.1) && fits(step.2)) {
-            send_teleport_with_speed(stream, mob.entity_id, whole, speed).await?;
+        let ticks = mob.ticks.saturating_sub(shown.last_tracking_tick).min(EVERY) as u8;
+        let teleport = mob.teleports != shown.teleports || (mob.kind == Kind::HappyGhast && mob.still);
+        let ground_changed = whole.on_ground != shown.on_ground;
+        if teleport || ground_changed || !(fits(step.0) && fits(step.1) && fits(step.2)) {
+            // Смена опоры требует точных координат, но в 26.3 это всё ещё
+            // шаг движения. При падении с 32 блоков он занимает два такта.
+            if ground_changed && !teleport {
+                let body = teleport_with_speed_body(mob.entity_id, whole, speed);
+                stream.send_entity_step(&body, ticks).await?;
+            } else {
+                send_teleport_with_speed(stream, mob.entity_id, whole, speed).await?;
+            }
             (shown.place, shown.grid, shown.yaw, shown.pitch) = (place, grid, yaw, pitch);
             shown.on_ground = whole.on_ground;
             shown.teleports = mob.teleports;
@@ -1599,8 +1609,7 @@ async fn send_motion(
             body.push(u8::from(whole.on_ground));
             shown.on_ground = whole.on_ground;
             if position {
-                let ticks = mob.ticks.saturating_sub(shown.last_tracking_tick).min(EVERY);
-                stream.send_entity_step(&body, ticks as u8).await?;
+                stream.send_entity_step(&body, ticks).await?;
             } else {
                 write_body(stream, body).await?;
             }
