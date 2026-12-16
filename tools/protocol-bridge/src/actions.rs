@@ -202,14 +202,19 @@ pub(crate) fn effects(name:&str,input:&mut Cursor<'_>,out:&mut Vec<u8>,from:Java
                         JavaVersion::V1_21_8 | JavaVersion::V1_21_9 | JavaVersion::V1_21_11 |
                         JavaVersion::V26_2 | JavaVersion::V26_3)) ||
                     (from == JavaVersion::V26_1_2 && to == from && context.items.content.is_native_view())) => 0,
-                // Обычные звуковые события777 (wide777 + автокрафтер):
-                // data0 не является ссылкой на реестр.
-                // 1029/0: разрушение, falling-anvil-degrades; 1031/0: наковальня,
-                // falling-chain-anvil-*; 1045/0: сталактит,
-                // dripstone-placement-support — сетевые записи официального777.
-                // Другие данные/версии этим наблюдением не разрешаются.
-                1026|1029|1031|1035|1038|1043|1044|1045|1049|1050|1053|1054 if data == 0 && matches!((from,to),
-                    (JavaVersion::V26_1_2,JavaVersion::V26_3) | (JavaVersion::V26_3,JavaVersion::V26_1_2)) => 0,
+                // Нулевые данные звуков не ссылаются на реестр. Для станков,
+                // костра и падающих блоков проверено на двух игроках 774 и 777.
+                // Остальные источники: wide777, wither-summon и dragon-fight.
+                // [проверить] Остальные звуки по отдельности на обоих клиентах.
+                1009 | 1022 | 1023 | 1026 | 1028..=1031 | 1035 | 1038 | 1042..=1047 |
+                1049 | 1050 | 1053 | 1054 if data == 0 && survival_event_route(from, to) => 0,
+                // Вики, World Event: у спавнера испытаний один бит признака
+                // зловещего испытания либо число обнаруженных игроков.
+                // [проверить] Отдельные эффекты хранилища и зловещей волны.
+                3011 | 3012 | 3020 if matches!(data, 0 | 1) && survival_event_route(from, to) => data,
+                3013 if data > 0 && survival_event_route(from, to) => data,
+                3014..=3018 if data == 0 && survival_event_route(from, to) => 0,
+                3021 if data == 1 && survival_event_route(from, to) => 1,
                 // Jukebox использует общий префикс согласованного реестра
                 // песен, не item ID; новая bounce добавлена в его конец.
                 1010 if data >= 0 && context.metadata_registry_counts.iter()
@@ -221,6 +226,11 @@ pub(crate) fn effects(name:&str,input:&mut Cursor<'_>,out:&mut Vec<u8>,from:Java
         }
         _=>return Err(Error::Invalid),
     }Ok(())
+}
+
+fn survival_event_route(from: JavaVersion, to: JavaVersion) -> bool {
+    use JavaVersion::{V1_21_11, V26_1_2, V26_3};
+    matches!((from, to), (V26_1_2, V1_21_11 | V26_3) | (V1_21_11 | V26_3, V26_1_2))
 }
 
 #[cfg(test)]
@@ -568,6 +578,84 @@ mod tests {
         let mut result=Vec::new();effects("world_event",&mut Cursor::new(&body),&mut result,OLD,NEW,Context::default()).unwrap();
         assert_eq!(&result[12..16],&28i32.to_be_bytes());
         let mut restored=Vec::new();effects("world_event",&mut Cursor::new(&result),&mut restored,NEW,OLD,Context::default()).unwrap();assert_eq!(restored,body);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_survival {
+    use super::*;
+    use JavaVersion::{V1_21_11, V26_1_2, V26_3};
+
+    #[test]
+    fn events_match_both_originals_for_actor_and_observer() {
+        let fixture: serde_json::Value = serde_json::from_str(
+            include_str!("../testdata/shared-survival-events.json")
+        ).unwrap();
+        for (case, kind) in [
+            ("campfire", 1009i32), ("anvil", 1030), ("fall-anvil", 1031), ("brewing", 1035),
+            ("grindstone", 1042), ("lectern", 1043), ("smithing", 1044), ("fall-dripstone", 1045),
+            ("crafter", 1049), ("crafter-empty", 1050),
+        ] {
+            let mut packet = vec![0x2e];
+            packet.extend(kind.to_be_bytes());
+            packet.extend(0x2064u64.to_be_bytes()); // x=0, y=100, z=2
+            packet.extend([0; 5]);
+            for peer in [V1_21_11, V26_3] {
+                let hex = fixture[peer.protocol().to_string()]["events"][case].as_str().unwrap();
+                let expected: Vec<_> = (0..hex.len()).step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect();
+                let mut tracker = crate::entities::Tracker::default();
+                let context = Context { items: crate::items::Context {
+                    content: crate::content::ContentCodec::white_slab_preview(), ..Default::default()
+                }, ..Default::default() };
+                let converted = if peer == V26_3 {
+                    tracker.translate(V26_1_2, V26_3, &packet, context)
+                } else {
+                    crate::client_774::clientbound(&mut tracker, &packet, context)
+                }.unwrap();
+                let mut data = Cursor::new(&converted);
+                data.uint().unwrap();
+                assert_eq!(data.rest, expected);
+            }
+        }
+    }
+
+    fn verify(kind: i32, data: i32, global: u8, peer: JavaVersion) -> Result<(), Error> {
+        let mut body = Vec::from(kind.to_be_bytes());
+        body.extend(0xff00_aa55_aa55_00ffu64.to_be_bytes());
+        body.extend(data.to_be_bytes());
+        body.push(global);
+        let mut result = Vec::new();
+        let mut input = Cursor::new(&body);
+        effects("world_event", &mut input, &mut result, V26_1_2, peer, Context::default())?;
+        assert!(input.rest.is_empty());
+        assert_eq!(result, body);
+        Ok(())
+    }
+
+    #[test]
+    fn feedback_only_accepts_the_expected_scalar_data() {
+        for peer in [V1_21_11, V26_3] {
+            for kind in [1009, 1022, 1023, 1026, 1028, 1029, 1030, 1031, 1035, 1038,
+                         1042, 1043, 1044, 1045, 1046, 1047, 1049, 1050, 1053, 1054,
+                         3014, 3015, 3016, 3017, 3018] {
+                let global = u8::from(matches!(kind, 1023 | 1028 | 1038));
+                verify(kind, 0, global, peer).unwrap();
+                for bad in [-1, 1, i32::MAX] {
+                    assert!(verify(kind, bad, global, peer).is_err());
+                }
+                assert!(verify(kind, 0, 2, peer).is_err());
+            }
+            for kind in [3011, 3012, 3020] {
+                for value in [0, 1] { verify(kind, value, 0, peer).unwrap(); }
+                for bad in [-1, 2] { assert!(verify(kind, bad, 0, peer).is_err()); }
+            }
+            verify(3013, 2, 0, peer).unwrap();
+            verify(3021, 1, 0, peer).unwrap();
+            for kind in [1048, 3013, 3019, 3021, 3022, i32::MAX] {
+                assert!(verify(kind, 0, 0, peer).is_err());
+            }
         }
     }
 }

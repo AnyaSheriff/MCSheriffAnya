@@ -72,14 +72,17 @@ fn effects_restore_dead_player_resets_effects_and_keeps_health_boost_health_unti
 fn corrupt_effects_trailers_are_refused_without_touching_existing_bytes() {
     let mut data = sample(); data.effects = snapshot();
     let bytes = encode(&data).unwrap();
-    let length = u32::from_be_bytes(bytes[bytes.len()-4..].try_into().unwrap()) as usize;
-    let start = bytes.len() - 4 - length;
+    // В v14 за длиной эффектов лежат ещё четыре байта наклона.
+    let length_at = bytes.len() - 8;
+    let length = u32::from_be_bytes(bytes[length_at..length_at+4].try_into().unwrap()) as usize;
+    let start = length_at - length;
+    assert!(length >= 62);
     let directory = std::env::temp_dir().join(format!("mcsa-effects-corrupt-{}", std::process::id()));
     fs::create_dir_all(&directory).unwrap(); let uuid = [232; 16]; let path = path_for(&directory, &uuid);
     let mut cases = Vec::new();
-    for missing in 1..=length+4 { cases.push(bytes[..bytes.len()-missing].to_vec()); }
+    for missing in 1..=length+8 { cases.push(bytes[..bytes.len()-missing].to_vec()); }
     for (offset, value) in [(start, f32::NAN.to_be_bytes()), (start, (-1.0f32).to_be_bytes()),
-        (start + 4, 41u32.to_be_bytes()), (start + 8, 10201u32.to_be_bytes()), (bytes.len()-4, u32::MAX.to_be_bytes()),
+        (start + 4, 41u32.to_be_bytes()), (start + 8, 10201u32.to_be_bytes()), (length_at, u32::MAX.to_be_bytes()),
         (start + 13, 256i32.to_be_bytes()), (start + 17, (-2i32).to_be_bytes())] {
         let mut bad = bytes.clone(); bad[offset..offset+4].copy_from_slice(&value); cases.push(bad);
     }

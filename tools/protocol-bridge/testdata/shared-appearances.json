@@ -1,0 +1,73 @@
+{
+  "cat_variant": {
+    "names": [
+      "all_black",
+      "black",
+      "british_shorthair",
+      "calico",
+      "jellie",
+      "persian",
+      "ragdoll",
+      "red",
+      "siamese",
+      "tabby",
+      "white"
+    ],
+    "774": "21811fce188aae3e3e09caa5dd2b4240f7fe1a34b633ccc713575b92b2efa5f8",
+    "777": "3684c7f34711050290b8ca0f7ad1f1c85c733ce933fd92ea8d26ac19920c86fc"
+  },
+  "chicken_variant": {
+    "names": [
+      "cold",
+      "temperate",
+      "warm"
+    ],
+    "774": "1a3b92bad6e9fc4070317dd967551d847a05b22fd9f76a71ab285dc428339e18",
+    "777": "097c5449894d3e5e79427dfeab5ddab74cc62372954d0946dc38c13a10fdd839"
+  },
+  "cow_variant": {
+    "names": [
+      "temperate"
+    ],
+    "774": "aecbbaa8d77275f8780f9510738a65034ea3cf6ece11c145c31d0ec4b2f16606",
+    "777": "7601607e0d4741553f02e9fd42098b029d643cb1a5c12c6163c8289692b0689c"
+  },
+  "frog_variant": {
+    "names": [
+      "cold",
+      "temperate",
+      "warm"
+    ],
+    "774": "96dd7a52049dcdd717ac0b50d8891ecc77a2172ebf5e09b70df4bbeb9dbcb7b6",
+    "777": "b632306ca5fdb4600ce2569fe5484fb8c54078bbbff1a2e20a98ea969eddc6ea"
+  },
+  "pig_variant": {
+    "names": [
+      "temperate"
+    ],
+    "774": "9edfc838a8f09ed403dfd1775f2b1cb4f3d87f91aa4441186dce7318f6538afc",
+    "777": "ce4ca6bd7fbac9e6dbe9069ed97ddf3954ab4f917ac0b8e738f6c77a2cbe3d09"
+  },
+  "wolf_variant": {
+    "names": [
+      "ashen",
+      "black",
+      "chestnut",
+      "pale",
+      "rusty",
+      "snowy",
+      "spotted",
+      "striped",
+      "woods"
+    ],
+    "774": "71f9be2100739b79745bdfcb1e9aaa80e8d03ac2da30f18b980d61338978537f",
+    "777": "f6c746a44cf1c4b3d9cc6b6fc5c623e19c89f9917c34d7b595a4f40b208af9ad"
+  },
+  "zombie_nautilus_variant": {
+    "names": [
+      "temperate"
+    ],
+    "774": "1e47113f1e91e82c94c97e54641959eec9a04f242e31af35179f8e235d5fd02b",
+    "777": "1e47113f1e91e82c94c97e54641959eec9a04f242e31af35179f8e235d5fd02b"
+  }
+}

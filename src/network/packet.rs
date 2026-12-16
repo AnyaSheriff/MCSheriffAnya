@@ -500,6 +500,16 @@ impl<'a> Outgoing<'a> {
         let mut out=Self::capture();out.version=version;out.content=content;out
     }
 
+    /// Пакетный буфер мира 26.3 с тем же игровым маршрутом, что в сети.
+    #[cfg(test)]
+    pub(crate) fn capture_774_or_777(version: JavaVersion) -> Self {
+        assert!(matches!(version, JavaVersion::V1_21_11 | JavaVersion::V26_3));
+        let content = mcsa_protocol::content::ContentCodec::white_slab_preview();
+        let mut out = Self::capture_content(version, content);
+        out.probe_776 = version == JavaVersion::V1_21_11;
+        out
+    }
+
     #[cfg(test)]
     pub(crate) fn duplex(stream: &'a mut tokio::io::DuplexStream) -> Self {
         Self { chunk_biomes: None, content: Default::default(), stream: Transport::Duplex(stream), buffer: Vec::new(), queued_at: None, control: None, deadline: None, keep_alive: None, failed: false, version: wire::INTERNAL, probe_776: false, entities: Default::default(), legacy: None }
@@ -540,6 +550,18 @@ impl<'a> Outgoing<'a> {
 
     pub(super) fn client_version(&self) -> JavaVersion { self.version }
 
+    /// Другой игрок может подобрать предмет за пределами дальности наблюдения.
+    /// На этих маршрутах известны номера именно тех сущностей, которые уже
+    /// отправлены в данное соединение. Прямой путь 775 этот учёт не ведёт.
+    pub(super) fn can_reference_entity(&self, id: i32) -> bool {
+        match self.version {
+            JavaVersion::V1_21_11 | JavaVersion::V26_3 => {
+                u32::try_from(id).is_ok_and(|id| self.entities.tracks(id))
+            }
+            _ => true,
+        }
+    }
+
     pub fn legacy_view(&self) -> io::Result<Option<(mcsa_protocol::legacy_chunk::HeightWindow, bool)>> {
         self.legacy.as_ref().map(|legacy| {
             let legacy = legacy.lock().map_err(|_| io::Error::other("Состояние соединения1.12.2 повреждено"))?;
@@ -575,6 +597,14 @@ impl<'a> Outgoing<'a> {
 
     pub async fn send_entity_properties(&mut self, body:&[u8], clock:Option<i64>)->io::Result<()> {
         self.send_with_context(body,wire::Context{entity_clock:clock,..Default::default()}).await
+    }
+
+    pub(super) async fn send_entity_step(&mut self, body: &[u8], ticks: u8) -> io::Result<()> {
+        let mut context = wire::Context::default();
+        if self.version == JavaVersion::V26_3 && self.content.is_preview() {
+            context.entity_step_ticks = ticks;
+        }
+        self.send_with_context(body, context).await
     }
 
     async fn send_with_context(&mut self, body: &[u8], mut context: wire::Context) -> io::Result<()> {

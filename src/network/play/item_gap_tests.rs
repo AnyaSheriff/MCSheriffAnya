@@ -81,6 +81,9 @@ async fn gap_777_removes_ghost_and_restores_missing_current_state_without_stale_
     let mut mobs = HashMap::new();
     let orb = crate::xp::XpOrb::new(30, 1, (0.0, 64.0, 0.0), (0.0, 0.0, 0.0));
     let mut wire = out(&shared);
+    let mut collector = PlayerState::new([77; 16], "Collector".into(), None, None, 0x7f, 77, (0.0, 64.0, 0.0)).member();
+    collector.entity_id = 77;
+    send_add_entity(&mut wire, &collector).await.unwrap();
     mobs.insert(30, mobs::send_orb(&mut wire, &orb).await.unwrap());
     let prefix = packets(&wire).await.len();
     send_pending_item_changes(&mut wire, &shared, dimension, &mut from, &mut seen,

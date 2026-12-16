@@ -1879,7 +1879,7 @@ async fn die(stream: &mut Outgoing<'_>, shared: &Shared, player: &mut PlayerStat
         .chat
         .lock()
         .expect("чат захвачен другим потоком")
-        .push_rich(death_line(source, &player.name, killer), Some(player.uuid), Some(message.clone()));
+        .push_death(death_line(source, &player.name, killer), player.uuid, Some(message));
 
     send_entity_event(stream, player.entity_id, EVENT_DEATH).await?;
 
@@ -3489,7 +3489,7 @@ pub(super) async fn give_effect(stream: &mut Outgoing<'_>, player: &mut PlayerSt
     body.extend_from_slice(&encode_varint(player.entity_id));
     body.extend_from_slice(&encode_varint(effect.kind.id()));
     body.extend_from_slice(&encode_varint(effect.amplifier));
-    body.extend_from_slice(&encode_varint(if effect.kind.instant() { 1 } else { effect.ticks_left }));
+    body.extend_from_slice(&encode_varint(effect.ticks_left));
     body.push(if renewed { effect.flags() & !0x08 } else { effect.flags() });
 
     write_body(stream, body).await?;
@@ -3513,7 +3513,7 @@ fn initial_effect_packet(entity_id: i32, effect: survival::Effect) -> Vec<u8> {
     body.extend_from_slice(&encode_varint(entity_id));
     body.extend_from_slice(&encode_varint(effect.kind.id()));
     body.extend_from_slice(&encode_varint(effect.amplifier));
-    body.extend_from_slice(&encode_varint(if effect.kind.instant() { 1 } else { effect.ticks_left }));
+    body.extend_from_slice(&encode_varint(effect.ticks_left));
     // Вход не является новой выдачей: официальный777 не ставит bit8
     // (41456459340: Poison14→6, скрытый NightVision8→0).
     body.push(effect.flags() & !0x08);

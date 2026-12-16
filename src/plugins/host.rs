@@ -149,6 +149,7 @@ pub struct Loaded {
     damage_from: Option<DamageFrom>,
     death: Option<Death>,
     inventory_event: Option<InventoryEvent>,
+    race_menu: Option<(super::race_menu::Callback, Arc<()>)>,
     item_event: Option<ItemEvent>,
     prepare_craft: Option<PrepareCraft>,
     prepare_anvil: Option<PrepareAnvil>,
@@ -202,6 +203,8 @@ pub struct Host {
     sandbox: Linker<PluginCtx>,
     trusted: Linker<PluginCtx>,
     pub loaded: Vec<Loaded>,
+    /// Меняется только при успешном запуске нового владельца меню рас.
+    pub(super) race_generation: usize,
     shared: Arc<Shared>,
     /// Корень: где лежат `plugins/` и `modules/` (рабочая папка сервера).
     root: PathBuf,
@@ -287,6 +290,7 @@ impl Host {
             sandbox,
             trusted,
             loaded: Vec::new(),
+            race_generation: 0,
             shared,
             root,
             registry: Arc::new(Mutex::new(HashMap::new())),
@@ -462,6 +466,23 @@ impl Host {
         };
 
         let instance = Module::new(&mut store, &raw).map_err(|error| short(&error))?;
+        // Отдельный добровольный экспорт, не добавляем его в обязательный ABI.
+        // Каждая загрузка получает свой маркер. Старая кнопка после reload
+        // не должна вызывать новый экземпляр даже с тем же именем.
+        let race_menu = if let Some(parent) = raw.get_export_index(&mut store, None, "mcsa:api/race-menu@0.1.0") {
+            if !trusted {
+                return Err("Меню рас доступно только доверенному модулю из modules/".into());
+            }
+            if self.loaded.iter().any(|loaded| loaded.race_menu.is_some()) {
+                return Err("Меню рас уже обслуживает другой модуль".into());
+            }
+            let index = raw.get_export_index(&mut store, Some(&parent), "on-race-menu")
+                .ok_or("В интерфейсе race-menu нет on-race-menu")?;
+            let callback: super::race_menu::Callback = raw.get_typed_func(&mut store, index).map_err(|e| short(&e))?;
+            Some((callback, Arc::new(())))
+        } else {
+            None
+        };
         // Только полный typed namespace считается capable; отсутствие — старый путь.
         let priority = if let Some(parent) = raw.get_export_index(&mut store, None, "mcsa:priority-events/block-break@0.1.0") {
             let get = |store: &mut Store<PluginCtx>, name: &str| raw.get_export_index(store, Some(&parent), name)
@@ -594,7 +615,7 @@ impl Host {
         let interact_event = player_events.as_ref().and_then(|parent| raw.get_export_index(&mut store, Some(parent), "on-interact"))
             .map(|index| raw.get_typed_func::<(mcsa::api::types::Player, u32, u32, Option<mcsa::api::types::BlockPos>, u32), (u32,)>(&mut store, &index))
             .transpose().map_err(|error| short(&error))?;
-        let mut plugin = Loaded { manifest, trusted, store, instance, completion, priority, place_priority, damage, damage_from, death, inventory_event, item_event, prepare_craft, prepare_anvil, prepare_enchant, enchant_event, food_event, trade_event, furnace_event, ground_item, block_drop, native_event, entity_death, generated_loot, wants_population, populate, world_init, entity_interact, drag_event, move_event, world_change_event, respawn_event, interact_event, limits, stats: Stats::default() };
+        let mut plugin = Loaded { manifest, trusted, store, instance, completion, priority, place_priority, damage, damage_from, death, inventory_event, race_menu, item_event, prepare_craft, prepare_anvil, prepare_enchant, enchant_event, food_event, trade_event, furnace_event, ground_item, block_drop, native_event, entity_death, generated_loot, wants_population, populate, world_init, entity_interact, drag_event, move_event, world_change_event, respawn_event, interact_event, limits, stats: Stats::default() };
 
         // enable: здесь плагин регистрирует команды и задачи. Упал — не грузим.
         // Холодная инициализация классов и конфигурации не входит в бюджет такта.
@@ -608,6 +629,9 @@ impl Host {
 
         let summary = format!("{} {}{}", plugin.manifest.name, plugin.manifest.version, if trusted { " (модуль)" } else { "" });
 
+        if plugin.race_menu.is_some() {
+            self.race_generation = self.race_generation.wrapping_add(1);
+        }
         self.loaded.push(plugin);
         self.publish_names();
         give_back_memory();
@@ -1061,6 +1085,32 @@ impl Host {
             }
         }
         self.bury(crashes);cancelled
+    }
+
+    pub(super) fn client_races(&mut self, uuid: String, name: String, request: super::race_menu::Request) -> Option<super::race_menu::Reply> {
+        use super::race_menu::{Reply, Request};
+        let now = self.shared_tick();
+        let plugin = self.loaded.iter_mut().find(|loaded| loaded.trusted && loaded.race_menu.is_some())?;
+        let (callback, marker) = plugin.race_menu.as_ref()?;
+        let (function, owner) = (*callback, Arc::downgrade(marker));
+        let choice = match request {
+            Request::Open => None,
+            Request::Select(previous, choice) if previous.ptr_eq(&owner) => Some(choice),
+            Request::Select(..) => return None,
+        };
+        let outcome = plugin.call(now, |_, store| {
+            let (menu,) = function.call(&mut *store, (uuid, name.clone(), choice))?;
+            Ok(menu)
+        });
+        match outcome {
+            Ok(Some(menu)) => Reply::from_menu(owner, &name, menu),
+            Ok(None) => None,
+            Err(reason) => {
+                let crash = Crash { plugin: plugin.manifest.name.clone(), reason };
+                self.bury(vec![crash]);
+                None
+            }
+        }
     }
 
     pub fn inventory_event(&mut self, owner: &str, who: &PlayerView, handle: u32, kind: u32, click: (i32, i32, i32)) -> bool {

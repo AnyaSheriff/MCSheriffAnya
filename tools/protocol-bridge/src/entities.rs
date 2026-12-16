@@ -34,6 +34,11 @@ fn supported_payload(from: JavaVersion, to: JavaVersion) -> Result<(), wire::Err
 }
 
 impl Tracker {
+    /// Проверяет, известен ли номер сущности клиенту этого соединения.
+    pub fn tracks(&self, id: u32) -> bool {
+        self.entities.contains_key(&id)
+    }
+
     /// Фоновая запись чанка, как translate_packets, разделяет соседние motion777.
     pub fn prepared_chunk_sent(&mut self) { self.motion_777 = None; }
 
@@ -119,11 +124,19 @@ impl Tracker {
                 let item = input.uint()?;
                 let collector = input.uint()?;
                 let count = input.uint()?;
-                if self.entities.get(&item) != Some(&probe_776_item_kind()) {
-                    return Err(failure(Error::UnknownEntity(item)));
+                if !(1..=127).contains(&count) || input.remaining() != 0 {
+                    return Err(wire::Error::Invalid);
                 }
-                if self.entities.get(&collector) != Some(&entity_layouts::PLAYER) { return Err(failure(Error::UnknownEntity(collector))); }
-                if !(1..=127).contains(&count) || input.remaining() != 0 { return Err(wire::Error::Invalid); }
+                if to == JavaVersion::V1_21_11 {
+                    self.validate_collect_774(item, collector, count)?;
+                } else {
+                    if self.entities.get(&item) != Some(&probe_776_item_kind()) {
+                        return Err(failure(Error::UnknownEntity(item)));
+                    }
+                    if self.entities.get(&collector) != Some(&entity_layouts::PLAYER) {
+                        return Err(failure(Error::UnknownEntity(collector)));
+                    }
+                }
             }
             "rel_entity_move" | "entity_move_look" | "sync_entity_position" | "entity_teleport" if probe_776 => {
                 let id = input.uint()?;
@@ -183,6 +196,35 @@ impl Tracker {
         if let Some((id, kind)) = spawn { self.entities.insert(id, kind); }
         for id in removed { self.entities.remove(&id); if self.motion_777.as_ref().is_some_and(|(entity,_)| *entity==id) {self.motion_777=None;} }
         Ok(translated)
+    }
+
+    fn validate_collect_774(&self, item: u32, collector: u32, count: u32) -> Result<(), wire::Error> {
+        let kind = |id| {
+            self.entities.get(&id)
+                .and_then(|kind| entity_layouts::LAYOUTS.get(*kind as usize))
+                .map(|row| row.0)
+                .ok_or_else(|| failure(Error::UnknownEntity(id)))
+        };
+        let item_kind = kind(item)?;
+        let collector_kind = kind(collector)?;
+        match item_kind {
+            "item" => {
+                // Этот журнал также получает подбор предметов мобами.
+                if !matches!(collector_kind, "player" | "allay" | "fox" | "panda" | "piglin" | "sulfur_cube") {
+                    return Err(failure(Error::UnknownEntity(collector)));
+                }
+            }
+            "experience_orb" | "arrow" | "spectral_arrow" | "trident" => {
+                if collector_kind != "player" {
+                    return Err(failure(Error::UnknownEntity(collector)));
+                }
+                if count != 1 {
+                    return Err(wire::Error::Invalid);
+                }
+            }
+            _ => return Err(failure(Error::UnknownEntity(item))),
+        }
+        Ok(())
     }
 }
 

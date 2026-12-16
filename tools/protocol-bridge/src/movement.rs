@@ -62,21 +62,25 @@ impl Delta {
                     varint(&mut out, u32::from(self.on_ground));
                     push_delta(&mut out, delta);
                 }
-                Motion::Stepped(steps) => {
-                    if steps.is_empty() { return Err(Error::Invalid); }
-                    if steps.len() > MAX_STEPS { return Err(Error::TooManySteps); }
-                    varint(&mut out, ((steps.len() as u32) << 1) | u32::from(self.on_ground));
-                    for step in steps {
-                        if step.tick_offset > i32::MAX as u32 { return Err(Error::Invalid); }
-                        varint(&mut out, step.tick_offset);
-                        push_delta(&mut out, &step.delta);
-                    }
-                }
+                Motion::Stepped(steps) => push_steps(&mut out, self.on_ground, steps)?,
             },
             JavaVersion::V1_12_2 => return Err(Error::UnsupportedVersion),
         }
         Ok(out)
     }
+}
+
+/// Один шаг трекера можно записать сразу в пакет, без отдельного Vec на моба.
+pub(crate) fn push_steps(out: &mut Vec<u8>, on_ground: bool, steps: &[Step]) -> Result<(), Error> {
+    if steps.is_empty() { return Err(Error::Invalid); }
+    if steps.len() > MAX_STEPS { return Err(Error::TooManySteps); }
+    varint(out, ((steps.len() as u32) << 1) | u32::from(on_ground));
+    for step in steps {
+        if step.tick_offset > i32::MAX as u32 { return Err(Error::Invalid); }
+        varint(out, step.tick_offset);
+        push_delta(out, &step.delta);
+    }
+    Ok(())
 }
 
 struct Cursor<'a> { bytes: &'a [u8], offset: usize }

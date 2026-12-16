@@ -1164,37 +1164,36 @@ fn step_vault(world: &mut crate::world::World, pos: (i32, i32, i32), visitors: &
     }
 
     let mut changed = false;
-
     match state {
-        "inactive" | "active" => {
+        "inactive" | "active" | "ejecting" if state != "ejecting" || vault.to_eject.is_empty() => {
             vault.step_at = now + 20;
-
-            let near = |range: f64| -> Vec<[u8; 16]> {
-                visitors
-                    .iter()
-                    .filter(|v| (v.at.0 - centre.0).powi(2) + (v.at.1 - centre.1).powi(2) + (v.at.2 - centre.2).powi(2) <= range * range)
-                    .map(|v| v.uuid)
-                    .filter(|uuid| !vault.rewarded(uuid))
-                    .collect()
-            };
-            let connected = if state == "active" { near(VAULT_DEACTIVATION) } else { near(VAULT_ACTIVATION) };
-
-            if state == "inactive" && !connected.is_empty() {
-                world.note_level_event(pos.0, pos.1, pos.2, EVENT_VAULT_ACTIVATE, 0);
-                set_prop(world, pos, "vault_state", "active");
-                changed = true;
-            } else if state == "active" && connected.is_empty() {
-                world.note_level_event(pos.0, pos.1, pos.2, EVENT_VAULT_DEACTIVATE, 0);
-                set_prop(world, pos, "vault_state", "inactive");
-                changed = true;
+            // На закрытии сразу проверяем, есть ли второй игрок без награды.
+            // Пробы 774 и 777: тогда сразу 3015, без промежуточного 3016.
+            if state == "ejecting" {
+                world.note_sound(pos.0, pos.1, pos.2, "minecraft:block.vault.close_shutter", 1.0, 1.0);
             }
-
-            changed |= connected != vault.connected;
+            let range = if state == "active" { VAULT_DEACTIVATION } else { VAULT_ACTIVATION };
+            let connected: Vec<_> = visitors
+                .iter()
+                .filter(|v| (v.at.0 - centre.0).powi(2) + (v.at.1 - centre.1).powi(2) + (v.at.2 - centre.2).powi(2) <= range * range)
+                .map(|v| v.uuid)
+                .filter(|uuid| !vault.rewarded(uuid))
+                .collect();
+            let (next, event) = if connected.is_empty() {
+                ("inactive", EVENT_VAULT_DEACTIVATE)
+            } else {
+                ("active", EVENT_VAULT_ACTIVATE)
+            };
+            if state != next {
+                world.note_level_event(pos.0, pos.1, pos.2, event, 0);
+                set_prop(world, pos, "vault_state", next);
+            }
+            changed = state != next || connected != vault.connected;
             vault.connected = connected;
         }
         // Открытие: через 13 тактов после ключа заслонка открывается
         // (vault-open: ключ на 10448, open_shutter на 10461), дальше по
-        // стопке раз в 20 тактов, после последней — закрытие и сон.
+        // стопке раз в 20 тактов, после последней — закрытие.
         "unlocking" => {
             world.note_sound(pos.0, pos.1, pos.2, "minecraft:block.vault.open_shutter", 1.0, 1.0);
             set_prop(world, pos, "vault_state", "ejecting");
@@ -1204,26 +1203,19 @@ fn step_vault(world: &mut crate::world::World, pos: (i32, i32, i32), visitors: &
         "ejecting" => {
             vault.step_at = now + 20;
 
-            if vault.to_eject.is_empty() {
-                world.note_sound(pos.0, pos.1, pos.2, "minecraft:block.vault.close_shutter", 1.0, 1.0);
-                world.note_level_event(pos.0, pos.1, pos.2, EVENT_VAULT_DEACTIVATE, 0);
-                set_prop(world, pos, "vault_state", "inactive");
-                vault.connected.clear();
-            } else {
-                let stack = vault.to_eject.remove(0);
-                let ejected = vault.ejected;
-                let total = ejected + vault.to_eject.len() as u32 + 1;
-                // Высота звука растёт от 0,8 до 1,2 к последней стопке
-                // (vault-open: две стопки — 0,8 и 1,2) [проверить на трёх и больше].
-                let pitch = if total <= 1 { 0.8 } else { 0.8 + 0.4 * ejected as f32 / (total - 1) as f32 };
+            let stack = vault.to_eject.remove(0);
+            let ejected = vault.ejected;
+            let total = ejected + vault.to_eject.len() as u32 + 1;
+            // Высота звука растёт от 0,8 до 1,2 к последней стопке
+            // (vault-open: две стопки — 0,8 и 1,2) [проверить на трёх и больше].
+            let pitch = if total <= 1 { 0.8 } else { 0.8 + 0.4 * ejected as f32 / (total - 1) as f32 };
 
-                drop((stack, (centre.0, f64::from(pos.1) + 1.08, centre.2), eject_velocity(rng)));
-                world.note_level_event(pos.0, pos.1, pos.2, EVENT_VAULT_EJECT, 0);
-                world.note_sound(pos.0, pos.1, pos.2, "minecraft:block.vault.eject_item", 1.0, pitch);
-                vault.ejected += 1;
-                // Блок повторяется вместе с данными (vault-open).
-                world.announce_change(pos.0, pos.1, pos.2, block);
-            }
+            drop((stack, (centre.0, f64::from(pos.1) + 1.08, centre.2), eject_velocity(rng)));
+            world.note_level_event(pos.0, pos.1, pos.2, EVENT_VAULT_EJECT, 0);
+            world.note_sound(pos.0, pos.1, pos.2, "minecraft:block.vault.eject_item", 1.0, pitch);
+            vault.ejected += 1;
+            // Блок повторяется вместе с данными (vault-open).
+            world.announce_change(pos.0, pos.1, pos.2, block);
 
             changed = true;
         }
@@ -1385,6 +1377,37 @@ mod tests {
 
         data.write((0, 0, 0), &mut out);
         assert_eq!(Data::read(&mut out.as_slice()), Some(((0, 0, 0), data)));
+    }
+
+    #[test]
+    fn vault_finishes_reward_without_sleeping_between_eligible_players() {
+        let pos = (0, 62, 0);
+        let key = Some("trial_key");
+        let winner = Visitor { id: 1, uuid: [1; 16], at: (0.5, 62.5, 1.5), eye: 1.62, counts: true };
+        let mut rng = crate::mob::Rng::new(1);
+        for (away, active) in [(2.0, true), (4.0, true), (4.25, false), (9.0, false)] {
+            let mut world = crate::world::World::in_memory();
+            world.set_block(0, 62, 0, blocks::state_from_text("vault[vault_state=active]").unwrap());
+            assert_eq!(use_vault(&mut world, pos, winner.uuid, key, 100, 8), Some(true));
+            let other = Visitor { id: 2, uuid: [2; 16], at: (0.5 + away, 62.5, 0.5), counts: false, ..winner };
+            let start = world.watch_events(83);
+            let mut drops = 0;
+            for now in 101..=400 {
+                step_vault(&mut world, pos, &[winner, other], now, &mut rng, &mut |_| drops += 1);
+            }
+            let levels: Vec<_> = world.events_since(start, 83).0.into_iter().filter_map(|event| match event {
+                crate::world::WorldEvent::Level { effect, .. } => Some(effect),
+                _ => None,
+            }).collect();
+            assert!(drops > 0);
+            let mut expected = vec![EVENT_VAULT_EJECT; drops];
+            expected.push(if active { EVENT_VAULT_ACTIVATE } else { EVENT_VAULT_DEACTIVATE });
+            assert_eq!(levels, expected);
+            let Some(Data::Vault(vault)) = world.trial(0, 62, 0) else { panic!("vault") };
+            assert_eq!(vault.connected, if active { vec![other.uuid] } else { vec![] });
+            assert_eq!(use_vault(&mut world, pos, winner.uuid, key, 401, 8), Some(false));
+            assert_eq!(use_vault(&mut world, pos, other.uuid, key, 402, 8), Some(active));
+        }
     }
 
     #[test]

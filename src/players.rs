@@ -186,6 +186,9 @@ pub enum Change {
     /// стойкостью (чёрный ящик, tails-armor-equip-command: на +2 вместе с
     /// атрибутами самого игрока, стойкость первой).
     Armor { uuid: [u8; 16], entity_id: i32, entries: Vec<crate::attributes::Attribute> },
+
+    /// Косметический жест. Подключение получателя само проверит видимость.
+    Pat { actor: i32, target: i32, dimension: crate::dimension::Dimension, chunk: (i32, i32) },
 }
 
 /// Поручение подключению игрока — то, что может сделать только оно само.
@@ -274,8 +277,8 @@ pub enum Order {
 
     /// Возродить умершего игрока (клиент нажал «возродиться»).
     Respawn,
-    /// Личная точка, установленная API плагина.
-    PluginSpawn { point: Option<crate::bed::RespawnPoint> },
+    /// Личная точка по команде или из API плагина.
+    SetRespawn { point: Option<crate::bed::RespawnPoint> },
 
     /// Проснуться: ночь пропущена (tick.rs) — встать с кровати без
     /// сообщения о спящих (вики, Bed: «Passing the night»).
@@ -313,9 +316,8 @@ pub enum Order {
     /// Java и простой текст для остальных.
     KickText { component: Vec<u8>, plain: String },
 
-    /// Точка возрождения (`spawnpoint`, `setworldspawn`): место и, если
-    /// клиенту надо о ней сказать, готовый пакет «точка появления».
-    Spawn { x: f64, y: f64, z: f64, body: Option<Vec<u8>> },
+    /// Общая точка мира не заменяет личную точку игрока.
+    WorldSpawn(crate::world::SpawnPoint),
 
     /// Перейти в другое измерение и встать в это место.
     /// Сообщение в чат только этому игроку (готовый компонент, сетевой
@@ -584,6 +586,10 @@ impl Players {
     /// Сообщает остальным новые атрибуты брони игрока.
     pub fn armor_changed(&mut self, uuid: &[u8; 16], entity_id: i32, entries: Vec<crate::attributes::Attribute>) {
         self.changes.push(Change::Armor { uuid: *uuid, entity_id, entries });
+    }
+
+    pub fn pat(&mut self, actor: i32, target: i32, dimension: crate::dimension::Dimension, chunk: (i32, i32)) {
+        self.changes.push(Change::Pat { actor, target, dimension, chunk });
     }
 
     /// Запоминает скин игрока и сообщает о нём остальным.

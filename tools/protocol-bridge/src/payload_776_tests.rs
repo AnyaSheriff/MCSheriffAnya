@@ -23,7 +23,7 @@ fn section_bytes(entry: &serde_json::Value) -> Vec<u8> {
 fn move_payload(from: JavaVersion, to: JavaVersion, bytes: &[u8], rotation: bool) -> Result<Vec<u8>, Error> {
     let mut cursor = Cursor::new(bytes);
     let mut out = Vec::new();
-    entity_move(&mut cursor, &mut out, from, to, rotation)?;
+    entity_move(&mut cursor, &mut out, from, to, rotation, 0)?;
     if cursor.remaining() != 0 { return Err(Error::Invalid); }
     Ok(out)
 }

@@ -173,7 +173,8 @@ verification. Earlier tick-by-tick 26.1.2 results do not establish full 26.3 par
 | Weather | ✅ | |
 | Known differences | 🟡 | Enderman stare, shulker bullets, riptide side effects, mace wind burst particles |
 | Plugins | 🟡 | WebAssembly plugins and modules, hot `/plugman`, API `mcsa:api` (WIT) — [docs/plugins.md](docs/plugins.md). Java plugin translation via TeaVM/Jar2WASM is available for a supported API subset; new 26.3 Material coverage is partial, with no full Paper/Bukkit compatibility |
-| Multiple protocol versions | ❌ | Planned |
+| Client mods | 🟡 | Selected 1.21.11 features for AppleSkin, PatPat and the FourLegacy demo. [Installation and limits](docs/mods.md). Server mod JARs cannot run directly. |
+| Multiple protocol versions | 🟡 | Java 26.3 and 1.21.11 clients can share a 26.3 world. [Tested interactions and remaining gaps](tools/protocol-bridge/observations-shared-survival.md). |
 | Ender chests, shulker boxes | ❌ | |
 | Packet compression | ❌ | |
 

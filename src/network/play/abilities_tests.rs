@@ -24,7 +24,7 @@ fn reconnect(p: &mut PlayerState, label: &str) -> PlayerState {
     std::fs::create_dir_all(&directory).unwrap();
     p.save_with_catalog(&directory, crate::gameplay_catalog::Catalog::new(crate::gameplay_catalog::Profile::Java26_1_2));
     let saved = playerdata::load(&directory, &p.uuid).unwrap();
-    let joined = PlayerState::new(p.uuid, p.name.clone(), Some(saved), None, 0x7f, 0, p.spawn_point);
+    let joined = PlayerState::new(p.uuid, p.name.clone(), Some(saved), None, 0x7f, 0, p.spawn_point.at);
     std::fs::remove_dir_all(directory).unwrap();
     joined
 }
@@ -181,6 +181,37 @@ async fn self_command_sends_abilities_after_state_was_applied_before_queued_orde
         if packet.id == PLAYER_ABILITIES { flags.push(packet.payload()[0]); }
     }
     assert_eq!(flags, [13, 13]);
+}
+
+#[test]
+fn bed_uses_exit_side_and_explicit_pitch_without_forcing_a_missing_block() {
+    let shared = shared();
+    let mut p = player(0);
+    let pos = (5, 65, 6);
+    let set = |x, y, z, state| {
+        shared.world_in(Dimension::Overworld).lock().unwrap()
+            .set_block_silently(x, y, z, crate::blocks::state_from_text(state).unwrap());
+    };
+    for x in 3..=7 {
+        for z in 3..=8 { set(x, 64, z, "stone"); }
+    }
+    set(5, 65, 5, "red_bed[facing=south,occupied=false,part=foot]");
+    set(5, 65, 6, "red_bed[facing=south,occupied=false,part=head]");
+    for (yaw, pitch, x) in [(0.0, 0.0, 4.5), (90.0, -18.25, 6.5)] {
+        p.respawn = Some(crate::bed::RespawnPoint {
+            dimension: Dimension::Overworld, pos, yaw, pitch, forced: false,
+        });
+        p = reconnect(&mut p, "bed-plugin-look");
+        let target = sleep::respawn_target(&shared, &mut p);
+        assert!(target.bed_spawn && !target.missing);
+        assert_eq!(target.at, (x, 65.0, 6.5));
+        assert_eq!(target.rotation, (crate::bed::yaw_toward(target.at, pos), pitch));
+    }
+    set(5, 65, 6, "air");
+    p.spawn_point.rotation = (42.5, 9.0);
+    let target = sleep::respawn_target(&shared, &mut p);
+    assert!(target.missing && p.respawn.is_none());
+    assert_eq!(target.rotation, (42.5, 9.0));
 }
 
 #[test]

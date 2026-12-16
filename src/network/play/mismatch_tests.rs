@@ -385,6 +385,40 @@ fn modern_confirmation_applies_pose_without_counting_a_walk_or_fall() {
 }
 
 #[tokio::test]
+async fn fabric_channels_before_initial_confirmation_survive_on_774_in_263_only() {
+    use mcsa_protocol::{JavaVersion, Negotiated, content::ContentCodec, wire};
+    use super::super::connection::CryptoStream;
+    use super::super::packet::{frame, compression_threshold, write_bytes};
+    for preview in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = CryptoStream::new(tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap());
+        let mut server = CryptoStream::new(listener.accept().await.unwrap().0);
+        server.protocol = Some(Negotiated { client: JavaVersion::V1_21_11, native: wire::INTERNAL });
+        server.probe_776 = true;
+        if preview {
+            server.content = ContentCodec::white_slab_preview();
+        }
+        client.enable_encryption(&[21; 16]);
+        server.enable_encryption(&[21; 16]);
+        let mut frames = vec![];
+        let mut register = vec![0x15];
+        register.extend(encode_string("minecraft:register"));
+        register.extend_from_slice(b"fabric:recipe_sync\0appleskin:exhaustion\0appleskin:saturation");
+        frame(&mut frames, &register, compression_threshold());
+        frame(&mut frames, &[0, 16], compression_threshold());
+        frame(&mut frames, &[0, 17], compression_threshold());
+        write_bytes(&mut client, &frames).await.unwrap();
+        let mut p = player();
+        p.teleport = 17;
+        p.awaiting_teleport = true;
+        let mut out = Outgoing::new(&mut server);
+        assert!(read_confirm_teleportation(&mut out, &mut p).await.unwrap().is_none());
+        assert!(!p.awaiting_teleport);
+        assert_eq!(p.client_mods.apple.subscribed(), preview);
+    }
+}
+
+#[tokio::test]
 async fn initial_confirmation_waits_for_the_right_id_and_keeps_client_settings() {
     use mcsa_protocol::{JavaVersion, Negotiated, wire, teleport::{Confirmation, Pose}};
     use super::super::connection::CryptoStream;

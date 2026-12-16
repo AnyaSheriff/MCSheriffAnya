@@ -428,14 +428,14 @@ impl mcsa::api::player::Host for PluginCtx {
     fn set_respawn(&mut self, uuid: String, to: Option<wit::Location>) -> Result<(), String> {
         let uuid = parse_uuid(&uuid).ok_or("UUID не разобрать")?;
         let point = match to {
-            Some(to) if to.x.is_finite() && to.x.abs() <= 30_000_000.0 && to.z.is_finite() && to.z.abs() <= 30_000_000.0 && to.y.is_finite() && (-2048.0..=2048.0).contains(&to.y) && to.yaw.is_none_or(f32::is_finite) => Some(crate::bed::RespawnPoint { dimension: dimension_from_wit(to.dimension), pos: (to.x.floor() as i32, to.y.floor() as i32, to.z.floor() as i32), yaw: to.yaw.unwrap_or(0.0), forced: false }),
+            Some(to) if to.x.is_finite() && to.x.abs() <= 30_000_000.0 && to.z.is_finite() && to.z.abs() <= 30_000_000.0 && to.y.is_finite() && (-2048.0..=2048.0).contains(&to.y) && to.yaw.is_none_or(f32::is_finite) && to.pitch.is_none_or(f32::is_finite) => Some(crate::bed::RespawnPoint { dimension: dimension_from_wit(to.dimension), pos: (to.x.floor() as i32, to.y.floor() as i32, to.z.floor() as i32), yaw: to.yaw.unwrap_or(0.0), pitch: to.pitch.unwrap_or(0.0), forced: false }),
             None => None,
             _ => return Err("Недопустимая точка возрождения".into()),
         };
         let mut players = self.shared.players.lock().expect("игроки");
         if !players.members().iter().any(|member| member.uuid == uuid) {return Err("игрока нет на сервере".into());}
         if !players.ui.info.contains_key(&uuid) {return Err("Точка возрождения API пока поддерживается только для Java".into());}
-        players.order(&uuid, Order::PluginSpawn { point });Ok(())
+        players.order(&uuid, Order::SetRespawn { point });Ok(())
     }
 
     fn get_bed_action(&mut self, uuid: String, pos: wit::BlockPos) -> Option<mcsa::api::player::BedAction> {

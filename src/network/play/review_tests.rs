@@ -84,6 +84,85 @@ fn plugin_chest_without_live_handler_cannot_give_out_items_and_close_keeps_curso
     assert_eq!(p.inventory.slots().iter().flatten().filter(|s| s.item == item("stone").item).map(|s| s.count).sum::<i32>(), 3);
 }
 
+#[tokio::test(start_paused = true)]
+async fn death_wakeup_and_regular_chat_pass_share_one_cursor() {
+    let shared = shared();
+    let mut observer = shared.chat.lock().unwrap().watch_deaths(0);
+    let mut component = Vec::new();
+    push_text_component(&mut component, "смерть игрока");
+    {
+        let mut chat = shared.chat.lock().unwrap();
+        chat.push("до удара".into());
+        chat.push_death("для консоли".into(), [1; 16], Some(component));
+        chat.push("после удара".into());
+    }
+    let before = tokio::time::Instant::now();
+    assert!(observer.has_changed().unwrap());
+    observer.changed().await.unwrap();
+    assert_eq!(*observer.borrow_and_update(), 2);
+    for (uuid, expected) in [
+        ([1; 16], vec!["до удара", "после удара"]),
+        ([2; 16], vec!["до удара", "смерть игрока", "после удара"]),
+    ] {
+        let mut sent = 0;
+        let mut out = Outgoing::capture();
+        send_pending_chat(&mut out, &shared, &uuid, &mut sent).await.unwrap();
+        send_pending_chat(&mut out, &shared, &uuid, &mut sent).await.unwrap();
+        assert_eq!(sent, 3);
+        let mut bytes = out.queued();
+        for line in expected {
+            let packet = read_packet(&mut bytes).await.unwrap();
+            assert_eq!(packet.id, SYSTEM_CHAT);
+            let mut payload = Vec::new();
+            push_text_component(&mut payload, line);
+            payload.push(0);
+            assert_eq!(packet.payload(), payload);
+        }
+        assert!(bytes.is_empty());
+    }
+    assert_eq!(before, tokio::time::Instant::now());
+}
+
+#[tokio::test(start_paused = true)]
+async fn death_wakeup_flushes_once_and_a_late_signal_leaves_new_chat_for_the_tick() {
+    let shared = shared();
+    let uuid = [2; 16];
+    let mut sent = 0;
+    let mut deaths = shared.chat.lock().unwrap().watch_deaths(sent);
+    let (mut writer, mut reader) = tokio::io::duplex(1024);
+    let mut out = Outgoing::duplex(&mut writer);
+    let before = tokio::time::Instant::now();
+    shared.chat.lock().unwrap().push_death("первая".into(), [1; 16], None);
+    deaths.changed().await.unwrap();
+    flush_death_chat(&mut out, &shared, &uuid, &mut sent, &mut deaths).await.unwrap();
+    assert!(out.queued().is_empty());
+    assert_eq!(sent, 1);
+    // У второй строки сначала успела обычная рассылка, а затем пришёл сигнал.
+    shared.chat.lock().unwrap().push_death("вторая".into(), [1; 16], None);
+    send_pending_chat(&mut out, &shared, &uuid, &mut sent).await.unwrap();
+    out.flush().await.unwrap();
+    shared.chat.lock().unwrap().push("третья".into());
+    deaths.changed().await.unwrap();
+    flush_death_chat(&mut out, &shared, &uuid, &mut sent, &mut deaths).await.unwrap();
+    assert_eq!(sent, 2);
+    send_pending_chat(&mut out, &shared, &uuid, &mut sent).await.unwrap();
+    out.flush().await.unwrap();
+    drop(out);
+    drop(writer);
+    for line in ["первая", "вторая", "третья"] {
+        let packet = read_packet(&mut reader).await.unwrap();
+        let mut payload = Vec::new();
+        push_text_component(&mut payload, line);
+        payload.push(0);
+        assert_eq!(packet.id, SYSTEM_CHAT);
+        assert_eq!(packet.payload(), payload);
+    }
+    let mut rest = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest).await.unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(before, tokio::time::Instant::now());
+}
+
 #[tokio::test]
 async fn advancement_completion_enqueues_one_announcement_for_console_and_chat() {
     let shared=shared();let mut p=player();

@@ -46,6 +46,10 @@ mod host;
 #[cfg(feature = "plugins")]
 mod priority;
 #[cfg(feature = "plugins")]
+pub(crate) mod race_menu;
+#[cfg(feature = "plugins")]
+pub(crate) use enabled::{client_races, race_generation};
+#[cfg(feature = "plugins")]
 mod manifest;
 #[cfg(feature = "plugins")]
 mod plugman;
@@ -88,7 +92,7 @@ pub enum ChatOutcome {
 mod enabled {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{OnceLock, mpsc};
 
     use super::api::mcsa::api::types as wit;
@@ -116,6 +120,10 @@ mod enabled {
 
         fn publish(&self) {
             ACTIVE.store(self.host.as_ref().is_some_and(|host| !host.is_empty()), Ordering::Relaxed);
+            let generation = self.host.as_ref().map_or(0, |host| host.race_generation);
+            if generation != RACE_GENERATION.load(Ordering::Relaxed) {
+                RACE_GENERATION.store(generation, Ordering::Release);
+            }
         }
     }
 
@@ -124,6 +132,8 @@ mod enabled {
     /// Очередь работ потоку плагинов.
     static JOBS: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
     static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static RACE_GENERATION: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) fn race_generation() -> usize { RACE_GENERATION.load(Ordering::Acquire) }
     static STOPPING: AtomicBool = AtomicBool::new(false);
     pub fn stopping() -> bool {STOPPING.load(Ordering::Relaxed)}
 
@@ -264,6 +274,10 @@ mod enabled {
         }
 
         call(default, |slot| slot.host.as_mut().map(call_host))
+    }
+
+    pub(crate) fn client_races(uuid: String, name: String, request: race_menu::Request) -> Option<race_menu::Reply> {
+        with_host(None, move |host| host.client_races(uuid, name, request))
     }
 
     pub fn tick(now: u64) {

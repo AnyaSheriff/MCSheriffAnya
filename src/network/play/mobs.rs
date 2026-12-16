@@ -15,7 +15,7 @@
 //   земле»), поворот, поворот головы; раз в 60 тактов место уходит в любом
 //   случае. Ушибленному скорость уходит ещё раз в самом конце.
 // - Свойства — каждый такт, что изменились; атрибуты (скорость шага) —
-//   на третьем такте жизни и после правки данных командой.
+//   обычно на третьем такте жизни, раньше при изменении свойств моба.
 //
 // Что не сверено, помечено «[проверить]».
 
@@ -121,6 +121,7 @@ type Property = (u8, i32, Vec<u8>);
 pub(super) struct ShownMob {
     place: (f64, f64, f64),
     grid: (i64, i64, i64),
+    last_tracking_tick: u64,
     yaw: u8,
     pitch: u8,
     head: u8,
@@ -189,6 +190,10 @@ pub(super) async fn send_allay_health(stream: &mut Outgoing<'_>, entity_id: i32,
 /// 17 — заряжен, 18 — подожжён; у паука 16 — флаги (1 — лезет по стене);
 /// у скелета 16 — превращение в бродягу.
 fn properties(mob: &Mob) -> Vec<Property> {
+    tracked_properties(mob, &[])
+}
+
+fn tracked_properties(mob: &Mob, previous: &[Property]) -> Vec<Property> {
     // Свечение (0x40): у разбойников после звона колокола (raid.rs);
     // невидимость (0x20): торговец, выпивший зелье.
     let fire = u8::from(mob.vitals.fire > 0) | if mob.vitals.has_effect(crate::survival::EffectKind::Glowing) { 0x40 } else { 0 } | if mob.land.invisible || mob.vitals.has_effect(crate::survival::EffectKind::Invisibility) { 0x20 } else { 0 };
@@ -269,7 +274,17 @@ fn properties(mob: &Mob) -> Vec<Property> {
         super::vitals::push_effect_particles(&mut particles, &mob.vitals.mob_effect_colors());
         // Ключ и вид уже в записи — оставляем одно значение.
         particles.drain(..1 + encode_varint(TYPE_PARTICLES).len());
-        out.insert(5, (10, TYPE_PARTICLES, particles));
+        let slot = if out[4].0 == 8 { 6 } else { 5 };
+        out.insert(slot, (10, TYPE_PARTICLES, particles));
+        if mob.catalog.profile() == crate::gameplay_catalog::Profile::Preview26_3 {
+            // mob-effect-visibility-777. Когда все эффекты скрыты, флаг 11
+            // включён. Снятие последнего эффекта оставляет прежнее значение.
+            let before = previous.iter().find(|p| p.0 == 11);
+            let ambient = mob.vitals.effects_ambient().unwrap_or_else(|| before.is_some_and(|p| p.2 == [1]));
+            if ambient || before.is_some() {
+                out.insert(slot + 1, (11, TYPE_BOOL, vec![u8::from(ambient)]));
+            }
+        }
     }
 
     // minecraft-data 26.1: AgeableMob.age_locked, индекс 17.
@@ -707,6 +722,7 @@ fn is_default(entry: &Property, kind: Kind) -> bool {
         (0 | 4 | 6 | 15 | 16, _) => value.iter().all(|byte| *byte == 0),
         (9, _) => value.as_slice() == float(1.0),
         (10, _) => value.as_slice() == [0],
+        (11, _) if entry.1 == TYPE_BOOL => value.as_slice() == [0],
         (18, Kind::Sheep) => value.iter().all(|byte| *byte == 0),
         (18, Kind::Creeper) | (17, Kind::Creeper) => value.iter().all(|byte| *byte == 0),
         (8, Kind::WanderingTrader) => value.as_slice() == [0],
@@ -808,6 +824,7 @@ async fn send_mob(stream: &mut Outgoing<'_>, mob: &Mob) -> io::Result<ShownMob> 
     Ok(ShownMob {
         place: (mob.x, mob.y, mob.z),
         grid: grid_of((mob.x, mob.y, mob.z)),
+        last_tracking_tick: mob.ticks,
         yaw: cart_angle(mob.yaw),
         pitch: cart_angle(mob.pitch),
         head: cart_angle(mob.head_yaw),
@@ -1511,6 +1528,127 @@ pub(super) async fn send_released_mob(stream: &mut Outgoing<'_>, shared: &Shared
     Ok(())
 }
 
+/// Обычное слежение и последний такт используют одну сетку и те же
+/// пороги движения. В журнал уходит снимок до шага физики.
+async fn send_motion(
+    stream: &mut Outgoing<'_>,
+    mob: &items::MobMotion,
+    shown: &mut ShownMob,
+    due: bool,
+    impulse: bool,
+) -> io::Result<()> {
+    let speed = mob.speed;
+    let whole = mob.position;
+    let change = (speed.0 - shown.speed.0).powi(2) + (speed.1 - shown.speed.1).powi(2) + (speed.2 - shown.speed.2).powi(2);
+    // Иссушитель скорость сам по себе не шлёт — только после толчка
+    // (wither-summon: падение без пакетов скорости, при ударе — 0,4).
+    let tracked = mob.kind != Kind::Wither || impulse;
+
+    if !tracked {
+        // Не шлёт, но знает: после /kill скорость уходит один раз, в
+        // конце (wither-summon).
+        shown.speed = speed;
+    } else if change > SPED || (speed == (0.0, 0.0, 0.0) && shown.speed != (0.0, 0.0, 0.0)) {
+        send_velocity(stream, mob.entity_id, speed).await?;
+        shown.speed = speed;
+    }
+
+    if due {
+        let place = (whole.x, whole.y, whole.z);
+        let grid = grid_of(place);
+        let moved = (place.0 - shown.place.0).powi(2) + (place.1 - shown.place.1).powi(2) + (place.2 - shown.place.2).powi(2) >= MOVED;
+        // Кристалл Края — не живое существо: нулевой сдвиг раз в 60 тактов у него не
+        // шлётся (чёрный ящик, dragon-crystal-heal: кристалл стоял 80 тактов, у оригинала
+        // на +60 ничего, у дракона рядом — шлётся); сдвиг при появлении (такт 0) — как у всех
+        // [проверить: другие неживые].
+        let forced = mob.ticks.is_multiple_of(FORCED) && (!matches!(mob.kind, Kind::EndCrystal | Kind::LeashKnot) || mob.ticks == 0);
+        let (yaw, pitch) = (cart_angle(whole.yaw), cart_angle(whole.pitch));
+        let turned = yaw != shown.yaw || pitch != shown.pitch;
+        let step = (grid.0 - shown.grid.0, grid.1 - shown.grid.1, grid.2 - shown.grid.2);
+        let fits = |value: i64| i16::try_from(value).is_ok();
+
+        if mob.teleports != shown.teleports || (mob.kind == Kind::HappyGhast && mob.still) || whole.on_ground != shown.on_ground || !(fits(step.0) && fits(step.1) && fits(step.2)) {
+            send_teleport_with_speed(stream, mob.entity_id, whole, speed).await?;
+            (shown.place, shown.grid, shown.yaw, shown.pitch) = (place, grid, yaw, pitch);
+            shown.on_ground = whole.on_ground;
+            shown.teleports = mob.teleports;
+        } else if moved || forced || turned {
+            let position = moved || forced;
+            let kind = match (position, turned) {
+                (true, true) => ENTITY_POSITION_AND_ROTATION,
+                (true, false) => ENTITY_POSITION,
+                (false, _) => ENTITY_ROTATION,
+            };
+            let mut body = encode_varint(kind);
+
+            body.extend_from_slice(&encode_varint(mob.entity_id));
+
+            if kind != ENTITY_ROTATION {
+                push_i16(&mut body, step.0 as i16);
+                push_i16(&mut body, step.1 as i16);
+                push_i16(&mut body, step.2 as i16);
+                (shown.place, shown.grid) = (place, grid);
+            }
+
+            if kind != ENTITY_POSITION {
+                body.push(yaw);
+                body.push(pitch);
+                (shown.yaw, shown.pitch) = (yaw, pitch);
+            }
+
+            body.push(u8::from(whole.on_ground));
+            shown.on_ground = whole.on_ground;
+            if position {
+                let ticks = mob.ticks.saturating_sub(shown.last_tracking_tick).min(EVERY);
+                stream.send_entity_step(&body, ticks as u8).await?;
+            } else {
+                write_body(stream, body).await?;
+            }
+        }
+
+        // Поворот головы — отдельным пакетом.
+        let head = cart_angle(mob.head_yaw);
+
+        if head != shown.head {
+            let mut body = encode_varint(ROTATE_HEAD);
+
+            body.extend_from_slice(&encode_varint(mob.entity_id));
+            body.push(head);
+            write_body(stream, body).await?;
+            shown.head = head;
+        }
+        // mob-timed-fall-777 и mob-final-fall-777. Считаем от последней
+        // сверки, даже если на ней менялись только здоровье или скорость.
+        // У первого шага нет интервала. Пропущенные сверки [проверить].
+        shown.last_tracking_tick = mob.ticks;
+    }
+
+    Ok(())
+}
+
+/// Чёрный ящик mob-final-movement-777 и mob-final-fall-777. Сверка
+/// на тактах 60 и 120 и очередной шаг падения уходят до события 60.
+/// Снимок нужен только тем, кому уже показан моб.
+pub(super) async fn send_final_motion(
+    stream: &mut Outgoing<'_>,
+    mob: &items::MobMotion,
+    mobs: &mut HashMap<i32, ShownMob>,
+) -> io::Result<()> {
+    let Some(shown) = mobs.get_mut(&mob.entity_id) else { return Ok(()); };
+    if !stream.can_reference_entity(mob.entity_id) { return Ok(()); }
+    let due = mob.ticks.is_multiple_of(EVERY);
+    let impulse = mob.impulses != shown.impulses;
+    if due || impulse {
+        send_motion(stream, mob, shown, due, impulse).await?;
+    }
+    if impulse {
+        send_velocity(stream, mob.entity_id, mob.speed).await?;
+        shown.impulses = mob.impulses;
+        shown.speed = mob.speed;
+    }
+    Ok(())
+}
+
 /// Конец такта у мобов: те, кто вошёл в дальность, показываются; ушедшие —
 /// убираются; у показанных рассылается изменившееся.
 pub(super) async fn send_mob_ticks(stream: &mut Outgoing<'_>, shared: &Shared, player: &mut PlayerState) -> io::Result<()> {
@@ -1541,7 +1679,9 @@ pub(super) async fn send_mob_ticks(stream: &mut Outgoing<'_>, shared: &Shared, p
             send_boss_remove(stream, entity_id).await?;
         }
 
-        send_remove_entity(stream, entity_id).await?;
+        if stream.can_reference_entity(entity_id) {
+            send_remove_entity(stream, entity_id).await?;
+        }
         player.seen_mobs.remove(&entity_id);
     }
 
@@ -1569,90 +1709,21 @@ pub(super) async fn send_mob_ticks(stream: &mut Outgoing<'_>, shared: &Shared, p
         // 0,-0.078 вместе с 18=true на +1, а не на +3; shulker-ai: поворот
         // головы вместе с раскрытием).
         // Лошадь на свойствах слежение вне очереди не гонит (чёрный ящик, horse-jump: 18=34 на +42, сверка на +45).
-        let dirty = !shown.first && !crate::mob::horse::equine(mob.kind) && (properties(mob) != shown.properties || mob.vitals.effect_gives != shown.effect_gives);
-        let due = mob.ticks % EVERY == 0 || dirty;
+        let now = tracked_properties(mob, &shown.properties);
+        let current = mob.catalog.profile() == crate::gameplay_catalog::Profile::Preview26_3;
+        // Повторная выдача с видимыми частицами обновляет их даже при том
+        // же цвете. Пустой список нужен только при исчезновении частиц.
+        let repeat_particles = mob.vitals.effect_gives != shown.effect_gives
+            && (!current || now.iter().any(|p| p.0 == 10 && p.2 != [0]));
+        let dirty = !shown.first && !crate::mob::horse::equine(mob.kind) && (now != shown.properties || repeat_particles);
+        let due = mob.ticks.is_multiple_of(EVERY) || dirty;
 
         if due || impulse {
-            let change = (speed.0 - shown.speed.0).powi(2) + (speed.1 - shown.speed.1).powi(2) + (speed.2 - shown.speed.2).powi(2);
-            // Иссушитель скорость сам по себе не шлёт — только после толчка
-            // (wither-summon: падение без пакетов скорости, при ударе — 0,4).
-            let tracked = mob.kind != Kind::Wither || impulse;
-
-            if !tracked {
-                // Не шлёт, но знает: после /kill скорость уходит один раз, в
-                // конце (wither-summon).
-                shown.speed = speed;
-            } else if change > SPED || (speed == (0.0, 0.0, 0.0) && shown.speed != (0.0, 0.0, 0.0)) {
-                send_velocity(stream, mob.entity_id, speed).await?;
-                shown.speed = speed;
-            }
-
-            if due {
-                let place = (mob.x, mob.y, mob.z);
-                let grid = grid_of(place);
-                let moved = (place.0 - shown.place.0).powi(2) + (place.1 - shown.place.1).powi(2) + (place.2 - shown.place.2).powi(2) >= MOVED;
-                // Кристалл Края — не живое существо: нулевой сдвиг раз в 60 тактов у него не
-                // шлётся (чёрный ящик, dragon-crystal-heal: кристалл стоял 80 тактов, у оригинала
-                // на +60 ничего, у дракона рядом — шлётся); сдвиг при появлении (такт 0) — как у всех
-                // [проверить: другие неживые].
-                let forced = mob.ticks % FORCED == 0 && (!matches!(mob.kind, Kind::EndCrystal | Kind::LeashKnot) || mob.ticks == 0);
-                let (yaw, pitch) = (cart_angle(mob.yaw), cart_angle(mob.pitch));
-                let turned = yaw != shown.yaw || pitch != shown.pitch;
-                let step = (grid.0 - shown.grid.0, grid.1 - shown.grid.1, grid.2 - shown.grid.2);
-                let fits = |value: i64| i16::try_from(value).is_ok();
-                let whole = Position { x: mob.x, y: mob.y, z: mob.z, yaw: mob.yaw, pitch: mob.pitch, on_ground: mob.on_ground };
-
-                if mob.teleports != shown.teleports || (mob.kind == Kind::HappyGhast && mob.newmobs.still > 0) || mob.on_ground != shown.on_ground || !(fits(step.0) && fits(step.1) && fits(step.2)) {
-                    send_teleport_with_speed(stream, mob.entity_id, whole, speed).await?;
-                    (shown.place, shown.grid, shown.yaw, shown.pitch) = (place, grid, yaw, pitch);
-                    shown.on_ground = mob.on_ground;
-                    shown.teleports = mob.teleports;
-                } else if moved || forced || turned {
-                    let position = moved || forced;
-                    let kind = match (position, turned) {
-                        (true, true) => ENTITY_POSITION_AND_ROTATION,
-                        (true, false) => ENTITY_POSITION,
-                        (false, _) => ENTITY_ROTATION,
-                    };
-                    let mut body = encode_varint(kind);
-
-                    body.extend_from_slice(&encode_varint(mob.entity_id));
-
-                    if kind != ENTITY_ROTATION {
-                        push_i16(&mut body, step.0 as i16);
-                        push_i16(&mut body, step.1 as i16);
-                        push_i16(&mut body, step.2 as i16);
-                        (shown.place, shown.grid) = (place, grid);
-                    }
-
-                    if kind != ENTITY_POSITION {
-                        body.push(yaw);
-                        body.push(pitch);
-                        (shown.yaw, shown.pitch) = (yaw, pitch);
-                    }
-
-                    body.push(u8::from(mob.on_ground));
-                    shown.on_ground = mob.on_ground;
-                    write_body(stream, body).await?;
-                }
-
-                // Поворот головы — отдельным пакетом.
-                let head = cart_angle(mob.head_yaw);
-
-                if head != shown.head {
-                    let mut body = encode_varint(ROTATE_HEAD);
-
-                    body.extend_from_slice(&encode_varint(mob.entity_id));
-                    body.push(head);
-                    write_body(stream, body).await?;
-                    shown.head = head;
-                }
-            }
+            send_motion(stream, &items::MobMotion::from(mob), &mut shown, due, impulse).await?;
         }
 
         // Свойства: в первый прогон — все не по умолчанию ещё раз, потом
         // только изменившиеся.
-        let now = properties(mob);
         let changed: Vec<&Property> = if shown.first {
             // У дракона здоровье в первый прогон уходит и равное единице: оно
             // «грязное» с рождения (чёрный ящик, dragon-death: `9=1 15=1`).
@@ -1660,7 +1731,7 @@ pub(super) async fn send_mob_ticks(stream: &mut Outgoing<'_>, shared: &Shared, p
         } else {
             // Воздух дельфина уходит заново каждый такт (чёрный ящик water-spawn-all: `1=4800`
             // даже у NoAI, начиная со 2-го такта).
-            now.iter().filter(|entry| !shown.properties.contains(entry) || (mob.kind == Kind::Dolphin && entry.0 == 1) || (entry.0 == 10 && mob.vitals.effect_gives != shown.effect_gives)).collect()
+            now.iter().filter(|entry| !shown.properties.contains(entry) || (mob.kind == Kind::Dolphin && entry.0 == 1) || (entry.0 == 10 && repeat_particles)).collect()
         };
 
         send_properties_at(stream, mob.entity_id, &changed, Some(mob.tame.clock)).await?;
@@ -1751,10 +1822,13 @@ pub(super) async fn send_mob_ticks(stream: &mut Outgoing<'_>, shared: &Shared, p
 
         shown.first = false;
 
-        // Атрибуты: на третьем такте жизни и после каждой правки данных.
+        // mob-first-attributes-777 и mob-early-changes-777. При изменении
+        // здоровья или свечения до третьего такта первые атрибуты приходят
+        // вместе со свойствами. Уже отправленные на третьем такте не повторяем.
         let attributes_due = if mob.kind == Kind::Wither && mob.wither.built { 1 } else { attributes_at(mob) };
-
-        let sent_base = (!shown.attributes_sent && mob.ticks >= attributes_due) || (mob.kind != Kind::ArmorStand && mob.attr_changes != shown.attr_changes);
+        let early = current && dirty && attributes_due == EVERY && (1..EVERY).contains(&mob.ticks);
+        let sent_base = (!shown.attributes_sent && (early || mob.ticks >= attributes_due))
+            || (mob.kind != Kind::ArmorStand && mob.attr_changes != shown.attr_changes);
         if sent_base {
             if shown.attributes_sent && mob.kind == Kind::Wolf {
                 send_wolf_reload(stream, mob).await?;
@@ -1841,6 +1915,7 @@ pub(super) async fn send_orb(stream: &mut Outgoing<'_>, orb: &XpOrb) -> io::Resu
     Ok(ShownMob {
         place: (orb.x, orb.y, orb.z),
         grid: grid_of((orb.x, orb.y, orb.z)),
+        last_tracking_tick: orb.ticks,
         yaw: 0,
         pitch: 0,
         head: 0,
@@ -1892,6 +1967,11 @@ pub(super) async fn orb_before_pickup(stream: &mut Outgoing<'_>, entity_id: i32,
 /// прогон свойство «значение» — ещё раз.
 async fn send_orb_ticks(stream: &mut Outgoing<'_>, player: &mut PlayerState, orbs: &[XpOrb]) -> io::Result<()> {
     for orb in orbs {
+        // Снимок конца такта иногда старше записи Taken. Пока он не сменился,
+        // уже подобранный шарик не должен снова появляться или двигаться.
+        if player.seen_mobs.contains_key(&orb.entity_id) && !stream.can_reference_entity(orb.entity_id) {
+            continue;
+        }
         let mut shown = match player.seen_mobs.remove(&orb.entity_id) {
             Some(shown) => shown,
             None => send_orb(stream, orb).await?,
@@ -1983,6 +2063,9 @@ pub(super) fn water_test_properties(mob: &Mob) -> Vec<Property> { properties(mob
 pub(super) fn water_test_spawn_properties(mob: &Mob) -> Vec<Property> {
     properties(mob).into_iter().filter(|entry| !is_default(entry,mob.kind)).collect()
 }
+
+#[cfg(test)]
+mod tracking_tests;
 
 #[cfg(test)]
 mod small_tests {
@@ -2160,6 +2243,10 @@ mod egg_variant_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "orb_tracking_tests.rs"]
+mod orb_tracking_tests;
 
 #[cfg(test)]
 mod orb_pickup_tests {

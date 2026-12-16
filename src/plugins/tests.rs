@@ -21,6 +21,45 @@ fn example_file(name: &str) -> Option<PathBuf> {
     Some(file)
 }
 
+#[test]
+fn race_menu_requires_one_trusted_owner_and_preserves_choice_across_reload() {
+    use super::race_menu::Request;
+    let root = server_root("client-races");
+    for (folder, name) in [("plugins", "ordinary"), ("modules", "first"), ("modules", "second")] {
+        assert!(install(&root, folder, "race-demo", name, ""));
+    }
+    let mut host = Host::new(shared(), root).unwrap();
+    let uuid = crate::network::login::format_uuid(&[1; 16]);
+    let choose = ("coast".to_string(), "pilot".to_string());
+    assert!(host.load("ordinary").unwrap_err().contains("доверенному"));
+    host.load("first").unwrap();
+    assert!(host.load("second").unwrap_err().contains("другой модуль"));
+    let first = host.client_races(uuid.clone(), "Alice".into(), Request::Open).unwrap();
+    assert_eq!(first.offered.len(), 2);
+    assert!(first.offered.contains_key(&choose));
+    host.unload("first").unwrap();
+    assert_eq!(first.owner.strong_count(), 0);
+    host.load("first").unwrap();
+    let stale = Request::Select(first.owner, choose.clone());
+    assert!(host.client_races(uuid.clone(), "Alice".into(), stale).is_none());
+    let current = host.client_races(uuid.clone(), "Alice".into(), Request::Open).unwrap();
+    assert_eq!(current.offered.len(), 2);
+    let selected = Request::Select(current.owner, choose);
+    let result = host.client_races(uuid.clone(), "Alice".into(), selected).unwrap();
+    assert!(result.offered.is_empty());
+    let confirmed: serde_json::Value = serde_json::from_str(&result.json).unwrap();
+    assert_eq!(confirmed["profile"]["race"], "pilot");
+    assert_eq!(confirmed["open"], false);
+    host.unload("first").unwrap();
+    host.load("first").unwrap();
+    let saved = host.client_races(uuid, "Alice".into(), Request::Open).unwrap();
+    assert!(saved.offered.is_empty());
+    let restored: serde_json::Value = serde_json::from_str(&saved.json).unwrap();
+    assert_eq!(restored["profile"], confirmed["profile"]);
+    let other = crate::network::login::format_uuid(&[2; 16]);
+    assert_eq!(host.client_races(other, "Bob".into(), Request::Open).unwrap().offered.len(), 2);
+}
+
 /// Своя папка на каждый вызов: параллельные проверки не удаляют чужие ops.
 fn server_root(label: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -344,6 +383,23 @@ fn quit_and_player_command_events_reach_plugins() {
 
 #[test]
 fn plugman_and_plugin_commands_go_through_the_command_runner() {
+    // У настоящей очереди плагинов флаги ACTIVE и STOPPING общие для
+    // процесса. Загрузка hello посреди соседнего теста меняла цели мобов
+    // и выключала параллельный расчёт между двумя сравниваемыми тактами.
+    const CHILD: &str = "MCSA_PLUGMAN_TEST_CHILD";
+    const TEST: &str = "plugins::tests::plugman_and_plugin_commands_go_through_the_command_runner";
+    const DONE: &str = "MCSA_PLUGMAN_TEST_COMPLETED";
+    if std::env::var(CHILD).as_deref() != Ok(TEST) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, TEST)
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains(DONE),
+            "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
     let root = server_root("plugman");
 
     if !install(&root, "plugins", "hello", "hello", "") {
@@ -379,6 +435,7 @@ fn plugman_and_plugin_commands_go_through_the_command_runner() {
 
     super::shutdown();
     assert!(!super::active());
+    println!("{DONE}");
 }
 
 /// Замер только хозяина: ни сеть, ни такт, ни сервер не запускаются.
@@ -809,11 +866,12 @@ fn plugin_respawn_points_are_validated_and_queued_without_changing_worlds() {
     let shared = shared();java_info(&shared);
     let mut host = Host::new(Arc::clone(&shared), root).unwrap();host.load("hello").unwrap();
     let ctx = host.loaded[0].store.data_mut();let uuid = crate::network::login::format_uuid(&[1;16]);
-    let point = wit::Location {dimension: wit::Dimension::Nether, x: -0.5, y: 70.0, z: 1.5, yaw: Some(90.0), pitch: None};
+    let point = wit::Location {dimension: wit::Dimension::Nether, x: -0.5, y: 70.0, z: 1.5, yaw: Some(90.0), pitch: Some(12.5)};
     assert!(ctx.set_respawn(uuid.clone(), Some(wit::Location {x: f64::NAN, ..point})).is_err());
+    assert!(ctx.set_respawn(uuid.clone(), Some(wit::Location {pitch: Some(f32::INFINITY), ..point})).is_err());
     assert!(ctx.set_respawn(uuid.clone(), Some(point)).is_ok());
     let orders = shared.players.lock().unwrap().take_orders(&[1;16]);
-    assert!(orders.iter().any(|order| matches!(order, crate::players::Order::PluginSpawn {point: Some(point)} if point.dimension == crate::dimension::Dimension::Nether && point.pos == (-1,70,1) && !point.forced)));
+    assert!(orders.iter().any(|order| matches!(order, crate::players::Order::SetRespawn {point: Some(point)} if point.dimension == crate::dimension::Dimension::Nether && point.pos == (-1,70,1) && point.pitch == 12.5 && !point.forced)));
     assert_eq!(shared.players.lock().unwrap().members()[0].dimension, crate::dimension::Dimension::Overworld);
     assert!(ctx.set_respawn(uuid, None).is_ok());
 }

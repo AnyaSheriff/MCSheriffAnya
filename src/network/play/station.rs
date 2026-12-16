@@ -161,6 +161,36 @@ fn compute(shared: &Shared, player: &mut PlayerState) -> (Option<Stack>, Vec<i16
     }
 }
 
+/// У клиента 1.21.11 один видимый ID у камня и нескольких минералов.
+/// Список рецептов принадлежит подключению, выбор и расход — серверному окну.
+pub(super) async fn sync_stonecutter_recipes(
+    stream: &mut Outgoing<'_>,
+    player: &mut PlayerState,
+    catalog: crate::gameplay_catalog::Catalog,
+) -> io::Result<()> {
+    let stack = player.window.as_ref()
+        .filter(|window| window.station.as_ref().is_some_and(|s| s.kind == Station::Stonecutter))
+        .and_then(|window| window.shown[0]);
+    let input = stack.map(|s| s.item);
+    if input == player.stonecutter_input { return Ok(()); }
+    let target = stream.client_version();
+    let focus = crate::stonecutter::recipe_focus_key(catalog, target, input);
+    let old = crate::stonecutter::recipe_focus_key(catalog, target, player.stonecutter_input);
+    if focus != old {
+        // Клиент мог уже предсказать этот же видимый ID. Два обновления
+        // ячейки заставляют его заново выбрать рецепты для текущего входа.
+        if stack.is_some() {
+            send_window_slot(stream, player, 0, None).await?;
+        }
+        write_body(stream, crate::stonecutter::recipe_packet_for_client(catalog, target, input)).await?;
+        if stack.is_some() {
+            send_window_slot(stream, player, 0, stack).await?;
+        }
+    }
+    player.stonecutter_input = input;
+    Ok(())
+}
+
 /// Ячейки станка поменялись: новый итог и свойства — клиенту то, что
 /// изменилось.
 fn refresh(shared: &Shared, player: &mut PlayerState, reaction: &mut Reaction) {
@@ -769,6 +799,144 @@ pub(super) fn still_there(shared: &Shared, player: &PlayerState, window: &OpenWi
         refresh(&shared,&mut p,&mut reaction);button(&shared,&mut p,1,0,&mut reaction);
         assert!(p.window.as_ref().unwrap().shown[1].is_none());assert_eq!(stonecut_input(&p).unwrap().count,2);
     }
+    async fn stonecut_packets(stream: &Outgoing<'_>, offset: usize) -> Vec<crate::network::packet::PacketInfo> {
+        let mut bytes = &stream.queued()[offset..];
+        let mut packets = Vec::new();
+        while !bytes.is_empty() {
+            packets.push(crate::network::packet::read_packet(&mut bytes).await.unwrap());
+        }
+        packets
+    }
+
+    fn assert_stonecut_declaration(
+        packet: &crate::network::packet::PacketInfo, catalog: crate::gameplay_catalog::Catalog, input: Option<i32>,
+    ) {
+        use mcsa_protocol::{JavaVersion, client_774, items, wire};
+        let native = crate::stonecutter::recipe_packet_for_client(catalog, JavaVersion::V1_21_11, input);
+        let context = wire::Context {
+            items: items::Context { content: catalog.content_codec(), ..Default::default() },
+            ..Default::default()
+        };
+        let expected = client_774::clientbound(&mut Default::default(), &native, context).unwrap();
+        assert_eq!(packet.id, 0x83);
+        assert_eq!(packet.body.as_slice(), expected.as_ref());
+    }
+
+    fn assert_stonecut_slot(
+        packet: &crate::network::packet::PacketInfo, catalog: crate::gameplay_catalog::Catalog,
+        revision: i32, expected: Option<(u32, u32)>,
+    ) {
+        use mcsa_protocol::{JavaVersion, items};
+        assert_eq!(packet.id, 0x14);
+        let mut input = Cursor::new(packet.payload());
+        assert_eq!(input.varint(), Some(1));
+        assert_eq!(input.varint(), Some(revision));
+        assert_eq!(input.u16(), Some(0));
+        let slot_bytes = &packet.payload()[input.offset..];
+        let context = items::Context { content: catalog.content_codec(), ..Default::default() };
+        let (stack, used) = items::decode(JavaVersion::V1_21_11, slot_bytes, false, context).unwrap();
+        assert_eq!(used, slot_bytes.len());
+        assert_eq!(stack.map(|stack| (stack.item, stack.count)), expected);
+    }
+
+    #[tokio::test]
+    async fn stonecutter_774_sync_is_per_player_and_restores_the_default_on_clear_and_close() {
+        use crate::gameplay_catalog::Profile;
+        use mcsa_protocol::JavaVersion;
+        let (shared, mut player) = stonecut_fixture(Profile::Preview26_3, 1);
+        let (_, mut other) = stonecut_fixture(Profile::Preview26_3, 1);
+        other.uuid = [240; 16];
+        let catalog = shared.catalog();
+        let item = |name| catalog.item_named(name).unwrap().unwrap();
+        let stone = item("stone") as u32;
+        let mut stream = Outgoing::capture_774_or_777(JavaVersion::V1_21_11);
+        let mut other_stream = Outgoing::capture_774_or_777(JavaVersion::V1_21_11);
+
+        sync_stonecutter_recipes(&mut stream, &mut player, catalog).await.unwrap();
+        player.window.as_mut().unwrap().shown[0] = Some(Stack::new(stone as i32, 1));
+        sync_stonecutter_recipes(&mut stream, &mut player, catalog).await.unwrap();
+        assert!(stream.queued().is_empty());
+
+        for name in ["sulfur", "cinnabar", "potent_sulfur"] {
+            let focus = item(name);
+            let start = stream.queued().len();
+            let revision = player.state_id;
+            player.window.as_mut().unwrap().shown[0] = Some(Stack::new(focus, 2));
+            sync_stonecutter_recipes(&mut stream, &mut player, catalog).await.unwrap();
+            let packets = stonecut_packets(&stream, start).await;
+            assert_eq!(packets.len(), 3);
+            assert_stonecut_slot(&packets[0], catalog, revision + 1, None);
+            assert_stonecut_declaration(&packets[1], catalog, Some(focus));
+            assert_stonecut_slot(&packets[2], catalog, revision + 2, Some((stone, 2)));
+            assert_eq!(player.stonecutter_input, Some(focus));
+
+            let after = stream.queued().len();
+            player.window.as_mut().unwrap().shown[0] = Some(Stack::new(focus, 1));
+            sync_stonecutter_recipes(&mut stream, &mut player, catalog).await.unwrap();
+            assert_eq!(stream.queued().len(), after);
+            assert_eq!(player.state_id, revision + 2);
+
+            sync_stonecutter_recipes(&mut other_stream, &mut other, catalog).await.unwrap();
+            assert!(other_stream.queued().is_empty());
+            assert_eq!(other.stonecutter_input, None);
+        }
+
+        let other_focus = item("cinnabar");
+        other.window.as_mut().unwrap().shown[0] = Some(Stack::new(other_focus, 1));
+        sync_stonecutter_recipes(&mut other_stream, &mut other, catalog).await.unwrap();
+        let other_packets = stonecut_packets(&other_stream, 0).await;
+        assert_eq!(other_packets.len(), 3);
+        assert_stonecut_declaration(&other_packets[1], catalog, Some(other_focus));
+        let other_after = other_stream.queued().len();
+
+        let start = stream.queued().len();
+        player.window.as_mut().unwrap().shown[0] = None;
+        sync_stonecutter_recipes(&mut stream, &mut player, catalog).await.unwrap();
+        let packets = stonecut_packets(&stream, start).await;
+        assert_eq!(packets.len(), 1);
+        assert_stonecut_declaration(&packets[0], catalog, None);
+        assert_eq!(player.stonecutter_input, None);
+
+        let focus = item("sulfur");
+        player.window.as_mut().unwrap().shown[0] = Some(Stack::new(focus, 1));
+        sync_stonecutter_recipes(&mut stream, &mut player, catalog).await.unwrap();
+        let start = stream.queued().len();
+        close_own_window(&shared, &mut player);
+        sync_stonecutter_recipes(&mut stream, &mut player, catalog).await.unwrap();
+        let packets = stonecut_packets(&stream, start).await;
+        assert_eq!(packets.len(), 1);
+        assert_stonecut_declaration(&packets[0], catalog, None);
+        assert_eq!(player.stonecutter_input, None);
+        assert!(player.inventory.slots().iter().flatten().any(|stack| stack.item == focus));
+        let after = stream.queued().len();
+        sync_stonecutter_recipes(&mut stream, &mut player, catalog).await.unwrap();
+        assert_eq!(stream.queued().len(), after);
+
+        sync_stonecutter_recipes(&mut other_stream, &mut other, catalog).await.unwrap();
+        assert_eq!(other_stream.queued().len(), other_after);
+        assert_eq!(other.stonecutter_input, Some(other_focus));
+    }
+
+    #[tokio::test]
+    async fn stonecutter_777_sync_does_not_send_an_extra_recipe_or_slot_update() {
+        use crate::gameplay_catalog::Profile;
+        use mcsa_protocol::JavaVersion;
+        let (shared, mut player) = stonecut_fixture(Profile::Preview26_3, 1);
+        let catalog = shared.catalog();
+        let mut stream = Outgoing::capture_774_or_777(JavaVersion::V26_3);
+        let revision = player.state_id;
+        for name in ["stone", "sulfur", "cinnabar", "potent_sulfur"] {
+            let input = catalog.item_named(name).unwrap().unwrap();
+            player.window.as_mut().unwrap().shown[0] = Some(Stack::new(input, 1));
+            sync_stonecutter_recipes(&mut stream, &mut player, catalog).await.unwrap();
+        }
+        close_own_window(&shared, &mut player);
+        sync_stonecutter_recipes(&mut stream, &mut player, catalog).await.unwrap();
+        assert!(stream.queued().is_empty());
+        assert_eq!(player.state_id, revision);
+        assert_eq!(player.stonecutter_input, None);
+    }
+
     #[test] fn cartography_checks_room_for_the_new_map_before_spending() {
         let shared=Shared::new(World::in_memory(),World::in_memory(),Default::default(),Default::default(),Default::default(),
             crate::ops::Ops::open(std::path::Path::new("tmp/cartography-test-ops.json")),crate::skins::Settings::default());

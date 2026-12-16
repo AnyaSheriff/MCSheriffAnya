@@ -1,0 +1,5 @@
+name = "race-demo"
+version = "0.1.0"
+api = "0.1"
+main = "race_demo.wasm"
+description = "Две учебные расы с сохранением выбора игрока"

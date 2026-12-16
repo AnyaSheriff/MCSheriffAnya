@@ -1311,6 +1311,19 @@ const CHUNK_VERSION_FLAT_BIOMES: u8 = 2;
 const CHUNK_VERSION_WIDE: u8 = 1;
 
 
+/// Общая точка вместе с поворотом. Команда и сохранение меняют их как одно целое.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnPoint {
+    pub at: (f64, f64, f64),
+    pub rotation: (f32, f32),
+}
+
+impl SpawnPoint {
+    pub fn new(at: (f64, f64, f64)) -> Self {
+        Self { at, rotation: (0.0, 0.0) }
+    }
+}
+
 /// Мир целиком: чанки и список изменений.
 pub struct World {
     catalog: crate::gameplay_catalog::Catalog,
@@ -1489,7 +1502,7 @@ pub struct World {
     unloaded: HashMap<(i32, i32), u64>,
 
     /// Точка появления: ищется один раз и хранится в level.dat.
-    spawn: std::sync::Mutex<Option<(f64, f64, f64)>>,
+    spawn: std::sync::Mutex<Option<SpawnPoint>>,
 
     /// Когда мир последний раз записывался — для `save_if_due`.
     last_save: Option<Instant>,
@@ -4189,8 +4202,14 @@ impl World {
             self.kind.name()
         );
 
-        if let Some((x, y, z)) = *self.spawn.lock().expect("точка появления захвачена другим потоком") {
-            text.push_str(&format!("spawn = {} {} {}\n", x, y, z));
+        if let Some(spawn) = *self.spawn.lock().expect("точка появления захвачена другим потоком") {
+            let (x, y, z) = spawn.at;
+            let (yaw, pitch) = spawn.rotation;
+            if spawn.rotation == (0.0, 0.0) {
+                text.push_str(&format!("spawn = {x} {y} {z}\n"));
+            } else {
+                text.push_str(&format!("spawn = {x} {y} {z} {yaw} {pitch}\n"));
+            }
         }
 
         if self.fight.started {
@@ -5027,14 +5046,22 @@ impl World {
     /// Ищется один раз: дальше берётся запомненная (она же пишется в
     /// level.dat), а не обходятся заново тысячи столбцов под замком мира.
     pub fn spawn_position(&self) -> (f64, f64, f64) {
-        let mut spawn = self.spawn.lock().expect("точка появления захвачена другим потоком");
-
-        *spawn.get_or_insert_with(|| self.find_spawn())
+        self.spawn_point().at
     }
 
-    /// Новая общая точка появления (`setworldspawn`); пишется в level.dat.
+    pub fn spawn_point(&self) -> SpawnPoint {
+        let mut spawn = self.spawn.lock().expect("точка появления захвачена другим потоком");
+
+        *spawn.get_or_insert_with(|| SpawnPoint::new(self.find_spawn()))
+    }
+
+    pub fn set_spawn_point(&self, point: SpawnPoint) {
+        *self.spawn.lock().expect("точка появления захвачена другим потоком") = Some(point);
+    }
+
+    #[cfg(test)]
     pub fn set_spawn_position(&self, place: (f64, f64, f64)) {
-        *self.spawn.lock().expect("точка появления захвачена другим потоком") = Some(place);
+        self.set_spawn_point(SpawnPoint::new(place));
     }
 
     fn find_spawn(&self) -> (f64, f64, f64) {
@@ -5922,7 +5949,7 @@ struct Level {
     cargo: Vec<SavedCargo>,
 
     /// Найденная когда-то точка появления.
-    spawn: Option<(f64, f64, f64)>,
+    spawn: Option<SpawnPoint>,
 
     /// Бой с драконом (у Края).
     fight: crate::dragon_fight::Fight,
@@ -6228,11 +6255,16 @@ fn read_ticks(path: &Path, level: &mut Level) {
     }
 }
 
-/// Разбирает строку «x y z» точки появления.
-fn read_spawn(value: &str) -> Option<(f64, f64, f64)> {
-    let mut parts = value.split_whitespace().map(|part| part.parse::<f64>().ok().filter(|v| v.is_finite()));
-
-    Some((parts.next()??, parts.next()??, parts.next()??))
+/// Старые миры хранят только место. Не теряем его при испорченном повороте.
+fn read_spawn(value: &str) -> Option<SpawnPoint> {
+    let mut parts = value.split_whitespace();
+    let mut coord = || parts.next()?.parse::<f64>().ok().filter(|v| v.is_finite());
+    let mut point = SpawnPoint::new((coord()?, coord()?, coord()?));
+    let mut angle = || parts.next()?.parse::<f32>().ok().filter(|v| v.is_finite());
+    if let (Some(yaw), Some(pitch)) = (angle(), angle()) {
+        point.rotation = (yaw, pitch);
+    }
+    Some(point)
 }
 
 /// Разбирает строку «x y z выдвигается сторона».
@@ -7343,6 +7375,27 @@ mod safety_tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[test]
+    fn world_spawn_restores_both_angles_without_changing_old_coordinates() {
+        let path = directory("spawn-rotation");
+        let point = SpawnPoint { at: (-2.5, 100.0, 0.5), rotation: (65.5, -14.25) };
+        {
+            let mut world = World::open(&path, Some(1), WorldKind::Flat).unwrap();
+            world.set_spawn_point(point);
+            world.save_if_needed();
+        }
+        {
+            let world = World::open(&path, None, WorldKind::Flat).unwrap();
+            assert_eq!(world.spawn_point(), point);
+            assert_eq!(world.spawn_position(), point.at);
+        }
+        for value in ["-2.5 100 0.5", "-2.5 100 0.5 12", "-2.5 100 0.5 NaN 16", "-2.5 100 0.5 10 inf"] {
+            assert_eq!(read_spawn(value), Some(SpawnPoint::new(point.at)));
+        }
+        assert_eq!(read_spawn("inf 100 0.5 0 0"), None);
+        fs::remove_dir_all(path).unwrap();
+    }
+
     /// Блочный и жидкостный такты одного места пишутся каждый со своим
     /// приоритетом, а точка появления запоминается в level.dat.
     #[test]
@@ -7356,7 +7409,7 @@ mod safety_tests {
             world.ensure(0, 0);
             world.schedule_block(1, 2, 3, 4, -3);
             world.schedule(1, 2, 3, 4);
-            spawn = world.spawn_position();
+            spawn = world.spawn_point();
             world.save_if_needed();
         }
 

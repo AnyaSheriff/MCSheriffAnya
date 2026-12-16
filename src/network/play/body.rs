@@ -49,7 +49,6 @@ pub(crate) enum Act<'a> {
     Environment,
     Reactions,
     Attribute(&'a crate::commands_world::AttributeEdit),
-    Spawn((f64, f64, f64)),
     RespawnBlock { at: (i32, i32, i32), face: i32 },
     MobHit { amount: f32, source: Source, attacker: i32, killer: &'static str, push: Option<(f64, f64)>, at: (f64, f64, f64), enchantments: crate::world::ProjectileEnchantments },
     /// Удар игрока по этому игроку (из журнала мира): щит, броня, отдача.
@@ -144,10 +143,9 @@ impl Body {
     }
     pub(crate) fn restore_respawn(&mut self, point: Option<crate::bed::RespawnPoint>) { self.state.respawn = point; }
     pub(crate) fn respawn_point(&self) -> Option<crate::bed::RespawnPoint> { self.state.respawn }
-    pub(crate) fn respawn_target(&mut self, shared: &Shared, fallback: (f64, f64, f64)) -> (Dimension, (f64, f64, f64), Option<f32>, bool) {
+    pub(crate) fn respawn_target(&mut self, shared: &Shared, fallback: crate::world::SpawnPoint) -> sleep::Target {
         self.state.spawn_point = fallback;
-        let target = sleep::respawn_target(shared, &mut self.state);
-        (target.dimension, target.at, target.yaw, target.missing)
+        sleep::respawn_target(shared, &mut self.state)
     }
     pub(crate) fn moved(&mut self, now: u64, delta: (f64, f64, f64)) {
         self.state.net.last_delta = delta;
@@ -207,7 +205,6 @@ impl Body {
         vitals::apply_effect_modifiers(p);
 
         match act {
-            Act::Spawn(at) => sleep::set_forced(p, at),
             Act::RespawnBlock { at, face } => {
                 let mut world = shared.world_in(p.dimension).lock().expect("мир");
                 let state = world.get_block(at.0, at.1, at.2);
@@ -225,7 +222,7 @@ impl Body {
                 } else if crate::bed::beds_work(p.dimension) && !crate::bed::is_straw(state) && let Some(head) = crate::bed::head_of(&world, at) {
                     // Точка кровати общая; анимация сна Bedrock [проверить].
                     if crate::bed::bed_in_reach(&world, head, (p.x, p.y, p.z)) && !crate::bed::bed_obstructed(&world, head) {
-                        p.respawn = Some(crate::bed::RespawnPoint { dimension: p.dimension, pos: head, yaw: p.yaw, forced: false });
+                        p.respawn = Some(crate::bed::RespawnPoint { dimension: p.dimension, pos: head, yaw: p.yaw, pitch: 0.0, forced: false });
                     }
                     done.block_used = true;
                 }

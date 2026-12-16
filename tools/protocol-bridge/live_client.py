@@ -11,7 +11,10 @@ CLIENT_SHA1 = {"1.21.4": "a7e5a6024bfd3cd614625aa05629adf760020304", "1.21.5": "
                "26.3": "e877b6a07acd633fb3bb475002175cec036e7b87"}
 
 
-def launch(cache, root, port, log, *, version="26.3", gui_scale=None, pause_on_lost_focus=None):
+def launch(cache, root, port, log, *, version="26.3", gui_scale=None, pause_on_lost_focus=None,
+           username="McsaProbe", hide_tutorial=False):
+    if not 1 <= len(username) <= 16 or not username.isascii() or not username.replace('_', 'a').isalnum():
+        raise ValueError('invalid private player name')
     assert version in CLIENT_SHA1
     metadata = json.loads((cache / 'version.json').read_text())
     assert metadata['id'] == version
@@ -26,8 +29,12 @@ def launch(cache, root, port, log, *, version="26.3", gui_scale=None, pause_on_l
         if type(pause_on_lost_focus) is not bool:
             raise ValueError('invalid pause option')
         options += 'pauseOnLostFocus:' + str(pause_on_lost_focus).lower() + '\n'
+    if type(hide_tutorial) is not bool:
+        raise ValueError('invalid tutorial option')
+    if hide_tutorial:
+        options += 'tutorialStep:none\njoinedFirstServer:true\n'
     (root / 'options.txt').write_text(options)
-    identity = uuid.UUID(bytes=hashlib.md5(b'OfflinePlayer:McsaProbe').digest(), version=3)
+    identity = uuid.UUID(bytes=hashlib.md5(f'OfflinePlayer:{username}'.encode('ascii')).digest(), version=3)
     command = ['xvfb-run', '-a', '-s', '-screen 0 854x480x24',
                '/usr/lib/jvm/java-25-openjdk/bin/java', '-Xmx1G', '-XX:StackShadowPages=32',
                '--enable-native-access=ALL-UNNAMED', '--add-exports', 'java.base/jdk.internal.misc=ALL-UNNAMED',
@@ -37,7 +44,7 @@ def launch(cache, root, port, log, *, version="26.3", gui_scale=None, pause_on_l
                '-Dio.netty.native.workdir=' + str(root / 'natives/netty'),
                '-Dminecraft.launcher.brand=mcsa-probe', '-Dminecraft.launcher.version=1',
                '-cp', (cache / 'classpath.txt').read_text().strip(), 'net.minecraft.client.main.Main',
-               '--username', 'McsaProbe', '--version', version, '--gameDir', str(root),
+               '--username', username, '--version', version, '--gameDir', str(root),
                '--assetsDir', str(cache / 'assets'), '--assetIndex', metadata['assetIndex']['id'], '--uuid', identity.hex,
                '--accessToken', '0', '--clientId', '0', '--xuid', '0', '--versionType', 'release',
                '--width', '854', '--height', '480', '--quickPlayMultiplayer', f'127.0.0.1:{port}']

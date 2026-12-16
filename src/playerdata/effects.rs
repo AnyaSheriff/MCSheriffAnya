@@ -42,7 +42,7 @@ impl SavedEffects {
         }
         let mut levels = [[false; 256]; MAX_ACTIVE];
         for effect in &self.hidden {
-            if !valid(effect) || effect.kind.instant() || effect.ticks_left == 0 { return false; }
+            if !valid(effect) || effect.ticks_left == 0 { return false; }
             let Some(top) = active[effect.kind.id() as usize] else { return false; };
             if effect.amplifier >= top.amplifier { return false; }
             let level = &mut levels[effect.kind.id() as usize][effect.amplifier as usize];

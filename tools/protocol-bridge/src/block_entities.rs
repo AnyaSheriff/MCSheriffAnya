@@ -33,7 +33,7 @@ pub(crate) fn translate_with_content(from:JavaVersion,to:JavaVersion,kind:u32,da
             if !matches!(data,[0]|[10,0]){return Err(Error::UnsupportedData);}
         } else {
             if !crate::block_entity_ids::OBSERVED.iter().any(|r|r.0==canonical){return Err(Error::UnknownType(canonical));}
-            validate(canonical,data)?;
+            validate(canonical,data,false)?;
         }
         let data=item_data::rewrite(canonical,data,from,to,content)?;
         if matches!(to,JavaVersion::V1_21_4 | JavaVersion::V1_21_5|JavaVersion::V1_21_6) && matches!(canonical,40|48){return Ok(None);}
@@ -54,7 +54,7 @@ pub(crate) fn translate_with_content(from:JavaVersion,to:JavaVersion,kind:u32,da
         if kind==48 { if !matches!(data,[0]|[10,0]) { return Err(Error::UnsupportedData); } return Ok(Some((kind,data.to_vec()))); }
         if !crate::block_entity_ids::OBSERVED.iter().any(|r|r.0==kind){return Err(Error::UnknownType(kind));}
         if registry::nbt_length(data).map_err(Error::Nbt)? != data.len(){return Err(Error::Invalid);}
-        validate(kind,data)?;
+        validate(kind,data,[from,to].contains(&JavaVersion::V1_21_11))?;
         return Ok(Some((kind,item_data::rewrite(kind,data,from,to,content)?)));
     }
     if registry::nbt_length(data).map_err(Error::Nbt)? != data.len() { return Err(Error::Invalid); }
@@ -70,7 +70,7 @@ pub(crate) fn translate_with_content(from:JavaVersion,to:JavaVersion,kind:u32,da
         if from == JavaVersion::V26_1_2 { *old == kind } else { *new == Some(kind) }
     }).ok_or(Error::UnknownType(kind))?;
     let target = if to == JavaVersion::V26_1_2 { Some(row.0) } else { row.1 };
-    validate(row.0, data)?;
+    validate(row.0, data, [from, to].contains(&JavaVersion::V26_3))?;
     // В777 кровать больше не имеет отдельной блок-сущности. Для обратного
     // направления MapChunk восстанавливает её по состоянию блока.
     let data=item_data::rewrite(row.0,data,from,to,content)?;
@@ -131,7 +131,7 @@ fn sign_side(field: Field<'_>) -> Result<(), Error> {
     }
     Ok(())
 }
-fn validate(kind: u32, data: &[u8]) -> Result<(), Error> {
+fn validate(kind: u32, data: &[u8], trial_timer: bool) -> Result<(), Error> {
     if data == [0] || data == [10, 0] { return Ok(()); }
     if data.first() != Some(&10) { return Err(Error::UnsupportedData); }
     for (key, field) in compound(&data[1..])? {
@@ -147,6 +147,10 @@ fn validate(kind: u32, data: &[u8]) -> Result<(), Error> {
             (9, "MaxNearbyEntities" | "RequiredPlayerRange" | "SpawnCount" | "MaxSpawnDelay" |
                 "SpawnRange" | "Delay" | "MinSpawnDelay") => field.kind == 2,
             (9, "SpawnData") | (44, "spawn_data") => spawn_data(field)?,
+            // Обе пробы 774 и 777 передают время следующего появления
+            // как неотрицательный TAG_Long только у спавнера испытаний.
+            (44, "next_mob_spawns_at") if trial_timer => field.kind == 4
+                && i64::from_be_bytes(field.bytes.try_into().map_err(|_| Error::Invalid)?) >= 0,
             (45, "shared_data") => item_data::shared(field)?,
             (42, "sherds") => item_data::sherds(field)?,
             (32, "joint") => matches!(string(field)?, "rollable" | "aligned"),
@@ -172,6 +176,35 @@ fn validate(kind: u32, data: &[u8]) -> Result<(), Error> {
 mod tests {
     use super::*;
     use JavaVersion::{V26_1_2 as OLD, V26_3 as NEW};
+    #[test]
+    fn active_trial_timer_survives_both_routes_and_is_not_a_generic_tag() {
+        let fixture: serde_json::Value = serde_json::from_str(
+            include_str!("../testdata/shared-survival-events.json")
+        ).unwrap();
+        let client = JavaVersion::V1_21_11;
+        for (name, from, source_id, to, target_id) in [("774", client, 44, NEW, 43), ("777", NEW, 43, client, 44)] {
+            let bytes: Vec<_> = fixture[name]["trial_active"].as_str().unwrap().as_bytes()
+                .as_chunks::<2>().0.iter().map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(),16).unwrap()).collect();
+            assert_eq!(&bytes[..8], &8292u64.to_be_bytes());
+            assert_eq!(bytes[8], source_id);
+            let nbt = &bytes[9..];
+            let (kind, internal) = translate(from, OLD, source_id.into(), nbt).unwrap().unwrap();
+            assert_eq!(kind, 44);
+            assert_eq!(translate(OLD, to, kind, &internal).unwrap(), Some((target_id, nbt.to_vec())));
+            assert_eq!(translate(OLD, to, 9, nbt), Err(Error::UnsupportedData));
+            assert_eq!(translate(OLD, JavaVersion::V26_2, 44, nbt), Err(Error::UnsupportedData));
+            for end in 0..nbt.len() {
+                assert!(translate(OLD, to, 44, &nbt[..end]).is_err());
+            }
+            let mut invalid = nbt.to_vec();
+            invalid[1] = 6; // Double той же длины.
+            assert_eq!(translate(OLD, to, 44, &invalid), Err(Error::UnsupportedData));
+            invalid[1] = 4;
+            invalid[4 + "next_mob_spawns_at".len()] = 0xff;
+            assert_eq!(translate(OLD, to, 44, &invalid), Err(Error::UnsupportedData));
+        }
+    }
+
     #[test]
     fn observed_ids_and_plain_sign_data_translate_both_directions() {
         for &(old, new, _) in crate::block_entity_ids::OBSERVED {

@@ -1086,8 +1086,6 @@ struct Admin {
     idle_minutes: i32,
     saving: bool,
     default_mode: i32,
-    /// Поворот у общей точки появления (`setworldspawn`).
-    world_spawn_angle: (f32, f32),
 }
 
 fn read_list<T: serde::de::DeserializeOwned>(file: &str) -> Vec<T> {
@@ -1152,7 +1150,6 @@ impl Admin {
             // Низкоуровневые fixture без bootstrap сохраняют прежний default.
             // Обычный запуск заменяет его значением server.properties до приёма игроков.
             default_mode: crate::commands::GAME_MODE_CREATIVE,
-            world_spawn_angle: (0.0, 0.0),
         }
     }
 }
@@ -2237,17 +2234,8 @@ fn rotation(rd: &mut Rd, from: (f32, f32)) -> R<(f32, f32)> {
     };
     let bad = || Fail::Parse(translate("argument.pos.missing.double", vec![]), start);
 
-    Ok((one(yaw_word, from.0).ok_or_else(bad)?, one(pitch_word, from.1).ok_or_else(bad)?))
-}
-
-/// Пакет «точка появления»: измерение, место, поворот (protocol.json 26.1, `spawn_position`).
-fn spawn_packet(dimension: &str, (x, y, z): (i32, i32, i32), (yaw, pitch): (f32, f32)) -> Vec<u8> {
-    let mut body = crate::network::varint::encode_string(dimension);
-
-    body.extend_from_slice(&((((i64::from(x) & 0x3ff_ffff) << 38) | ((i64::from(z) & 0x3ff_ffff) << 12) | (i64::from(y) & 0xfff)) as u64).to_be_bytes());
-    body.extend_from_slice(&yaw.to_be_bytes());
-    body.extend_from_slice(&pitch.to_be_bytes());
-    body
+    let angle = |word, base| one(word, base).filter(|v| v.is_finite()).ok_or_else(bad);
+    Ok((angle(yaw_word, from.0)?, angle(pitch_word, from.1)?))
 }
 
 fn setworldspawn(ctx: &mut Ctx, rd: &mut Rd) -> R<()> {
@@ -2267,28 +2255,23 @@ fn setworldspawn(ctx: &mut Ctx, rd: &mut Rd) -> R<()> {
         return Err(failed("commands.setworldspawn.failure.not_overworld"));
     }
 
-    let before = {
-        let world = ctx.shared.world_in(crate::dimension::Dimension::Overworld).lock().expect("мир захвачен другим потоком");
-        let old = world.spawn_position();
-
-        world.set_spawn_position((f64::from(place.0) + 0.5, f64::from(place.1), f64::from(place.2) + 0.5));
-
-        (old.0.floor() as i32, old.1.floor() as i32, old.2.floor() as i32)
+    let spawn = crate::world::SpawnPoint {
+        at: (f64::from(place.0) + 0.5, f64::from(place.1), f64::from(place.2) + 0.5),
+        rotation: angle,
     };
     let changed = {
-        let mut state = admin();
-        let changed = before != place || state.world_spawn_angle != angle;
-
-        state.world_spawn_angle = angle;
-        changed
+        let world = ctx.shared.world_in(crate::dimension::Dimension::Overworld).lock().expect("мир захвачен другим потоком");
+        let before = world.spawn_point();
+        world.set_spawn_point(spawn);
+        before != spawn
     };
-    let members: Vec<crate::players::Member> = ctx.shared.players.lock().expect("список игроков захвачен другим потоку").members().to_vec();
-
-    // Пакет — только если точка или поворот сменились (чёрный ящик, cmd-spawn).
-    for member in members.iter().filter(|member| changed && member.dimension == crate::dimension::Dimension::Overworld) {
-        let order = Order::Spawn { x: f64::from(place.0) + 0.5, y: f64::from(place.1), z: f64::from(place.2) + 0.5, body: Some(spawn_packet("minecraft:overworld", place, angle)) };
-
-        ctx.shared.players.lock().expect("список игроков захвачен другим потоком").order(&member.uuid, order);
+    // В другом измерении сохраняем новую точку до возвращения в обычный мир.
+    if changed {
+        let mut players = ctx.shared.players.lock().expect("список игроков захвачен другим потоком");
+        let uuids: Vec<_> = players.members().iter().map(|member| member.uuid).collect();
+        for uuid in uuids {
+            players.order(&uuid, Order::WorldSpawn(spawn));
+        }
     }
 
     ctx.ok(translate(
@@ -2320,12 +2303,16 @@ fn spawnpoint(ctx: &mut Ctx, rd: &mut Rd) -> R<()> {
     let targets = ctx.players(selector)?;
 
     // Личная точка возрождения: игроку пакет не шлётся (чёрный ящик, cmd-spawnpoint).
+    let point = crate::bed::RespawnPoint {
+        dimension: here.dimension, pos: place, yaw: angle.0, pitch: angle.1, forced: true,
+    };
     for (uuid, _) in &targets {
-        ctx.shared.players.lock().expect("список игроков захвачен другим потоку").order(uuid, Order::Spawn { x: f64::from(place.0) + 0.5, y: f64::from(place.1), z: f64::from(place.2) + 0.5, body: None });
+        ctx.shared.players.lock().expect("список игроков захвачен другим потоком")
+            .order(uuid, Order::SetRespawn { point: Some(point) });
     }
 
     let suffix = if targets.len() == 1 { "single" } else { "multiple" };
-    let mut with = vec![Tag::Int(place.0), Tag::Int(place.1), Tag::Int(place.2), Tag::Float(angle.0), Tag::Float(angle.1), s("minecraft:overworld")];
+    let mut with = vec![Tag::Int(place.0), Tag::Int(place.1), Tag::Int(place.2), Tag::Float(angle.0), Tag::Float(angle.1), s(here.dimension.name())];
 
     with.extend(Ctx::who_text(&targets));
     ctx.ok(translate(&format!("commands.spawnpoint.success.{}", suffix), with));
@@ -2866,7 +2853,7 @@ mod tests {
     }
 
     fn admin_with(bans: Vec<Ban>, ip_bans: Vec<IpBan>, whitelist: Vec<Allowed>, whitelist_on: bool) -> Admin {
-        Admin { bans, ip_bans, whitelist, whitelist_on, enforce: false, idle_minutes: 0, saving: true, default_mode: 1, world_spawn_angle: (0.0, 0.0) }
+        Admin { bans, ip_bans, whitelist, whitelist_on, enforce: false, idle_minutes: 0, saving: true, default_mode: 1 }
     }
 
     /// Вход: блокировка по нику, по адресу и белый список — с их текстами.

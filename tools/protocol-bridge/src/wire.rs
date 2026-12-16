@@ -52,6 +52,8 @@ pub struct Context {
     /// Трекер уже сообщил нулевую скорость неподвижной сущности.
     /// Линейная сверка777 не должна повторять этот нулевой motion.
     pub stationary_position_only: bool,
+    /// Такты между сверками движения в ядре. Ноль оставляет обычное смещение.
+    pub entity_step_ticks: u8,
     /// Последний подтверждённый wire772-вид статуи в той же точке.
     pub block_entity_view: Option<u32>,
     /// Часы снимка моба для абсолютной злости775 и оставшихся тактов773.
@@ -269,11 +271,12 @@ pub(crate) fn translate_inner(
         (State::Play, Direction::Clientbound, "open_window") => {
             uint(&mut out,cursor.uint()?);let menu=cursor.uint()?;
             // Обычные взаимодействия с блоками и жителем: menu/trading-observations.json.
-            // Autocraft777: фактический OpenScreen menu7; для776 ещё не наблюдён.
-            // wide777: двойной сундук5 и кафедра с книгой17.
-            let observed_crafter = matches!(menu,5|7|17) && matches!((from, to),
-                (JavaVersion::V26_1_2, JavaVersion::V26_3) | (JavaVersion::V26_3, JavaVersion::V26_1_2));
-            if !matches!(menu,2|6|8..=16|18..=24) && !observed_crafter {
+            // Два игрока на оригиналах 774 и 777. Номера двойного сундука,
+            // автокрафтера и кафедры совпали. См. shared-survival-events.json.
+            let observed_menu = matches!(menu, 5 | 7 | 17) && matches!((from, to),
+                (JavaVersion::V26_1_2, JavaVersion::V1_21_11 | JavaVersion::V26_3)
+                | (JavaVersion::V1_21_11 | JavaVersion::V26_3, JavaVersion::V26_1_2));
+            if !matches!(menu,2|6|8..=16|18..=24) && !observed_menu {
                 return Err(Error::PayloadUnavailable("unverified menu type"));
             }
             uint(&mut out,menu);
@@ -380,7 +383,7 @@ pub(crate) fn translate_inner(
             play_login(&mut cursor, &mut out, from, to, context)?;
         }
         (State::Play, Direction::Clientbound, "rel_entity_move" | "entity_move_look") => {
-            entity_move(&mut cursor, &mut out, from, to, name == "entity_move_look")?;
+            entity_move(&mut cursor, &mut out, from, to, name == "entity_move_look", context.entity_step_ticks)?;
         }
         (State::Play, Direction::Clientbound, "entity_look") if from == JavaVersion::V26_3 || to == JavaVersion::V26_3 => {
             // Wiki Packets777/Update Entity Rotation и villager-claim:
@@ -708,7 +711,7 @@ fn move_angles_before_ground(version: JavaVersion) -> Result<bool, Error> {
     }
 }
 
-fn entity_move(cursor: &mut Cursor<'_>, out: &mut Vec<u8>, from: JavaVersion, to: JavaVersion, rotation: bool) -> Result<(), Error> {
+fn entity_move(cursor: &mut Cursor<'_>, out: &mut Vec<u8>, from: JavaVersion, to: JavaVersion, rotation: bool, ticks: u8) -> Result<(), Error> {
     let source_angles_before_ground = move_angles_before_ground(from)?;
     let target_angles_before_ground = move_angles_before_ground(to)?;
     uint(out, cursor.uint()?);
@@ -725,6 +728,14 @@ fn entity_move(cursor: &mut Cursor<'_>, out: &mut Vec<u8>, from: JavaVersion, to
         let angles = if rotation { Some([cursor.take(1)?[0], cursor.take(1)?[0]]) } else { None };
         (delta, angles)
     };
+    if ticks != 0 {
+        if from != INTERNAL || to != JavaVersion::V26_3 { return Err(Error::Invalid); }
+        let Motion::Linear(movement) = delta.motion else { return Err(Error::Invalid); };
+        let step = crate::movement::Step { tick_offset: u32::from(ticks), delta: movement };
+        crate::movement::push_steps(out, delta.on_ground, &[step])?;
+        if let Some(angles) = angles { out.extend(angles); }
+        return Ok(());
+    }
     let encoded = delta.encode(to)?;
     if target_angles_before_ground && rotation {
         out.extend(&encoded[..6]);
@@ -842,6 +853,44 @@ mod tests {
             let mut old=vec![0x3b];old.extend(&payload);
             let new=cb(&old,OLD,NEW).unwrap();assert_eq!(&new[1..],payload);
             assert_eq!(cb(&new,NEW,OLD).unwrap(),old);
+        }
+    }
+
+    #[test]
+    fn shared_menus_and_writable_book_match_both_originals_through_internal_packets() {
+        let fixture: serde_json::Value = serde_json::from_str(
+            include_str!("../testdata/shared-survival-events.json")
+        ).unwrap();
+        let packet = |version: &str, menu: &str, id: u8| {
+            let row = &fixture[version];
+            let hex = if menu == "book" { &row["lectern_items"] } else { &row["menus"][menu] };
+            let mut out = vec![id];
+            out.extend(hex.as_str().unwrap().as_bytes().as_chunks::<2>().0.iter().map(|bytes| {
+                u8::from_str_radix(std::str::from_utf8(bytes).unwrap(), 16).unwrap()
+            }));
+            out
+        };
+        let client = JavaVersion::V1_21_11;
+        let via_774 = |from, to, bytes: &[u8]| {
+            translate_inner(State::Play, Direction::Clientbound, from, to, bytes,
+                            Context::default(), true).map(Cow::into_owned)
+        };
+        for case in ["double-chest", "crafter-menu", "lectern", "book"] {
+            let old = packet("774", case, if case == "book" { 0x12 } else { 0x39 });
+            let native = packet("777", case, if case == "book" { 0x12 } else { 0x3c });
+            let internal = cb(&native, NEW, OLD).unwrap();
+            assert_eq!(via_774(OLD, client, &internal).unwrap(), old, "{case}");
+            let back = via_774(client, OLD, &old).unwrap();
+            assert_eq!(cb(&back, OLD, NEW).unwrap(), native, "{case}");
+            for cut in 0..internal.len() {
+                assert!(via_774(OLD, client, &internal[..cut]).is_err(), "{case} {cut}");
+            }
+            if case != "book" {
+                let mut denied = internal.clone();
+                denied[2] = 127;
+                assert_eq!(via_774(OLD, client, &denied), Err(Error::PayloadUnavailable("unverified menu type")));
+                assert!(via_774(OLD, JavaVersion::V26_2, &internal).is_err());
+            }
         }
     }
 
@@ -1159,6 +1208,17 @@ mod tests {
         let mut timed = vec![0x36, 2];
         timed.extend(&include_bytes!("../testdata/entity-delta-26.3.bin")[..8]);
         assert_eq!(cb(&timed, NEW, OLD), Err(Error::Movement(crate::movement::Error::RequiresTimedDelivery)));
+    }
+
+    #[test]
+    fn tracking_interval_is_only_attached_to_outgoing_777_steps() {
+        let body = [0x36, 0x82, 1, 0, 0, 0xc4, 0x0a, 0, 0, 64, 224, 1];
+        let context = Context { entity_step_ticks: 3, ..Default::default() };
+        let step = translate_with_context(State::Play, Direction::Clientbound, OLD, NEW, &body, context).unwrap();
+        assert_eq!(step.as_ref(), [0x37, 0x82, 1, 3, 3, 0, 0, 0xc4, 0x0a, 0, 0, 64, 224]);
+        assert_eq!(cb(&step, NEW, OLD), Err(Error::Movement(crate::movement::Error::RequiresTimedDelivery)));
+        assert_eq!(translate_with_context(State::Play, Direction::Clientbound, NEW, OLD, &step, context), Err(Error::Invalid));
+        assert_eq!(cb(&body, OLD, NEW).unwrap(), [0x37, 0x82, 1, 1, 0, 0, 0xc4, 0x0a, 0, 0, 64, 224]);
     }
 
     #[test]

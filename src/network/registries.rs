@@ -59,13 +59,19 @@ fn adult_and_baby(entity: &str, fields: &[&str]) -> Compound {
 /// Условия выбора нужны клиенту только чтобы самому решать, какой вариант
 /// показать при спавне. У нас это решает сервер, поэтому список пустой —
 /// заодно это убирает ссылки на биомы, которых у нас нет.
-fn variant(kind: &str, name: &str, model: Option<&str>) -> Compound {
-    let mut out = Compound::new()
-        .string("asset_id", &format!("minecraft:entity/{}/{}_{}", kind, kind, name))
-        .string(
-            "baby_asset_id",
-            &format!("minecraft:entity/{}/{}_{}_baby", kind, kind, name),
-        );
+fn variant(version: mcsa_protocol::JavaVersion, kind: &str, name: &str, model: Option<&str>) -> Compound {
+    // Проверено по Configuration без известных наборов для 774 и 777.
+    // Клиент 774 принимает новое имя при входе, но не находит текстуру при появлении моба.
+    let legacy = version == mcsa_protocol::JavaVersion::V1_21_11;
+    let asset = match (legacy, kind) {
+        (true, "cat") => format!("minecraft:entity/cat/{name}"),
+        (true, _) => format!("minecraft:entity/{kind}/{name}_{kind}"),
+        (false, _) => format!("minecraft:entity/{kind}/{kind}_{name}"),
+    };
+    let mut out = Compound::new().string("asset_id", &asset);
+    if !legacy && kind != "frog" {
+        out = out.string("baby_asset_id", &format!("{asset}_baby"));
+    }
 
     if let Some(model) = model {
         out = out.string("model", model);
@@ -126,7 +132,7 @@ pub fn entry_for(version: mcsa_protocol::JavaVersion, registry: &str, name: &str
         }
         "minecraft:cat_variant" => {
             // У кота нет поля модели.
-            variant("cat", name, None)
+            variant(version, "cat", name, None)
         }
         "minecraft:cat_sound_variant" => adult_and_baby(
             "cat",
@@ -142,15 +148,13 @@ pub fn entry_for(version: mcsa_protocol::JavaVersion, registry: &str, name: &str
                 "stray_ambient_sound",
             ],
         ),
-        // Модели и имена текстур — как в реестрах официального сервера,
-        // присланных ему клиентом без известных наборов (30.09): текстура
-        // `entity/<вид>/<вид>_<вариант>`, отдельная модель — только у части.
-        "minecraft:chicken_variant" => variant("chicken", name, (name == "cold").then_some("cold")),
+        // Модель указывают лишь некоторые варианты, схема имён зависит от клиента.
+        "minecraft:chicken_variant" => variant(version, "chicken", name, (name == "cold").then_some("cold")),
         "minecraft:chicken_sound_variant" => adult_and_baby(
             "chicken",
             &["ambient_sound", "death_sound", "hurt_sound", "step_sound"],
         ),
-        "minecraft:cow_variant" => variant("cow", name, matches!(name, "cold" | "warm").then_some(name)),
+        "minecraft:cow_variant" => variant(version, "cow", name, matches!(name, "cold" | "warm").then_some(name)),
         // У коровы, в отличие от остальных, звуки лежат прямо в записи,
         // без разделения на взрослых и телят.
         "minecraft:cow_sound_variant" => sounds(
@@ -158,12 +162,7 @@ pub fn entry_for(version: mcsa_protocol::JavaVersion, registry: &str, name: &str
             &["ambient_sound", "death_sound", "hurt_sound", "step_sound"],
         ),
         // У лягушки нет ни текстуры головастика, ни модели.
-        "minecraft:frog_variant" => Compound::new()
-            .string(
-                "asset_id",
-                &format!("minecraft:entity/frog/frog_{}", name),
-            )
-            .empty_list("spawn_conditions"),
+        "minecraft:frog_variant" => variant(version, "frog", name, None),
         "minecraft:painting_variant" => Compound::new()
             .string("asset_id", &format!("minecraft:{}", name))
             .int("width", crate::painting::dimensions(name).0)
@@ -173,7 +172,7 @@ pub fn entry_for(version: mcsa_protocol::JavaVersion, registry: &str, name: &str
                 "author",
                 translate(&format!("painting.minecraft.{}.author", name)),
             ),
-        "minecraft:pig_variant" => variant("pig", name, (name == "cold").then_some("cold")),
+        "minecraft:pig_variant" => variant(version, "pig", name, (name == "cold").then_some("cold")),
         "minecraft:pig_sound_variant" => adult_and_baby(
             "pig",
             &[
@@ -202,10 +201,11 @@ pub fn entry_for(version: mcsa_protocol::JavaVersion, registry: &str, name: &str
                     .string("angry_texture",&format!("minecraft:entity/wolf/{base}_angry"))
                     .empty_list("biomes"));
             }
-            Compound::new()
-                .compound("assets", assets(""))
-                .compound("baby_assets", assets("_baby"))
-                .empty_list("spawn_conditions")
+            let mut out = Compound::new().compound("assets", assets(""));
+            if version != mcsa_protocol::JavaVersion::V1_21_11 {
+                out = out.compound("baby_assets", assets("_baby"));
+            }
+            out.empty_list("spawn_conditions")
         }
         // На вики в списке звуков волка нет шага, но клиент его требует:
         // без него запись не разбирается ("No key step_sound").
@@ -1043,6 +1043,47 @@ mod tests {
         assert!(text("minecraft:wolf_variant", "ashen").contains("entity/wolf/wolf_ashen_tame"));
         assert!(text("minecraft:wolf_variant", "pale").contains("entity/wolf/wolf_angry"));
         assert!(text("minecraft:cat_variant", "tabby").contains("entity/cat/cat_tabby"));
+    }
+
+    #[test]
+    fn client_774_receives_its_own_animal_appearances() {
+        use mcsa_protocol::JavaVersion::V1_21_11;
+        for (kind, name, file, model) in [
+            ("cat", "all_black", "all_black", None),
+            ("cat", "tabby", "tabby", None),
+            ("cow", "temperate", "temperate_cow", None),
+            ("pig", "temperate", "temperate_pig", None),
+            ("chicken", "cold", "cold_chicken", Some("cold")),
+            ("chicken", "warm", "warm_chicken", None),
+            ("frog", "cold", "cold_frog", None),
+        ] {
+            let registry = format!("minecraft:{kind}_variant");
+            let mut expected = Compound::new().string("asset_id", &format!("minecraft:entity/{kind}/{file}"));
+            if let Some(model) = model {
+                expected = expected.string("model", model);
+            }
+            let sent = entry_for(V1_21_11, &registry, name).unwrap();
+            assert_eq!(sent.encode_network(), expected.empty_list("spawn_conditions").encode_network(), "{registry}/{name}");
+            let current = entry(&registry, name).unwrap().encode_network();
+            let text = String::from_utf8_lossy(&current);
+            assert!(text.contains(&format!("entity/{kind}/{kind}_{name}")));
+            assert_eq!(text.contains("baby_asset_id"), kind != "frog");
+        }
+    }
+
+    #[test]
+    fn client_774_wolf_has_only_adult_assets() {
+        let variant = "minecraft:wolf_variant";
+        for name in ["pale", "black"] {
+            let bytes = entry_for(mcsa_protocol::JavaVersion::V1_21_11, variant, name).unwrap().encode_network();
+            let text = String::from_utf8_lossy(&bytes);
+            let stem = if name == "pale" { "wolf" } else { "wolf_black" };
+            for suffix in ["", "_angry", "_tame"] {
+                assert!(text.contains(&format!("entity/wolf/{stem}{suffix}")));
+            }
+            assert!(!text.contains("baby"));
+            assert!(String::from_utf8_lossy(&entry(variant, name).unwrap().encode_network()).contains("baby_assets"));
+        }
     }
 
     /// Пластинки различаются длиной и сигналом компаратора.

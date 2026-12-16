@@ -63,7 +63,7 @@ fn bad_manifests_refuse_without_migration_and_release_the_guard() {
     let mut future = current.clone();
     future.schema += 1;
     let mut future_layout = current.clone();
-    future_layout.save_format.playerdata_layout = 14;
+    future_layout.save_format.playerdata_layout = crate::playerdata::FORMAT_VERSION + 1;
     let mut old_layout = current.clone();
     old_layout.save_format.playerdata_layout = 7;
     for bytes in [
@@ -186,7 +186,7 @@ fn old_storage_world(fixture: &Fixture) -> (PathBuf, Vec<u8>) {
 #[cfg(target_os = "linux")]
 #[test]
 fn known_storage_eight_through_twelve_upgrade_after_verified_backup_and_restart_does_not_repeat_it() {
-    for layout in [8, 9, 10, 11, 12] {
+    for layout in [8, 9, 10, 11, 12, 13] {
         let fixture = Fixture::new();
         let (world, _) = old_storage_world(&fixture);
         let mut manifest = current_manifest();
@@ -349,7 +349,7 @@ fn malformed_future_or_ambiguous_storage_receipts_refuse_without_writing_world()
         let mut value = valid.clone(); value[key] = serde_json::json!(999);
         invalid.push(serde_json::to_vec(&value).unwrap());
     }
-    let mut future_layout = valid.clone(); future_layout["playerdata_layout"] = serde_json::json!(14);
+    let mut future_layout = valid.clone(); future_layout["playerdata_layout"] = serde_json::json!(crate::playerdata::FORMAT_VERSION + 1);
     invalid.push(serde_json::to_vec(&future_layout).unwrap());
     for bad_id in ["", "../world", "0123456789ABCDEF0123456789ABCDEF"] {
         let mut value = valid.clone(); value["snapshot_id"] = serde_json::json!(bad_id);
@@ -421,7 +421,7 @@ fn guard_drop_unlocks_even_with_an_inherited_descriptor() {
 #[cfg(target_os = "linux")]
 #[test]
 fn old_unidentified_receipts_upgrade_after_backup_without_assigning_gameplay() {
-    for layout in [8, 9, 10, 11, 12] {
+    for layout in [8, 9, 10, 11, 12, 13] {
         let fixture = Fixture::new();
         let world = fixture.world(); fs::create_dir(&world).unwrap();
         fs::write(world.join("session.lock"), b"old-lock").unwrap();
@@ -501,7 +501,7 @@ fn frozen_layout_twelve_player_survives_verified_upgrade_save_and_restart() {
     assert_eq!(crate::playerdata::load_checked(&players, &uuid).unwrap().unwrap(), before);
     crate::playerdata::save(&players, &uuid, &before).unwrap();
     let upgraded = fs::read(&player_path).unwrap();
-    assert_eq!(u32::from_be_bytes(upgraded[4..8].try_into().unwrap()), 13);
+    assert_eq!(u32::from_be_bytes(upgraded[4..8].try_into().unwrap()), crate::playerdata::FORMAT_VERSION);
     assert_eq!(crate::playerdata::load_checked(&players, &uuid).unwrap().unwrap(), before);
     let check = guard.check.clone();
     drop(guard);

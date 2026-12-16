@@ -129,6 +129,8 @@ const SAVE_EVERY: u64 = 100;
 
 /// Через сколько тактов без ответа на перенос он повторяется.
 const TELEPORT_RETRY: u64 = 100;
+/// [проверить] Ограничиваем ожидание поворота, если клиент пропустил подтверждение.
+const LOOK_ACK_WAIT: u64 = 10;
 
 /// Флаги входа Player Auth Input — номера битов из документации Mojang
 /// к r/26_u1 (PlayerAuthInputPacket::InputData).
@@ -262,6 +264,14 @@ struct Teleporting {
     target: (f32, f32, f32),
     /// В каком такте отправлен.
     since: u64,
+    /// Совпадение координат не подтверждает доставку нового направления взгляда.
+    wait_for_look: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangeCause {
+    Travel,
+    Respawn,
 }
 
 /// Переход в другое измерение, который клиент ещё не закончил.
@@ -272,6 +282,8 @@ struct Changing {
     since: u64,
     /// Ушёл ли Play Status «появился» (`spawn_when_ready`).
     spawned: bool,
+    /// Причина отложенного Move Player. В Change Dimension нет углов взгляда.
+    pending_look: Option<i32>,
 }
 
 /// Игрок Bedrock, уже вошедший в мир.
@@ -429,9 +441,10 @@ impl BedrockWorld {
         };
         let saved_dimension = saved.as_ref().map(|data| data.dimension).unwrap_or_default();
         let dimension = if shared.dimension_enabled(saved_dimension) { saved_dimension } else { Dimension::Overworld };
-        let world_spawn = shared.world_in(dimension).lock().expect("мир захвачен другим потоком").spawn_position();
-        let spawn = saved.as_ref().filter(|_| dimension == saved_dimension).map_or(world_spawn, |data| (data.x, data.y, data.z));
-        let rotation = saved.as_ref().map_or((0.0, 0.0), |data| (data.yaw, data.pitch));
+        let world_spawn = shared.world_in(dimension).lock().expect("мир захвачен другим потоком").spawn_point();
+        let returning = saved.as_ref().filter(|_| dimension == saved_dimension);
+        let spawn = returning.map_or(world_spawn.at, |data| (data.x, data.y, data.z));
+        let rotation = saved.as_ref().map_or(world_spawn.rotation, |data| (data.yaw, data.pitch));
         let game_mode = saved.as_ref().map_or_else(crate::commands_admin::default_game_mode, |data| data.game_mode);
         let bag = Bag::new(saved.as_ref().map(|data| data.inventory.clone()).unwrap_or_else(crate::inventory::Inventory::new));
 
@@ -528,7 +541,7 @@ impl BedrockWorld {
             .zigzag32(bedrock_game_mode(game_mode)) // world_gamemode
             .bool(false) // hardcore
             .zigzag32(2) // difficulty
-            .block_position(world_spawn.0 as i32, world_spawn.1 as i32, world_spawn.2 as i32)
+            .block_position(world_spawn.at.0.floor() as i32, world_spawn.at.1.floor() as i32, world_spawn.at.2.floor() as i32)
             .bool(true) // achievements_disabled
             .zigzag32(0) // editor_world_type
             .bool(false) // created_in_editor
@@ -763,8 +776,8 @@ impl BedrockWorld {
                 // а действиям с блоками нужно уже принятое положение.
                 let input = read_input_actions(&mut reader);
                 if let Some((vehicle, rotation)) = input.vehicle {
-                    if yaw.is_finite() && pitch.is_finite() { self.rotation = (yaw, pitch); }
                     if !self.health.vit.dead && self.changing.is_none() && self.teleport.is_none() && self.game_mode != crate::commands::GAME_MODE_SPECTATOR {
+                        if yaw.is_finite() && pitch.is_finite() { self.rotation = (yaw, pitch); }
                         self.body.drive(&self.shared, &self.stance(), vehicle, (f64::from(x), f64::from(y), f64::from(z)), rotation, input.flags);
                     }
                 } else {
@@ -1077,7 +1090,7 @@ impl BedrockWorld {
                 crate::players::Order::PluginOpen { .. } | crate::players::Order::PluginRefresh { .. } | crate::players::Order::PluginClose { .. } => {}
                 crate::players::Order::Hurt { amount, source } => self.health.hurt(amount, source),
                 // API set-health допускает только игроков со снимком Java UI.
-                crate::players::Order::Health { .. } | crate::players::Order::PluginSpawn { .. } | crate::players::Order::PluginFire { .. } | crate::players::Order::PluginVelocity { .. } | crate::players::Order::PluginSilent { .. } => {}
+                crate::players::Order::Health { .. } | crate::players::Order::PluginFire { .. } | crate::players::Order::PluginVelocity { .. } | crate::players::Order::PluginSilent { .. } => {}
                 // [Bedrock: потом] Атрибуция команды; само здоровье обновляется.
                 crate::players::Order::CommandDamage { amount, source, .. } => self.health.hurt(amount, source),
                 crate::players::Order::MagicHit { amount, from, .. } => self.health.hurt(amount, if from.is_some() { crate::survival::Source::IndirectMagic } else { crate::survival::Source::Magic }),
@@ -1132,9 +1145,11 @@ impl BedrockWorld {
                     connection.close();
                     return;
                 }
-                // Готовые пакеты Java (title, звуки, частицы) Bedrock не нужны.
-                crate::players::Order::Spawn { x, y, z, .. } => {
-                    let done = self.run(crate::network::play::Act::Spawn((x, y, z))); self.settle(done, packets);
+                // Общую точку читаем из мира при каждом возрождении.
+                crate::players::Order::WorldSpawn(_) => {}
+                crate::players::Order::SetRespawn { point } => {
+                    self.body.restore_respawn(point);
+                    self.save_if_changed();
                 }
                 // Чат — простым текстом; прочие пакеты Java (title, звуки, частицы) Bedrock не нужны.
                 crate::players::Order::PacketText { plain, .. } => {
@@ -1155,19 +1170,21 @@ impl BedrockWorld {
                         self.body.dismount(&self.shared, self.dimension);
                         self.health.vit.fall = 0.0;
                         self.health.vit.landed_from = 0.0;
-                        self.teleport_to(connection, packets, (x, y, z));
+                        self.teleport_to(connection, packets, (x, y, z), ChangeCause::Travel);
                         self.shared.world_in(dimension).lock().expect("мир").note_sound_player_at((x, y, z), "minecraft:entity.player.teleport", 1.0, 1.0);
                         if !self.creative() { self.health.hurt(5.0, crate::survival::Source::EnderPearl); }
                     }
                 }
-                crate::players::Order::Teleport { x, y, z } => self.teleport_to(connection, packets, (x, y, z)),
+                crate::players::Order::Teleport { x, y, z } => self.teleport_to(connection, packets, (x, y, z), ChangeCause::Travel),
                 crate::players::Order::Look { yaw, pitch } => {
                     self.rotation = (yaw, pitch);
 
                     // Во время перехода в другое измерение клиент ещё не
                     // в новом мире — поворот только запоминается; иначе
                     // уходит сразу, на том же месте.
-                    if self.changing.is_none() {
+                    if let Some(changing) = &mut self.changing {
+                        changing.pending_look = Some(TELEPORT_BY_COMMAND);
+                    } else {
                         packets.push(teleport_packet(self.runtime_id, self.position, self.rotation, TELEPORT_BY_COMMAND));
                         connection.send(&std::mem::take(packets));
                     }
@@ -1188,10 +1205,10 @@ impl BedrockWorld {
                 // В то же измерение Change Dimension клиенту не шлют — это
                 // обычный перенос.
                 crate::players::Order::ChangeDimension { dimension, x, y, z } if dimension == self.dimension => {
-                    self.teleport_to(connection, packets, (x, y, z));
+                    self.teleport_to(connection, packets, (x, y, z), ChangeCause::Travel);
                 }
                 crate::players::Order::ChangeDimension { dimension, x, y, z } => {
-                    self.change_dimension(connection, packets, dimension, (x, y, z));
+                    self.change_dimension(connection, packets, dimension, (x, y, z), ChangeCause::Travel);
                 }
                 crate::players::Order::SetSlot { slot, stack } => {
                     self.bag.inventory.set(slot, stack); self.bag.touched(&[slot]); packets.extend(self.bag.slot_packet(slot));
@@ -1214,7 +1231,7 @@ impl BedrockWorld {
 
     /// Перенос в этом же измерении (команда): клиенту — Move Player, за ним
     /// чанки на новом месте.
-    fn teleport_to(&mut self, connection: &Connection, packets: &mut Vec<Vec<u8>>, (x, y, z): (f64, f64, f64)) {
+    fn teleport_to(&mut self, connection: &Connection, packets: &mut Vec<Vec<u8>>, (x, y, z): (f64, f64, f64), cause: ChangeCause) {
         if !self.shared.dimension_enabled(self.dimension) { return; }
         let target = (x as f32, y as f32 + EYES, z as f32);
 
@@ -1226,9 +1243,10 @@ impl BedrockWorld {
         self.position = target;
         self.body.reset_motion();
         self.health.vit.fall = 0.0;
-        self.teleport = Some(Teleporting { target, since: self.ticks });
+        self.teleport = Some(Teleporting { target, since: self.ticks, wait_for_look: cause == ChangeCause::Respawn });
         self.publish_position();
-        packets.push(teleport_packet(self.runtime_id, target, self.rotation, TELEPORT_BY_COMMAND));
+        let code = if cause == ChangeCause::Respawn { TELEPORT_UNKNOWN } else { TELEPORT_BY_COMMAND };
+        packets.push(teleport_packet(self.runtime_id, target, self.rotation, code));
 
         // Перенос уходит первым, за ним — чанки на новом месте
         // и новая объявленная область.
@@ -1252,6 +1270,7 @@ impl BedrockWorld {
         packets: &mut Vec<Vec<u8>>,
         dimension: Dimension,
         (x, y, z): (f64, f64, f64),
+        cause: ChangeCause,
     ) {
         if !self.shared.dimension_enabled(dimension) { return; }
         let target = (x as f32, y as f32 + EYES, z as f32);
@@ -1308,9 +1327,10 @@ impl BedrockWorld {
 
         let loading_screen = self.next_loading_screen;
         self.next_loading_screen = self.next_loading_screen.wrapping_add(1);
-        self.changing = Some(Changing { loading_screen, since: self.ticks, spawned: false });
+        let pending_look = (cause == ChangeCause::Respawn).then_some(TELEPORT_UNKNOWN);
+        self.changing = Some(Changing { loading_screen, since: self.ticks, spawned: false, pending_look });
 
-        connection.send(&[change_dimension_packet(dimension, target, Some(loading_screen))]);
+        connection.send(&[change_dimension_packet(dimension, target, cause, Some(loading_screen))]);
         self.send_chunks(connection);
         self.spawn_when_ready(connection);
 
@@ -1359,6 +1379,13 @@ impl BedrockWorld {
         );
 
         let mut packets = Vec::new();
+
+        // [проверить] Углы отправляем один раз после выхода с экрана загрузки.
+        // Положение уже хранится на уровне глаз, прибавлять EYES повторно нельзя.
+        if let Some(cause) = changing.pending_look {
+            self.teleport = Some(Teleporting { target: self.position, since: self.ticks, wait_for_look: true });
+            packets.push(teleport_packet(self.runtime_id, self.position, self.rotation, cause));
+        }
 
         for (entity_id, packet) in std::mem::take(&mut self.waiting_items) {
             self.items_shown.insert(entity_id);
@@ -1605,8 +1632,8 @@ impl BedrockWorld {
                 },
                 // Опыт показывается снимком things, журнал не дублирует AddActor.
                 crate::items::Change::Orb(_) => {}
-                // Отдельная Java-рассылка HP тихони; Bedrock-пакет здесь не создаётся.
-                crate::items::Change::AllayHealth { .. } => {}
+                // Рассылка здоровья тихони и последнего движения относится к Java.
+                crate::items::Change::AllayHealth { .. } | crate::items::Change::FinalMobMotion(_) => {}
                 crate::items::Change::Gone { entity_id } => {
                     self.carts_at.remove(&entity_id);
                     self.carts_data.remove(&entity_id);
@@ -1917,7 +1944,7 @@ impl BedrockWorld {
         let text = crate::survival::death_text(source, &name);
 
         log_info!("{}", text);
-        self.shared.chat.lock().expect("чат захвачен другим потоком").push_hidden(text, Some(self.identity.uuid));
+        self.shared.chat.lock().expect("чат захвачен другим потоком").push_death(text, self.identity.uuid, None);
 
         let keep = self.shared.keep_inventory.load(std::sync::atomic::Ordering::Relaxed);
         for stack in crate::combat::death_drops(&mut self.bag.inventory, keep) { self.throw_out(stack); }
@@ -1938,16 +1965,17 @@ impl BedrockWorld {
         self.health.respawned_with_keep_inventory(keep);
         self.body.respawned();
 
-        let spawn = self.shared.world_in(Dimension::Overworld).lock().expect("мир захвачен другим потоком").spawn_position();
-        let (dimension, (x, y, z), yaw, missing) = self.body.respawn_target(&self.shared, spawn);
-        if let Some(yaw) = yaw { self.rotation.0 = yaw; }
+        let spawn = self.shared.world_in(Dimension::Overworld).lock().expect("мир захвачен другим потоком").spawn_point();
+        let target = self.body.respawn_target(&self.shared, spawn);
+        let (dimension, (x, y, z), missing) = (target.dimension, target.at, target.missing);
+        self.rotation = target.rotation;
         let mut packets = Vec::new();
         if missing { packets.push(raw_text("Your respawn point is missing or obstructed.")); }
 
         if self.dimension == dimension {
-            self.teleport_to(connection, &mut packets, (x, y, z));
+            self.teleport_to(connection, &mut packets, (x, y, z), ChangeCause::Respawn);
         } else {
-            self.change_dimension(connection, &mut packets, dimension, (x, y, z));
+            self.change_dimension(connection, &mut packets, dimension, (x, y, z), ChangeCause::Respawn);
         }
 
         let eyes = (x as f32, y as f32 + EYES, z as f32);
@@ -3814,7 +3842,7 @@ impl BedrockWorld {
     /// За краем мира и с NaN — пропускается, скачок дальше `MAX_STEP` —
     /// откатывается. Пока клиент не принял перенос, его прежнее место не
     /// считается движением.
-    fn take_position(&mut self, connection: &Connection, eyes: (f32, f32, f32), rotation: (f32, f32), flags: u128) {
+    fn take_position(&mut self, connection: &Connection, eyes: (f32, f32, f32), mut rotation: (f32, f32), flags: u128) {
         if !valid_position(eyes) {
             log_debug!("Bedrock: {} прислал негодное положение {:?}", self.identity.name, eyes);
             return;
@@ -3837,12 +3865,20 @@ impl BedrockWorld {
                 return;
             }
 
-            self.teleport = None;
+            // Сразу за закрытием экрана могут идти верные координаты со старым
+            // взглядом. Движение принимаем, поворот ждёт HandledTeleport.
+            if teleport.wait_for_look && flags & HANDLED_TELEPORT == 0
+                && self.ticks.saturating_sub(teleport.since) < LOOK_ACK_WAIT
+            {
+                rotation = self.rotation;
+            } else {
+                self.teleport = None;
+            }
         }
 
         if distance_f32(eyes, self.position) > MAX_STEP {
             log_debug!("Bedrock: {} скакнул из {:?} в {:?} — откат", self.identity.name, self.position, eyes);
-            self.teleport = Some(Teleporting { target: self.position, since: self.ticks });
+            self.teleport = Some(Teleporting { target: self.position, since: self.ticks, wait_for_look: false });
             connection.send(&[teleport_packet(self.runtime_id, self.position, self.rotation, TELEPORT_UNKNOWN)]);
             return;
         }
@@ -4991,14 +5027,14 @@ fn raw_text(line: &str) -> Vec<u8> {
 /// Change Dimension (номер 61). Поля — по документации Mojang к r/26_u1
 /// (ChangeDimensionPacket.json): Dimension ID (число со знаком переменной
 /// длины), Position (три float — у Bedrock это глаза), Respawn (переход
-/// после смерти — у нас нет) и Loading Screen Id. Номер экрана загрузки —
+/// после смерти) и Loading Screen Id. Номер экрана загрузки —
 /// необязательный uint32 (`brstd::optional<uint32_t>`, legacy_changelogs/
 /// changelog_705: байт «есть ли» и само число); оригинал шлёт его, когда
 /// игрок жив, и клиент потом называет этот номер в
 /// ServerboundLoadingScreenPacket.
-fn change_dimension_packet(dimension: Dimension, eyes: (f32, f32, f32), loading_screen: Option<u32>) -> Vec<u8> {
+fn change_dimension_packet(dimension: Dimension, eyes: (f32, f32, f32), cause: ChangeCause, loading_screen: Option<u32>) -> Vec<u8> {
     let mut out = Out::packet(session::CHANGE_DIMENSION);
-    out.zigzag32(bedrock_dimension(dimension)).vec3f(eyes.0, eyes.1, eyes.2).bool(false);
+    out.zigzag32(bedrock_dimension(dimension)).vec3f(eyes.0, eyes.1, eyes.2).bool(cause == ChangeCause::Respawn);
 
     match loading_screen {
         Some(id) => out.bool(true).lu32(id),
@@ -6299,11 +6335,119 @@ mod tests {
         assert!(block_in_world(Dimension::Overworld, (0, -64, 0)));
     }
 
+    #[tokio::test]
+    async fn respawn_across_dimensions_sends_the_look_once_after_acknowledgement() {
+        let folder = std::env::temp_dir().join(format!("mcsa-bedrock-look-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let home = world::World::in_memory();
+        home.set_spawn_point(world::SpawnPoint { at: (-2.5, 90.0, 0.5), rotation: (65.5, -14.25) });
+        let shared = Arc::new(Shared::new(home, world::World::in_memory(), folder.clone(), folder.clone(),
+            Default::default(), crate::ops::Ops::open(&folder.join("ops.json")), Default::default()));
+        let identity = Identity {
+            name: "BedrockLook".into(), uuid: [117; 16], xuid: String::new(), look: None, verified: false,
+        };
+        let (connection, mut take) = Connection::recording();
+        let mut player = BedrockWorld::enter(shared, &connection, identity.clone(), Default::default()).unwrap();
+        let id = player.runtime_id;
+        let packets = take();
+        let find = |packet: &[u8], kind| In::new(packet).varint() == Some(kind);
+        let start = packets.iter().find(|p| find(p, session::START_GAME)).unwrap();
+        let mut r = In::new(start);
+        assert_eq!(r.varint(), Some(session::START_GAME));
+        assert_eq!(r.zigzag64(), Some(id as i64));
+        assert_eq!(r.varint64(), Some(id));
+        r.zigzag32().unwrap();
+        assert_eq!((r.lf32(), r.lf32(), r.lf32()), (Some(-2.5), Some(90.0+EYES), Some(0.5)));
+        assert_eq!((r.lf32(), r.lf32()), (Some(-14.25), Some(65.5)));
+
+        player.body.restore_respawn(Some(crate::bed::RespawnPoint {
+            dimension: Dimension::Nether, pos: (1, 100, 2), yaw: -71.25, pitch: 31.5, forced: true,
+        }));
+        player.health.vit.dead = true;
+        player.respawn(&connection);
+        let eyes = (1.5, 100.1+EYES, 2.5);
+        let packets = take();
+        assert!(!packets.iter().any(|p| find(p, session::MOVE_PLAYER)));
+        let mut r = In::new(packets.iter().find(|p| find(p, session::CHANGE_DIMENSION)).unwrap());
+        assert_eq!(r.varint(), Some(session::CHANGE_DIMENSION));
+        assert_eq!(r.zigzag32(), Some(1));
+        assert_eq!((r.lf32(), r.lf32(), r.lf32()), (Some(eyes.0), Some(eyes.1), Some(eyes.2)));
+        assert_eq!(r.bool(), Some(true), "переход после смерти");
+        assert_eq!(r.bool(), Some(true));
+        let screen = r.li32().unwrap();
+        let close = |id| {
+            let mut out = Out::default();
+            out.zigzag32(2).bool(true).li32(id);
+            out.bytes
+        };
+        player.handle(&connection, session::SERVERBOUND_LOADING_SCREEN, &close(screen+1));
+        player.take_position(&connection, eyes, (11.0, 22.0), 0);
+        assert!(player.changing.is_some() && take().is_empty());
+        player.handle(&connection, session::SERVERBOUND_LOADING_SCREEN, &close(screen));
+        let packets = take();
+        let mut moves = packets.iter().filter(|p| find(p, session::MOVE_PLAYER));
+        let mut r = In::new(moves.next().unwrap());
+        assert_eq!(r.varint(), Some(session::MOVE_PLAYER));
+        assert_eq!(r.varint(), Some(id as u32));
+        assert_eq!((r.lf32(), r.lf32(), r.lf32()), (Some(eyes.0), Some(eyes.1), Some(eyes.2)));
+        assert_eq!((r.lf32(), r.lf32(), r.lf32()), (Some(31.5), Some(-71.25), Some(-71.25)));
+        assert_eq!(r.u8(), Some(2));
+        assert!(moves.next().is_none());
+        let mut ack = Out::default();
+        ack.varint64(id).zigzag32(14);
+        player.handle(&connection, session::PLAYER_ACTION, &ack.bytes);
+        assert!(player.changing.is_none() && take().is_empty());
+        player.take_position(&connection, eyes, (11.0, 22.0), 0);
+        assert_eq!(player.rotation, (-71.25, 31.5));
+        assert!(player.teleport.is_some());
+        player.take_position(&connection, eyes, (-71.25, 31.5), HANDLED_TELEPORT);
+        assert!(player.teleport.is_none());
+        player.take_position(&connection, eyes, (20.0, 10.0), 0);
+        assert_eq!(player.rotation, (20.0, 10.0));
+
+        player.health.vit.dead = true;
+        player.respawn(&connection);
+        assert_eq!(take().iter().filter(|p| find(p, session::MOVE_PLAYER)).count(), 1);
+        player.take_position(&connection, eyes, (11.0, 22.0), 0);
+        assert_eq!(player.rotation, (-71.25, 31.5));
+        player.ticks += LOOK_ACK_WAIT;
+        player.take_position(&connection, eyes, (22.0, 11.0), 0);
+        assert_eq!(player.rotation, (22.0, 11.0));
+        assert!(player.teleport.is_none());
+
+        player.change_dimension(&connection, &mut Vec::new(), Dimension::Overworld, (2.5, 90.0, 2.5), ChangeCause::Travel);
+        take();
+        player.handle(&connection, session::PLAYER_ACTION, &ack.bytes);
+        assert!(!take().iter().any(|p| find(p, session::MOVE_PLAYER)), "лишний перенос при обычном переходе");
+        player.change_dimension(&connection, &mut Vec::new(), Dimension::Nether, (1.5, 90.0, 2.5), ChangeCause::Travel);
+        take();
+        player.shared.players.lock().unwrap().order(&identity.uuid, crate::players::Order::Look { yaw: 80.0, pitch: -11.5 });
+        let mut deferred = Vec::new();
+        player.tick_orders(&connection, &mut deferred);
+        assert!(!deferred.iter().any(|p| find(p, session::MOVE_PLAYER)));
+        player.handle(&connection, session::PLAYER_ACTION, &ack.bytes);
+        assert_eq!(take().iter().filter(|p| find(p, session::MOVE_PLAYER)).count(), 1);
+        assert_eq!(player.rotation, (80.0, -11.5));
+        player.leave();
+
+        let home = world::World::in_memory();
+        home.set_spawn_point(world::SpawnPoint { at: (2.5, 95.0, 3.5), rotation: (45.0, 0.0) });
+        let mut disabled = Shared::new(home, world::World::in_memory(), folder.clone(), folder.clone(),
+            Default::default(), crate::ops::Ops::open(&folder.join("ops.json")), Default::default());
+        disabled.settings.enable_nether = false;
+        let again = BedrockWorld::enter(Arc::new(disabled), &connection, identity, Default::default()).unwrap();
+        assert_eq!(again.dimension, Dimension::Overworld);
+        assert_eq!(again.position, (2.5, 95.0+EYES, 3.5));
+        assert_eq!(again.rotation, (80.0, -11.5));
+        again.leave();
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     /// Change Dimension по полям документации Mojang: измерение, место,
     /// «после смерти», необязательный номер экрана загрузки.
     #[test]
     fn change_dimension_reads_back() {
-        let packet = change_dimension_packet(Dimension::Nether, (12.5, 71.62, -3.5), Some(7));
+        let packet = change_dimension_packet(Dimension::Nether, (12.5, 71.62, -3.5), ChangeCause::Travel, Some(7));
         let mut reader = In::new(&packet);
 
         assert_eq!(reader.varint(), Some(61));
@@ -6315,7 +6459,7 @@ mod tests {
         assert_eq!(reader.take(1), None, "лишние байты в конце");
 
         // Без экрана загрузки — один нулевой байт вместо номера.
-        let packet = change_dimension_packet(Dimension::Overworld, (0.0, 0.0, 0.0), None);
+        let packet = change_dimension_packet(Dimension::Overworld, (0.0, 0.0, 0.0), ChangeCause::Travel, None);
         assert_eq!(packet[0], 0x3d);
         assert_eq!(packet[1], 0); // обычный мир
         assert_eq!(packet[2..], [&[0u8; 12][..], &[0, 0][..]].concat()[..]);

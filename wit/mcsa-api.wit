@@ -130,6 +130,9 @@ interface player {
     record bed-action { bed: block-pos, problem: u32, can-spawn: bool, can-sleep: bool }
     /// Снимок правил кровати, без изменения мира и без удержания его замка в обработчике.
     get-bed-action: func(uuid: string, pos: block-pos) -> option<bed-action>;
+    /// Личная точка у кровати или якоря. Проверяется при возрождении.
+    /// Yaw выбирает сторону выхода у кровати, взгляд направлен к блоку.
+    /// Pitch задаёт наклон взгляда. Без него игрок смотрит прямо.
     set-respawn: func(uuid: string, to: option<location>) -> result<_, string>;
 
     /// Личное сообщение. false — игрока нет на сервере.
@@ -560,6 +563,43 @@ interface combat-events {
 world sdk-module {
     include module;
     export completion;
+}
+
+/// Дополнение доверенного модуля для выбора расы в клиентском меню.
+/// Экспорт добровольный. Единственный владелец формирует список и хранит выбор.
+interface race-menu {
+    record clan {
+        id: string,
+        name: string,
+        description: list<string>,
+    }
+    record race {
+        id: string,
+        clan: string,
+        name: string,
+        category: string,
+        icon: string,
+        description: list<string>,
+        health: f64,
+        armor: f64,
+        speed: f64,
+        scale: f64,
+    }
+    record menu {
+        clans: list<clan>,
+        races: list<race>,
+        profile: option<tuple<string, string>>,
+        notice: string,
+        open: bool,
+        editing: bool,
+    }
+    /// При открытии choice отсутствует. При выборе приходят id клана и расы.
+    /// Модуль проверяет права игрока повторно перед изменением профиля.
+    on-race-menu: func(uuid: string, name: string, choice: option<tuple<string, string>>) -> option<menu>;
+}
+
+world race-menu-extension {
+    export race-menu;
 }
 
 /// Только собственные окна компонента; true отменяет транзакцию до изменения вещей.

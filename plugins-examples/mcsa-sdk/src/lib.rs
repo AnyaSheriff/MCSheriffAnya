@@ -12,6 +12,18 @@ pub mod bindings {
     });
 }
 
+/// Дополнительный экспорт только для доверенного модуля, отвечающего за выбор расы.
+/// Обычным плагинам не нужен. Формат пакетов остаётся внутри ядра.
+pub mod race_menu {
+    wit_bindgen::generate!({
+        path: "../../wit",
+        world: "race-menu-extension",
+        pub_export_macro: true,
+        default_bindings_module: "mcsa_sdk::race_menu",
+    });
+    pub use exports::mcsa::api::race_menu::{Clan, Guest, Menu, Race};
+}
+
 pub use bindings::mcsa::api::command::{self, CommandSpec};
 pub use bindings::mcsa::api::log::{self, Level};
 pub use bindings::mcsa::api::player;

@@ -57,7 +57,7 @@ fn repeat_clicked(world: &mut World, clicked: bed::Pos, face: i32) {
 fn set_respawn(world: &mut World, player: &mut PlayerState, pos: bed::Pos) -> bool {
     let changed = player.respawn.is_none_or(|old| old.dimension != player.dimension || old.pos != pos);
 
-    player.respawn = Some(RespawnPoint { dimension: player.dimension, pos, yaw: player.yaw, forced: false });
+    player.respawn = Some(RespawnPoint { dimension: player.dimension, pos, yaw: player.yaw, pitch: 0.0, forced: false });
 
     if changed {
         world.note_private(player.entity_id, message("block.minecraft.set_spawn", Vec::new(), false));
@@ -357,10 +357,10 @@ pub(super) fn use_anchor(world: &mut World, shared: &Shared, player: &mut Player
 
 /// Куда возрождается игрок: измерение, место, поворот; `missing` — точки
 /// не нашлось (Game Event 0); `deplete` — пакет звука якоря, отдавший заряд.
-pub(super) struct Target {
+pub(crate) struct Target {
     pub dimension: Dimension,
     pub at: (f64, f64, f64),
-    pub yaw: Option<f32>,
+    pub rotation: (f32, f32),
     pub missing: bool,
     pub deplete: Option<Vec<u8>>,
     pub bed_spawn: bool,
@@ -419,9 +419,12 @@ pub(super) fn respawn_target(shared: &Shared, player: &mut PlayerState) -> Targe
 
                 deplete_sound(point.pos)
             });
+            // У обычной кровати и якоря наклон нулевой. Плагин может задать
+            // другой наклон, не отменяя проверку блока и выбор стороны.
             let yaw = if point.forced { point.yaw } else { bed::yaw_toward(at, point.pos) };
+            let rotation = (yaw, point.pitch);
 
-            return Target { dimension: point.dimension, at, yaw: Some(yaw), missing: false, deplete, bed_spawn: bed::is_bed(state), anchor_spawn: anchor };
+            return Target { dimension: point.dimension, at, rotation, missing: false, deplete, bed_spawn: bed::is_bed(state), anchor_spawn: anchor };
         }
 
         if !point.forced {
@@ -430,21 +433,10 @@ pub(super) fn respawn_target(shared: &Shared, player: &mut PlayerState) -> Targe
         }
     }
 
-    Target { dimension: Dimension::Overworld, at: on_the_ground(shared, player.spawn_point), yaw: None, missing, deplete: None, bed_spawn: false, anchor_spawn: false }
+    Target { dimension: Dimension::Overworld, at: on_the_ground(shared, player.spawn_point.at), rotation: player.spawn_point.rotation, missing, deplete: None, bed_spawn: false, anchor_spawn: false }
 }
 
 /// Game Event 0 — до Respawn (чёрный ящик, bed-respawn).
 pub(super) async fn send_no_respawn_block(stream: &mut Outgoing<'_>) -> io::Result<()> {
     send_game_event(stream, NO_RESPAWN_BLOCK, 0.0).await
-}
-
-/// Точка по команде `spawnpoint`: личная, в обычном мире, годится и без
-/// кровати.
-pub(super) fn set_forced(player: &mut PlayerState, (x, y, z): (f64, f64, f64)) {
-    player.respawn = Some(RespawnPoint {
-        dimension: Dimension::Overworld,
-        pos: (x.floor() as i32, y.floor() as i32, z.floor() as i32),
-        yaw: 0.0,
-        forced: true,
-    });
 }

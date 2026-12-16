@@ -149,3 +149,85 @@ fn creative775_view_cannot_overwrite_or_drop_real_new_items() {
         assert!(reaction.inventory);assert_eq!(player.inventory.slot(36),Some(actual));assert!(player.inventory.slot(37).is_none());
     }
 }
+
+async fn creative_774(shared: &Shared, slot: i16, stack: Option<(i32, i32)>) -> PacketInfo {
+    // ID и номера предметов из закреплённых protocol.json и items.json 1.21.11.
+    let mut body = vec![0x37];
+    body.extend(slot.to_be_bytes());
+    if let Some((id, count)) = stack {
+        body.extend(encode_varint(count));
+        body.extend(encode_varint(id));
+        body.extend([0, 0]);
+    } else {
+        body.push(0);
+    }
+    let mut frame = encode_varint(body.len() as i32);
+    frame.extend(body);
+    super::super::packet::read_play_packet_with_content(
+        &mut frame.as_slice(), mcsa_protocol::JavaVersion::V1_21_11,
+        None, true, shared.catalog().content_codec(),
+    ).await.unwrap()
+}
+
+#[tokio::test]
+async fn creative_774_allows_a_separate_plain_slot_but_protects_aliases() {
+    let (shared, mut p) = setup(Profile::Preview26_3);
+    p.game_mode = GAME_MODE_CREATIVE;
+    p.net.command_protocol = 774;
+    let slab = Stack::new(WHITE_SLAB_ITEM, 3);
+    let quartz = Stack::new(blocks::item_named("quartz_slab").unwrap(), 1);
+    let stick = Stack::new(blocks::item_named("stick").unwrap(), 7);
+    p.inventory.set_for_catalog(36, Some(slab), shared.catalog()).unwrap();
+    p.inventory.set(38, Some(quartz));
+    for (slot, replacement) in [
+        (36, Some((946, 1))), (36, None), (36, Some((293, 3))),
+        (37, Some((293, 3))), (38, Some((946, 2))), (38, None),
+        (-1, Some((293, 3))), (-1, Some((946, 1))),
+    ] {
+        let packet = creative_774(&shared, slot, replacement).await;
+        assert_eq!(packet.id, SET_CREATIVE_MODE_SLOT);
+        assert!(packet.foreign_inventory);
+        assert!(handle_client_packet(&packet, &mut p, &shared).inventory);
+        assert_eq!(p.inventory.slot(36), Some(slab));
+        assert_eq!(p.inventory.slot(38), Some(quartz));
+        assert!(p.inventory.slot(37).is_none());
+    }
+    let ordinary = creative_774(&shared, 37, Some((946, 7))).await;
+    handle_client_packet(&ordinary, &mut p, &shared);
+    assert_eq!(p.inventory.slot(37), Some(stick));
+    let clear = creative_774(&shared, 37, None).await;
+    handle_client_packet(&clear, &mut p, &shared);
+    assert!(p.inventory.slot(37).is_none());
+    assert_eq!(p.inventory.slot(36), Some(slab));
+    assert_eq!(p.inventory.slot(38), Some(quartz));
+}
+
+#[tokio::test]
+async fn creative_774_requires_unambiguous_inventory_and_complete_simple_slot() {
+    let (shared, mut p) = setup(Profile::Preview26_3);
+    p.net.command_protocol = 774;
+    let slab = Stack::new(WHITE_SLAB_ITEM, 2);
+    p.inventory.set_for_catalog(36, Some(slab), shared.catalog()).unwrap();
+    let ordinary = creative_774(&shared, 37, Some((946, 7))).await;
+    assert!(handle_client_packet(&ordinary, &mut p, &shared).inventory);
+    p.game_mode = GAME_MODE_CREATIVE;
+    p.inventory.set_cursor(Some(slab));
+    assert!(handle_client_packet(&ordinary, &mut p, &shared).inventory);
+    p.inventory.set_cursor(None);
+    let data = ordinary.payload();
+    assert!(creative_view::allows(data, &p, shared.catalog()));
+    for cut in 0..data.len() {
+        assert!(!creative_view::allows(&data[..cut], &p, shared.catalog()));
+    }
+    for extra in [vec![0, 37, 0, 1], vec![0, 37, 1, 1, 1, 0], vec![0, 37, 65, 1, 0, 0],
+                  vec![0, 37, 1, 1, 0, 1], vec![0, 37, 255, 255, 255, 255, 15]] {
+        assert!(!creative_view::allows(&extra, &p, shared.catalog()));
+    }
+    p.inventory.retain_window_inputs(&[Some(slab)]);
+    assert!(!creative_view::allows(data, &p, shared.catalog()));
+    assert!(handle_client_packet(&ordinary, &mut p, &shared).inventory);
+    // Завершение обработки возвращает отложенные предметы даже при отказе.
+    assert_eq!(p.inventory.slot(36), Some(slab.with_count(4)));
+    assert!(p.inventory.retained_stacks().is_empty());
+    assert!(p.inventory.slot(37).is_none());
+}

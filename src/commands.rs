@@ -2031,28 +2031,53 @@ fn clear_mob_effects(who: &str, kind: Option<crate::survival::EffectKind>, sourc
     Some(Answer::saying(format!("Эффекты сняты: {} сущностей", cleared)))
 }
 
-/// `effect give <игрок> <эффект> [секунды] [уровень] [скрыть]` и
-/// `effect clear <игрок>`. Считаются голод, насыщение, сила, слабость, скорость, замедление и сопротивление — остальным вредно
-/// не быть [проверить].
+/// В /effect длительность насыщения, мгновенного лечения и урона задаётся
+/// в тактах, остальных эффектов — в секундах (чёрный ящик 774 и 777).
+fn effect_ticks(kind: crate::survival::EffectKind, duration: Option<&str>) -> Option<i32> {
+    let in_ticks = kind.instant() || kind == crate::survival::EffectKind::Saturation;
+    match duration {
+        None => Some(if in_ticks { 1 } else { 600 }),
+        Some("infinite") => Some(crate::survival::INFINITE),
+        Some(value) => {
+            let amount = value.parse::<i32>().ok().filter(|n| (1..=1_000_000).contains(n))?;
+            Some(if in_ticks { amount } else { amount * 20 })
+        }
+    }
+}
+
+/// Выдача и снятие эффектов у игроков и выбранных мобов.
 fn effect(parts: &[&str], source: &Source, shared: &Shared) -> Answer {
-    let usage = || Answer::saying("Нужно: effect give <игрок> <эффект> [секунды|infinite] [уровень] [скрыть частицы] | effect clear <игрок> [эффект]".to_string());
+    let usage = || Answer::saying("Нужно: effect give <игрок> <эффект> [срок|infinite] [уровень] [скрыть частицы] | effect clear <игрок> [эффект]".to_string());
 
     match parts {
         ["give", who, name, rest @ ..] => {
             let Some(kind) = crate::survival::EffectKind::from_name(name) else {
                 return Answer::saying(format!("Такого эффекта пока нет: {}", name));
             };
+            let Some(ticks) = effect_ticks(kind, rest.first().copied()) else {
+                return usage();
+            };
+            let amplifier = match rest.get(1) {
+                None => 0,
+                Some(level) => match level.parse::<i32>() {
+                    Ok(level @ 0..=255) => level,
+                    _ => return usage(),
+                },
+            };
+            let hidden = match rest.get(2).copied() {
+                None | Some("false") => false,
+                Some("true") => true,
+                _ => return usage(),
+            };
+            if rest.len() > 3 { return usage(); }
+            let effect = crate::survival::Effect {
+                kind, amplifier, ticks_left: ticks, ambient: false, visible: !hidden, show_icon: !hidden,
+            };
             // Мобам эффект даёт селектор сущностей `@e[type=…]` (зомби-житель под
             // слабостью лечится золотым яблоком).
             if who.starts_with("@e")
                 && let Some(chosen) = Selector::parse(who)
             {
-                let ticks = match rest.first().copied() {
-                    Some("infinite") => crate::survival::INFINITE,
-                    other => other.and_then(|value| value.parse::<i32>().ok()).unwrap_or(30).max(1) * 20,
-                };
-                let amplifier: i32 = rest.get(1).and_then(|value| value.parse().ok()).unwrap_or(0);
-                let hidden = rest.get(2).copied() == Some("true");
                 let (x, y, z) = origin_of(source, shared);
                 let mut items = shared.items_in(dimension_of(source, shared)).lock().expect("предметы захвачены другим потоком");
                 let mut changed = 0;
@@ -2061,7 +2086,7 @@ fn effect(parts: &[&str], source: &Source, shared: &Shared) -> Answer {
                     if chosen.takes_tagged(mob.kind.name(), &mob.tags) && chosen.reaches((x, y, z), (mob.x, mob.y, mob.z))
                         && mob.accepts_effect(kind)
                     {
-                        mob.vitals.give_effect_shown(crate::survival::Effect { kind, amplifier: amplifier.clamp(0, 255), ticks_left: ticks, ambient: false, visible: !hidden, show_icon: !hidden });
+                        mob.vitals.give_effect_shown(effect);
                         changed += 1;
                     }
                 }
@@ -2075,18 +2100,10 @@ fn effect(parts: &[&str], source: &Source, shared: &Shared) -> Answer {
                 return Answer::saying("Такого игрока нет на сервере".to_string());
             }
 
-            // Срок: секунды или «infinite» (вики, Commands/effect); без
-            // срока — 30 с. Четвёртый довод «true» прячет частицы и значок.
-            let ticks = match rest.first().copied() {
-                Some("infinite") => crate::survival::INFINITE,
-                other => other.and_then(|value| value.parse::<i32>().ok()).unwrap_or(30).max(1) * 20,
-            };
-            let amplifier: i32 = rest.get(1).and_then(|value| value.parse().ok()).unwrap_or(0);
-            let hidden = rest.get(2).copied() == Some("true");
             let mut players = shared.players.lock().expect("список игроков захвачен другим потоком");
 
             for (uuid, _) in &targets {
-                players.order(uuid, Order::Effect(crate::survival::Effect { kind, amplifier: amplifier.clamp(0, 255), ticks_left: ticks, ambient: false, visible: !hidden, show_icon: !hidden }));
+                players.order(uuid, Order::Effect(effect));
             }
 
             Answer::saying(format!("Эффект {} наложен: {}", name, names_of(&targets)))
@@ -3485,6 +3502,22 @@ fn trial_apply(entry: &mut Option<crate::trial::Data>, text: &str) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effect_command_durations_follow_774_and_777() {
+        use crate::survival::EffectKind::*;
+        for (kind, default, scale) in [(Saturation, 1, 1), (InstantDamage, 1, 1),
+                                      (InstantHealth, 1, 1), (Hunger, 600, 20)] {
+            assert_eq!(effect_ticks(kind, None), Some(default));
+            for n in [1, 2, 7, 1_000_000] {
+                assert_eq!(effect_ticks(kind, Some(&n.to_string())), Some(n * scale));
+            }
+            assert_eq!(effect_ticks(kind, Some("infinite")), Some(crate::survival::INFINITE));
+            for invalid in ["", "0", "-1", "1000001", "2147483647", "NaN"] {
+                assert_eq!(effect_ticks(kind, Some(invalid)), None);
+            }
+        }
+    }
 
     #[test]
     fn no_gravity_reads_top_level_snbt_only() {

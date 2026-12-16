@@ -134,6 +134,8 @@ mod tame;
 mod gameplay;
 mod fishing;
 mod maps;
+mod appleskin;
+mod client_mods;
 mod brush;
 mod bundle_use;
 #[cfg(test)]
@@ -460,6 +462,8 @@ const PROPERTIES_END: u8 = 0xFF;
 /// Serverbound Client Information — игрок поменял настройки, в том числе
 /// набор показываемых частей скина.
 const CLIENT_INFORMATION: i32 = 0x0E;
+/// Play Plugin Message после приведения к внутренним номерам пакетов.
+const SERVERBOUND_CUSTOM_PAYLOAD: i32 = 0x16;
 
 /// Serverbound Pick Item From Block — игрок навёл на блок и попросил такой же
 /// предмет в руку («выбор блока», средняя кнопка мыши).
@@ -605,7 +609,7 @@ const DRAGON_BOSS_UUID: [u8; 16] = [0xD4, 0xA6, 0x0E, 0x4D, 0x1A, 0x7E, 0x4C, 0x
 /// по суше (`World::spawn_position`). Кто уже заходил — встаёт там, где вышел
 /// (см. playerdata).
 const SPAWN_YAW: f32 = 0.0;
-const SPAWN_PITCH: f32 = 30.0;
+const SPAWN_PITCH: f32 = 0.0;
 
 /// На сколько от игрока появляется выброшенный предмет — чтобы он не вылетал
 /// из самого игрока.
@@ -763,11 +767,12 @@ pub async fn play_session(
     };
 
     // Точка появления — всегда в обычном мире.
-    let spawn = shared
+    let spawn_point = shared
         .world_in(crate::dimension::Dimension::Overworld)
         .lock()
         .expect("мир захвачен другим потоком")
-        .spawn_position();
+        .spawn_point();
+    let spawn = spawn_point.at;
 
     let mut player = PlayerState::new_for_catalog(
         *uuid,
@@ -780,6 +785,10 @@ pub async fn play_session(
         shared.catalog(),
     );
 
+    player.spawn_point = spawn_point;
+    if player.saved.is_none() {
+        (player.yaw, player.pitch) = spawn_point.rotation;
+    }
     restore_enabled_dimension(shared, &mut player, spawn);
     player.restart_attrs_tracking(*shared.ticks.borrow());
     player.entity_id = limbo_entity.unwrap_or(0);
@@ -1110,7 +1119,8 @@ async fn enter_world(
         let access = command_access(shared, &player.uuid);
         send_commands(stream, shared, &player.uuid, access.1).await?;
         player.net.command_access = Some(access);
-        write_body(stream, crate::stonecutter::recipe_packet_for_catalog(shared.catalog())).await?;
+        let recipes = crate::stonecutter::recipe_packet_for_client(shared.catalog(), stream.client_version(), None);
+        write_body(stream, recipes).await?;
 
         // Список игроков: сперва те, кто уже на сервере, затем сам игрок.
         // Новичок о них узнаёт только отсюда — записи журнала он ещё не читал.
@@ -1505,9 +1515,8 @@ fn valid_position(x: f64, y: f64, z: f64) -> bool {
     sane(x, 30_000_000.0) && sane(y, 20_000_000.0) && sane(z, 30_000_000.0)
 }
 
-/// Читает подтверждение телепортации, пропуская прочие пакеты клиента —
-/// кроме настроек: их клиент шлёт сразу после входа, и выбросить их значило
-/// бы потерять, например, его ведущую руку. Возвращает последние из них.
+/// До первого подтверждения телепорта клиент уже может прислать настройки
+/// внешнего вида и подписки модов. Игровые действия в это время пропускаем.
 async fn read_confirm_teleportation(
     stream: &mut Outgoing<'_>,
     player: &mut PlayerState,
@@ -1539,6 +1548,10 @@ async fn read_confirm_teleportation(
         if accept_teleport(&packet, player) {
             log_debug!("Play: клиент подтвердил телепортацию");
             return Ok(look);
+        }
+
+        if packet.id == SERVERBOUND_CUSTOM_PAYLOAD && version == mcsa_protocol::JavaVersion::V1_21_11 && content.is_preview() {
+            player.client_mods.observe(packet.payload());
         }
 
         if packet.id == CLIENT_INFORMATION
@@ -2399,6 +2412,11 @@ async fn send_pick_up(
     by: i32,
     count: i32,
 ) -> io::Result<()> {
+    // Удаление показанного предмета нужно и тогда, когда подбирающего
+    // игрока или моба клиент ещё не видел. Пропускаем только анимацию.
+    if !stream.can_reference_entity(entity_id) || !stream.can_reference_entity(by) {
+        return Ok(());
+    }
     let mut body = encode_varint(PICK_UP_ITEM);
 
     body.extend_from_slice(&encode_varint(entity_id));
@@ -2473,6 +2491,7 @@ fn dropped_recovery_ids(seen: &SeenItems, changes: &[items::Change], current: &[
 fn other_item_change_id(change: &items::Change) -> Option<i32> {
     match change {
         items::Change::Cart(cart) => Some(cart.entity_id),
+        items::Change::FinalMobMotion(motion) => Some(motion.entity_id),
         items::Change::Lightning(bolt) => Some(bolt.entity_id),
         items::Change::Frame(frame) => Some(frame.entity_id),
         items::Change::Orb(orb) => Some(orb.entity_id),
@@ -2625,6 +2644,9 @@ async fn send_pending_item_changes(
             items::Change::MobEvent { entity_id, at, event } => {
                 mobs::send_mob_event(stream, entity_id, at, &event, mobs, listener).await?;
             }
+            items::Change::FinalMobMotion(motion) => {
+                mobs::send_final_motion(stream, &motion, mobs).await?;
+            }
             items::Change::AllayHealth { entity_id, health } => {
                 mobs::send_allay_health(stream, entity_id, health, mobs).await?;
             }
@@ -2637,6 +2659,8 @@ async fn send_pending_item_changes(
                 }
             }
             items::Change::Taken { entity_id, by, count, remaining } => {
+                // Журнал общий на измерение. Далёкий шарик клиенту не показывали.
+                if !stream.can_reference_entity(entity_id) { continue; }
                 if let Some(shown) = mobs.get_mut(&entity_id) {
                     mobs::orb_before_pickup(stream, entity_id, shown).await?;
                 }
@@ -4554,15 +4578,16 @@ async fn send_keep_alive_due(stream: &mut Outgoing<'_>, alive: &KeepAlive) -> io
 /// Отправляет Set Default Spawn Position — точку возрождения.
 async fn send_default_spawn_position(
     stream: &mut Outgoing<'_>,
-    spawn: (f64, f64, f64),
+    spawn: world::SpawnPoint,
 ) -> io::Result<()> {
     let mut body = encode_varint(SET_DEFAULT_SPAWN_POSITION);
 
     // Точка возрождения — всегда в обычном мире.
     body.extend_from_slice(&encode_string(Dimension::Overworld.name()));
-    push_packed_position(&mut body, spawn.0.floor() as i32, spawn.1.floor() as i32, spawn.2.floor() as i32);
-    push_f32(&mut body, 0.0); // поворот
-    push_f32(&mut body, 0.0); // наклон
+    let (x, y, z) = spawn.at;
+    push_packed_position(&mut body, x.floor() as i32, y.floor() as i32, z.floor() as i32);
+    push_f32(&mut body, spawn.rotation.0);
+    push_f32(&mut body, spawn.rotation.1);
 
     write_body(stream, body).await
 }
@@ -4658,7 +4683,7 @@ fn restore_enabled_dimension(shared: &Shared, player: &mut PlayerState, spawn: (
     if !shared.dimension_enabled(player.dimension) {
         player.dimension = Dimension::Overworld;
         (player.x, player.y, player.z) = spawn;
-        player.spawn_point = spawn;
+        player.spawn_point.at = spawn;
     }
 }
 
@@ -4727,7 +4752,7 @@ fn step_portal(shared: &Shared, player: &mut PlayerState) {
     // Из Энда — к точке возрождения игрока (кровать), а не к общей.
     if !gateway && player.dimension == Dimension::End && dimension == Dimension::Overworld {
         dimension = Dimension::Overworld;
-        (x, y, z) = on_the_ground(shared, player.spawn_point);
+        (x, y, z) = on_the_ground(shared, player.spawn_point.at);
     }
 
     shared
@@ -4748,6 +4773,10 @@ async fn flush_tick(
 ) -> io::Result<bool> {
     let _timing = super::packet::TimingSpan::new("flush_tick");
     let lagged = send_pending_world_events(stream, shared, player, world_changes).await?;
+
+    if stream.client_version() == mcsa_protocol::JavaVersion::V1_21_11 {
+        station::sync_stonecutter_recipes(stream, player, shared.catalog()).await?;
+    }
 
     for reaction in pending.drain(..) {
         apply_reaction(stream, shared, player, &reaction).await?;
@@ -5251,22 +5280,14 @@ async fn open_window(
     write_body(stream, body).await?;
 
     let lectern = kind == containers::Kind::Lectern;
-    let page = if lectern {
-        let world = shared.world_in(player.dimension).lock().expect("мир захвачен другим потоком");
-
-        redstone::lectern::page(&world, at).map_or(0, |(page, _)| page)
-    } else {
-        0
-    };
-
     let crafter = kind == containers::Kind::Crafter;
-
-    // Печь и стойка: свойства окна (горение, плавка, варка) — все сразу
-    // после содержимого (чёрный ящик, furnace-smelt: 0, 1, 2, 3).
     let props = {
         let world = shared.world_in(player.dimension).lock().expect("мир захвачен другим потоком");
-
-        world.container(at.0, at.1, at.2).map(|container| crate::furnace::properties_for_catalog(container, world.catalog())).unwrap_or_default()
+        shared_window_properties(&world, at, kind).unwrap_or_else(|| {
+            world.container(at.0, at.1, at.2)
+                .map(|container| crate::furnace::properties_for_catalog(container, world.catalog()))
+                .unwrap_or_default()
+        })
     };
 
     player.window = Some(OpenWindow {
@@ -5286,23 +5307,6 @@ async fn open_window(
 
     for (property, value) in props.into_iter().enumerate() {
         send_window_property(stream, id, property as i16, value).await?;
-    }
-
-    if lectern {
-        send_window_property(stream, id, 0, page as i16).await?;
-    }
-
-    // Крафтер: выключенные ячейки и «запитан» — свойствами окна.
-    if kind == containers::Kind::Crafter {
-        let properties = {
-            let world = shared.world_in(player.dimension).lock().expect("мир захвачен другим потоком");
-
-            redstone::crafter::window_properties(&world, at)
-        };
-
-        for (property, value) in properties {
-            send_window_property(stream, id, property, value).await?;
-        }
     }
 
     Ok(())
@@ -5415,6 +5419,17 @@ async fn send_window_slot(stream: &mut Outgoing<'_>, player: &mut PlayerState, s
     write_body(stream, body).await
 }
 
+/// Свойства общего окна, которые игроки могут изменить между снимками такта.
+fn shared_window_properties(world: &World, at: (i32, i32, i32), kind: containers::Kind) -> Option<Vec<i16>> {
+    match kind {
+        containers::Kind::Crafter => Some(redstone::crafter::window_properties(world, at)
+            .into_iter().map(|(_, value)| value).collect()),
+        containers::Kind::Lectern => Some(redstone::lectern::page(world, at)
+            .map(|(page, _)| vec![page as i16]).unwrap_or_default()),
+        _ => None,
+    }
+}
+
 /// Досылает открытому окну перемены содержимого, опубликованные к этому
 /// мгновению такта. Хранилища больше нет (сломали) — окно закрывается.
 async fn send_window_changes(stream: &mut Outgoing<'_>, shared: &Shared, player: &mut PlayerState) -> io::Result<()> {
@@ -5518,14 +5533,17 @@ async fn send_window_changes(stream: &mut Outgoing<'_>, shared: &Shared, player:
     let changed: Vec<usize> = (0..now.len()).filter(|&slot| now[slot] != window.shown[slot]).collect();
     let result = window.crafter.then(|| (window.result_slot(), crate::crafting::craft_for_catalog(shared.catalog(), &window.shown), crate::crafting::craft_for_catalog(shared.catalog(), &now)));
 
-    // Свойства печи и стойки, снятые вместе с содержимым: уходят после
-    // ячеек, только сменившиеся (чёрный ящик, furnace-smelt).
+    // Печь и стойка используют снимок такта. Крафтер и кафедра читаются
+    // из мира, чтобы изменения после снимка не откатились в окне.
     let props: Vec<i16> = if window.props.is_empty() {
         Vec::new()
     } else {
         let world = shared.world_in(player.dimension).lock().expect("мир захвачен другим потоком");
 
-        window.halves.first().and_then(|place| world.published_props.get(place).cloned()).unwrap_or_default()
+        window.halves.first().and_then(|&place| {
+            window.kind.and_then(|kind| shared_window_properties(&world, place, kind))
+                .or_else(|| world.published_props.get(&place).cloned())
+        }).unwrap_or_default()
     };
 
     for slot in changed {
@@ -6017,6 +6035,14 @@ async fn send_pending_player_changes(
                 write_body(stream, body).await?;
             }
             Change::Armor { .. } => {}
+            Change::Pat { actor, target, dimension, chunk } => {
+                let here = player.chunk();
+                if *dimension == player.dimension && (here.0 - chunk.0).abs() <= player.view
+                    && (here.1 - chunk.1).abs() <= player.view
+                {
+                    player.client_mods.show_pat(stream, player.entity_id, *actor, *target).await?;
+                }
+            }
         }
     }
 
@@ -6220,6 +6246,23 @@ async fn send_pending_chat(
 
     *sent = count;
 
+    Ok(())
+}
+
+/// Один и тот же курсор для обычной рассылки и обоих мест ожидания.
+/// Старый сигнал после рассылки не должен забирать новую строку из следующего такта.
+async fn flush_death_chat(
+    stream: &mut Outgoing<'_>,
+    shared: &Shared,
+    uuid: &[u8; 16],
+    sent: &mut usize,
+    deaths: &mut tokio::sync::watch::Receiver<usize>,
+) -> io::Result<()> {
+    let through = *deaths.borrow_and_update();
+    if through > *sent {
+        send_pending_chat(stream, shared, uuid, sent).await?;
+        stream.flush().await?;
+    }
     Ok(())
 }
 
@@ -6812,6 +6855,7 @@ async fn read_and_log_play_packets(
     let mut world_changes = entered.world_changes;
     let mut player_changes = entered.player_changes;
     let mut chat_lines = entered.chat_lines;
+    let mut deaths = shared.chat.lock().expect("чат захвачен другим потоком").watch_deaths(chat_lines);
     // Табло: None — снимок ещё не прислан (шлётся на первом круге).
     let mut score_sent: Option<usize> = None;
     // Последние записанные в табло здоровье, сытость, воздух, уровень, опыт.
@@ -6857,16 +6901,24 @@ async fn read_and_log_play_packets(
 
         let ready = if std::mem::take(&mut finished_tick) { None } else if std::mem::take(&mut orders_woken) {
             Some(timeout(Duration::ZERO, std::future::pending::<Option<io::Result<Incoming>>>()).await)
-        } else { tokio::select! {
-            biased;
-            _ = control.cancelled() => return Ok(()),
-            _ = ticks.changed() => None,
-            _ = keep_alive_updates.changed() => Some(timeout(Duration::ZERO, std::future::pending::<Option<io::Result<Incoming>>>()).await),
-            ready = tokio::time::timeout_at(player.keep_alive.next_wake(), inbound.recv()) => Some(ready),
-            // Поручение (перенос командой) — обработать сразу, как у оригинала,
-            // где пакет переноса уходит в миг команды.
-            _ = wake.notified() => Some(timeout(Duration::ZERO, std::future::pending::<Option<io::Result<Incoming>>>()).await),
-        } };
+        } else {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = control.cancelled() => return Ok(()),
+                    _ = ticks.changed() => break None,
+                    _ = keep_alive_updates.changed() => break Some(timeout(Duration::ZERO, std::future::pending::<Option<io::Result<Incoming>>>()).await),
+                    ready = tokio::time::timeout_at(player.keep_alive.next_wake(), inbound.recv()) => break Some(ready),
+                    // Перенос командой обрабатывается сразу, как у оригинала.
+                    _ = wake.notified() => break Some(timeout(Duration::ZERO, std::future::pending::<Option<io::Result<Incoming>>>()).await),
+                    // pvp-mace-heavy: наблюдатель получает сообщение сразу. Остаёмся
+                    // в ожидании, чтобы не запускать свет и запросы повторно.
+                    Ok(()) = deaths.changed() => {
+                        flush_death_chat(stream, shared, &player.uuid, &mut chat_lines, &mut deaths).await?;
+                    }
+                }
+            }
+        };
 
         if player.keep_alive.closed() { return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "читатель подключения остановлен")); }
 
@@ -7006,13 +7058,14 @@ async fn read_and_log_play_packets(
             let order = if respawning {
                 let mut found = sleep::respawn_target(shared, player);
                 if crate::plugins::active() {
-                    let who = plugin_view(player);let mut to = who.clone();to.dimension = found.dimension;to.x = found.at.0;to.y = found.at.1;to.z = found.at.2;to.yaw = found.yaw.unwrap_or(player.yaw);
+                    let who = plugin_view(player);let mut to = who.clone();to.dimension = found.dimension;to.x = found.at.0;to.y = found.at.1;to.z = found.at.2;(to.yaw, to.pitch) = found.rotation;
                     let to = crate::plugins::respawn(&who, &to, found.bed_spawn, found.anchor_spawn);
-                    found.dimension = to.dimension;found.at = (to.x, to.y, to.z);found.yaw = Some(to.yaw);player.pitch = to.pitch;
+                    found.dimension = to.dimension;found.at = (to.x, to.y, to.z);found.rotation = (to.yaw, to.pitch);
                 }
                 if !shared.dimension_enabled(found.dimension) {
                     found.dimension = Dimension::Overworld;
-                    found.at = on_the_ground(shared, player.spawn_point);
+                    found.at = on_the_ground(shared, player.spawn_point.at);
+                    found.rotation = player.spawn_point.rotation;
                     found.deplete = None;
                     found.bed_spawn = false;
                     found.anchor_spawn = false;
@@ -7033,7 +7086,7 @@ async fn read_and_log_play_packets(
                     if request.pending() && query_reads.len() < 64 { query_reads.push(request); }
                 }
                 Order::Respawn => {}
-                Order::PluginSpawn { point } => { player.respawn = point;player.save_with_catalog(&shared.playerdata, shared.catalog()); }
+                Order::SetRespawn { point } => { player.respawn = point;player.save_with_catalog(&shared.playerdata, shared.catalog()); }
                 Order::WakeUp => player.wake_due = true,
                 Order::Message { component } => {
                     let mut body = encode_varint(SYSTEM_CHAT);
@@ -7141,20 +7194,10 @@ async fn read_and_log_play_packets(
                     packet.extend_from_slice(&body);
                     write_body(stream, packet).await?;
                 }
-                Order::Spawn { x, y, z, body } => {
-                    // Без пакета — `spawnpoint`: личная точка (play/sleep.rs);
-                    // с пакетом — `setworldspawn`: точка мира.
-                    if body.is_none() {
-                        sleep::set_forced(player, (x, y, z));
-                    } else {
-                        player.spawn_point = (x, y, z);
-                    }
-
-                    if let Some(body) = body {
-                        let mut packet = encode_varint(SET_DEFAULT_SPAWN_POSITION);
-
-                        packet.extend_from_slice(&body);
-                        write_body(stream, packet).await?;
+                Order::WorldSpawn(spawn) => {
+                    player.spawn_point = spawn;
+                    if player.dimension == Dimension::Overworld {
+                        send_default_spawn_position(stream, spawn).await?;
                     }
                 }
                 // Переход в другое измерение: клиент получает Respawn и
@@ -7167,8 +7210,8 @@ async fn read_and_log_play_packets(
                     if respawning {
                         vitals::respawned_in(shared, player);
 
-                        if let Some(yaw) = target.as_ref().and_then(|target| target.yaw) {
-                            player.yaw = yaw;
+                        if let Some(target) = &target {
+                            (player.yaw, player.pitch) = target.rotation;
                         }
                     }
 
@@ -7190,7 +7233,7 @@ async fn read_and_log_play_packets(
                     // Из портала в Энд игрок выходит лицом на запад (замер
                     // оригинала: yaw 90, наклон прежний); переход командой
                     // поворот не трогает.
-                    if dimension == Dimension::End && from_dimension != Dimension::End && !player.portal_ready {
+                    if !respawning && dimension == Dimension::End && from_dimension != Dimension::End && !player.portal_ready {
                         player.yaw = 90.0;
                     }
 
@@ -7598,6 +7641,7 @@ async fn read_and_log_play_packets(
                 }
                 sleep::tick(shared, player);
                 vitals::tick(stream, shared, player).await?;
+                client_mods::tick(stream, shared, player).await?;
                 data_query::finish_reads(&mut query_reads, shared, player);
                 // Длительности эффектов сохраняем и у молчащего клиента.
                 if (*shared.ticks.borrow()).is_multiple_of(100) {
@@ -7690,6 +7734,9 @@ async fn read_and_log_play_packets(
                                 _ = command_hold_wake(shared, &player.uuid, &wake) => {
                                     orders_woken = true;
                                     break;
+                                }
+                                Ok(()) = deaths.changed() => {
+                                    flush_death_chat(stream, shared, &player.uuid, &mut chat_lines, &mut deaths).await?;
                                 }
                                 _ = keep_alive_updates.changed() => {
                                     if player.keep_alive.closed() { return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "читатель подключения остановлен")); }
@@ -8476,7 +8523,7 @@ fn handle_client_packet(
     // конец такта — нет.
     let passive = matches!(
         packet.id,
-        SERVERBOUND_KEEP_ALIVE | CONFIRM_TELEPORTATION | SET_PLAYER_POSITION | SET_PLAYER_POSITION_AND_ROTATION | SET_PLAYER_ROTATION | SET_PLAYER_ON_GROUND | 0x0D
+        SERVERBOUND_KEEP_ALIVE | SERVERBOUND_CUSTOM_PAYLOAD | CONFIRM_TELEPORTATION | SET_PLAYER_POSITION | SET_PLAYER_POSITION_AND_ROTATION | SET_PLAYER_ROTATION | SET_PLAYER_ON_GROUND | 0x0D
     );
 
     if !passive || before != (player.x, player.y, player.z, player.yaw, player.pitch) {
@@ -8820,8 +8867,8 @@ fn handle_client_packet_inner(
         CHANGE_CONTAINER_SLOT_STATE => {
             let mut cursor = Cursor::new(payload);
 
-            if let (Some(slot), Some(window), Some(enabled)) = (cursor.varint(), cursor.varint(), cursor.u8()) {
-                crafter_slot_state(shared, player, window, slot, enabled != 0, &mut reaction);
+            if let (Some(slot), Some(window), Some(enabled @ 0..=1)) = (cursor.varint(), cursor.varint(), cursor.u8()) {
+                crafter_slot_state(shared, player, window, slot, enabled != 0);
             }
         }
         merchant::SELECT_TRADE => merchant::select_trade(shared, player, payload, &mut reaction),
@@ -8948,6 +8995,13 @@ fn handle_client_packet_inner(
                 }
             }
         }
+        SERVERBOUND_CUSTOM_PAYLOAD => {
+            if player.net.command_protocol == mcsa_protocol::JavaVersion::V1_21_11.protocol()
+                && shared.catalog().profile() == crate::gameplay_catalog::Profile::Preview26_3
+            {
+                player.client_mods.observe(payload);
+            }
+        }
         CLIENT_INFORMATION => {
             // Игрок поменял настройки: возможно, включил или выключил
             // какую-то часть скина. Остальным это разошлётся само —
@@ -9024,11 +9078,10 @@ fn handle_client_packet_inner(
             }
         }
         SET_CREATIVE_MODE_SLOT => {
-            // CreativeSlot не несёт происхождения заменителя. При новых вещах
-            // возвращаем авторитетный инвентарь, не заменяем их видимыми двойниками.
-            if packet.foreign_inventory && crate::gameplay_catalog::Catalog::new(crate::gameplay_catalog::Profile::Java26_1_2)
-                .validate_inventory(&player.inventory).is_err() {
-                reaction.inventory=true;
+            // Слот не несёт происхождения заменителя. При неоднозначном
+            // действии вернём реальный инвентарь вместо копии видимого предмета.
+            if packet.foreign_inventory && !creative_view::allows(payload, player, shared.catalog()) {
+                reaction.inventory = true;
                 return reaction;
             }
             // Слот −1 — предмет выброшен прямо из меню, мимо инвентаря.
@@ -11696,14 +11749,9 @@ fn offset_towards(x: i32, y: i32, z: i32, face: i32) -> (i32, i32, i32) {
     }
 }
 
-/// Читает «слот» протокола: сколько предметов, какой предмет и есть ли у него
-/// довески.
-///
-/// Довески (components) — это всё, чем предмет отличается от такого же
-/// обычного: имя, зачарования, содержимое. Их длина сервером не разбирается,
-/// поэтому дальше по пакету после довесков читать нельзя — об этом говорит
-/// второе значение: false означает «дальше читать нечего».
-#[cfg(test)]
+/// Проверяет заголовок простой стопки без разбора или сохранения довесков.
+/// При наличии имени, зачарований и других компонентов второе значение
+/// ложно. Продолжать чтение с этой позиции в таком случае нельзя.
 fn read_slot(cursor: &mut Cursor) -> Option<(Option<Stack>, bool)> {
     let count = cursor.varint()?;
 
@@ -11868,17 +11916,12 @@ fn lectern_button(shared: &Shared, player: &mut PlayerState, window: i32, button
         return;
     }
 
-    if redstone::lectern::turn_page(&mut world, pos, button)
-        && let Some((page, _)) = redstone::lectern::page(&world, pos)
-    {
-        reaction.window_property = Some((window, 0, page as i16));
-    }
+    redstone::lectern::turn_page(&mut world, pos, button);
 }
 
-/// Ячейка крафтера включена или выключена щелчком в окне: свойство окна
-/// с новым состоянием уходит обратно.
-fn crafter_slot_state(shared: &Shared, player: &mut PlayerState, window: i32, slot: i32, enabled: bool, reaction: &mut Reaction) {
-    let Some(&pos) = player.window.as_ref().filter(|open| open.id == window).and_then(|open| open.halves.first()) else {
+/// Свойства изменённого крафтера досылаются всем открытым окнам на такте.
+fn crafter_slot_state(shared: &Shared, player: &PlayerState, window: i32, slot: i32, enabled: bool) {
+    let Some(&pos) = player.window.as_ref().filter(|open| open.id == window && open.crafter).and_then(|open| open.halves.first()) else {
         return;
     };
     let Ok(slot) = usize::try_from(slot) else {
@@ -11886,9 +11929,7 @@ fn crafter_slot_state(shared: &Shared, player: &mut PlayerState, window: i32, sl
     };
     let mut world = shared.world_in(player.dimension).lock().expect("мир захвачен другим потоком");
 
-    if redstone::crafter::toggle_slot(&mut world, pos, slot, enabled) {
-        reaction.window_property = Some((window, slot as i16, i16::from(!enabled)));
-    }
+    redstone::crafter::toggle_slot(&mut world, pos, slot, enabled);
 }
 
 fn select_bundle(shared: &Shared, player: &mut PlayerState, slot: i32, index: i32) {
@@ -12468,6 +12509,7 @@ struct TrackingPublication {
 }
 
 struct PlayerState {
+    client_mods: client_mods::Subscriptions,
     queries: Vec<data_query::Pending>,
     publication: Option<TrackingPublication>,
     shoulders: [Option<Vec<u8>>; 2],
@@ -12641,7 +12683,7 @@ struct PlayerState {
 
     /// Точка появления мира: её сервер сообщает клиенту, и по ней клиент
     /// рисует стрелку компаса.
-    spawn_point: (f64, f64, f64),
+    spawn_point: world::SpawnPoint,
 
     /// Личная точка возрождения: кровать, якорь, `spawnpoint` (bed.rs).
     respawn: Option<crate::bed::RespawnPoint>,
@@ -12662,6 +12704,10 @@ struct PlayerState {
 
     /// Открытое окно хранилища, если есть.
     window: Option<OpenWindow>,
+
+    /// Настоящий вход камнереза в последнем переданном списке рецептов.
+    /// У клиента 1.21.11 несколько минералов 26.3 выглядят как камень.
+    stonecutter_input: Option<i32>,
 
     /// Изменения блоков, ждущие метки рассылки (`WorldEvent::Broadcast`).
     pending_changes: Vec<world::BlockChange>,
@@ -12894,8 +12940,9 @@ impl PlayerState {
         }
 
         let mut player = Self {
+            client_mods: client_mods::Subscriptions::default(),
             queries: Vec::new(),
-            spawn_point: spawn,
+            spawn_point: world::SpawnPoint::new(spawn),
             respawn: saved.as_ref().and_then(|data| data.respawn),
             ender: saved.as_ref().map_or_else(playerdata::empty_ender, |data| data.ender.clone()),
             sign_editor: None,
@@ -12962,6 +13009,7 @@ impl PlayerState {
             state_id: 0,
             legacy_transaction: None,
             window: None,
+            stonecutter_input: None,
             pending_changes: Vec::new(),
             pending_entities: Vec::new(),
             light_updates: LightUpdates::default(),
@@ -13531,6 +13579,26 @@ mod tests {
     }
 
     #[test]
+    fn death_uses_the_world_or_personal_rotation_instead_of_the_previous_look() {
+        let shared = Shared::new(crate::world::World::in_memory(), crate::world::World::in_memory(), Default::default(), Default::default(),
+            Default::default(), crate::ops::Ops::open(std::path::Path::new("tmp/respawn-rotation/no-ops.json")),
+            crate::skins::Settings::default());
+        let mut player = settled_player();
+        player.yaw = 152.75;
+        player.pitch = 35.25;
+        assert_eq!(sleep::respawn_target(&shared, &mut player).rotation, (0.0, 0.0));
+        player.spawn_point.rotation = (65.5, -14.25);
+        assert_eq!(sleep::respawn_target(&shared, &mut player).rotation, (65.5, -14.25));
+        player.respawn = Some(crate::bed::RespawnPoint {
+            dimension: Dimension::Overworld, pos: (1, 100, 2), yaw: -71.25, pitch: 31.5, forced: true,
+        });
+        let personal = sleep::respawn_target(&shared, &mut player);
+        assert_eq!(personal.at, (1.5, 100.1, 2.5));
+        assert_eq!(personal.rotation, (-71.25, 31.5));
+        assert_eq!(player.spawn_point.rotation, (65.5, -14.25));
+    }
+
+    #[test]
     fn disabled_saved_dimension_returns_to_overworld_without_losing_inventory_or_respawn() {
         let mut shared = Shared::new(crate::world::World::in_memory(), crate::world::World::in_memory(), Default::default(), Default::default(),
             Default::default(), crate::ops::Ops::open(std::path::Path::new("tmp/disabled-login/no-ops.json")),
@@ -13540,7 +13608,7 @@ mod tests {
         for dimension in [Dimension::Nether, Dimension::End] {
             let mut player = settled_player();
             player.dimension = dimension;
-            let point = crate::bed::RespawnPoint { dimension, pos: (10, 70, 10), yaw: 45.0, forced: true };
+            let point = crate::bed::RespawnPoint { dimension, pos: (10, 70, 10), yaw: 45.0, pitch: 0.0, forced: true };
             player.respawn = Some(point);
             player.x = 1000.0;
             let before = player.inventory.clone();
@@ -14205,6 +14273,7 @@ mod legacy_action_tests;
 mod legacy_chunks;
 
 mod legacy_inventory;
+mod creative_view;
 
 #[cfg(test)]
 mod dupe_tests;
@@ -14249,3 +14318,7 @@ mod inbound_runtime_tests;
 #[cfg(all(test, feature = "plugins", not(target_arch = "arm"), not(target_arch = "x86")))]
 #[path = "play/place_plugin_staged_tests.rs"]
 mod place_plugin_staged_tests;
+
+#[cfg(test)]
+#[path = "play/shared_window_tests.rs"]
+mod shared_window_tests;

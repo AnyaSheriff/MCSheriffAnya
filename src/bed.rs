@@ -64,13 +64,15 @@ pub struct RespawnPoint {
     pub pos: Pos,
     /// Куда игрок смотрел, ставя точку: по нему выбирается сторона кровати.
     pub yaw: f32,
+    /// Вертикальный угол команды. В старых записях игрока он равен нулю.
+    pub pitch: f32,
     /// Поставлена командой: годится и без кровати или якоря.
     pub forced: bool,
 }
 
 impl RespawnPoint {
-    /// Длина записи в файле игрока: есть ли точка, измерение, место,
-    /// поворот, признак команды.
+    /// Неизменная часть MCPD5: наличие, измерение, место, поворот, признак команды.
+    /// Наклон лежит отдельно в конце файла игрока, начиная с MCPD14.
     pub const SIZE: usize = 1 + 1 + 12 + 4 + 1;
 
     /// Запись постоянной длины (пустая — нулями).
@@ -106,6 +108,7 @@ impl RespawnPoint {
             dimension: *Dimension::ALL.get(bytes[1] as usize)?,
             pos: (int(2)?, int(6)?, int(10)?),
             yaw: if yaw.is_finite() { yaw } else { 0.0 },
+            pitch: 0.0,
             forced: bytes[18] != 0,
         }))
     }
@@ -387,7 +390,9 @@ pub fn anchor_standup(world: &World, anchor: Pos) -> Option<(f64, f64, f64)> {
 
 /// Место по команде `spawnpoint`: годится, если игроку там не тесно.
 pub fn forced_standup(world: &World, pos: Pos) -> Option<(f64, f64, f64)> {
-    free(world, pos).then(|| (f64::from(pos.0) + 0.5, f64::from(pos.1), f64::from(pos.2) + 0.5))
+    // В обоих клиентах (shared-respawn) первая позиция после /spawnpoint
+    // на десятую долю блока выше опоры, до первого шага физики.
+    free(world, pos).then(|| (f64::from(pos.0) + 0.5, f64::from(pos.1) + 0.1, f64::from(pos.2) + 0.5))
 }
 
 /// Поворот лицом к середине блока: возрождённый у кровати и вставший
@@ -589,7 +594,7 @@ mod tests {
 
     #[test]
     fn respawn_points_survive_the_file() {
-        let point = RespawnPoint { dimension: Dimension::Nether, pos: (-5, 70, 123), yaw: 45.5, forced: false };
+        let point = RespawnPoint { dimension: Dimension::Nether, pos: (-5, 70, 123), yaw: 45.5, pitch: 0.0, forced: false };
         let mut bytes = Vec::new();
 
         RespawnPoint::write(Some(&point), &mut bytes);

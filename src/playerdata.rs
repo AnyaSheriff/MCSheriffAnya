@@ -56,7 +56,10 @@ const MAGIC: &[u8; 4] = b"MCPD";
 /// старые читатели должны отвергнуть файл до изменения инвентаря.
 /// Версия 12 — сохранённые способности после хвоста курсора.
 /// Версия 13 — ограниченный хвост эффектов, скрытых слоёв и поглощения.
-pub(crate) const FORMAT_VERSION: u32 = 13;
+/// Версия 14 — наклон личной точки возрождения после эффектов (f32).
+pub(crate) const FORMAT_VERSION: u32 = 14;
+const RESPAWN_PITCH_VERSION: u32 = 14;
+const EFFECTS_VERSION: u32 = 13;
 const ABILITIES_VERSION: u32 = 12;
 const MOB_STORAGE_VERSION: u32 = 11;
 const ABILITIES_SIZE: usize = 13;
@@ -473,9 +476,16 @@ fn parse_with_catalog_and_legacy_metadata(bytes: &[u8], catalog: Option<Catalog>
 
             (read_inventory(inventory)?, dimension, Default::default(), None)
         }
-        VITALS_VERSION | RESPAWN_VERSION | XP_SEED_VERSION | ENDER_VERSION | SHOULDERS_VERSION | TOTAL_EXPERIENCE_VERSION | CURSOR_VERSION | MOB_STORAGE_VERSION | ABILITIES_VERSION | FORMAT_VERSION => {
+        VITALS_VERSION | RESPAWN_VERSION | XP_SEED_VERSION | ENDER_VERSION | SHOULDERS_VERSION | TOTAL_EXPERIENCE_VERSION | CURSOR_VERSION | MOB_STORAGE_VERSION | ABILITIES_VERSION | EFFECTS_VERSION | RESPAWN_PITCH_VERSION => {
             let mut tail = bytes.get(SIZE..)?;
-            if version >= FORMAT_VERSION { effects = effects::take(&mut tail)?; }
+            let respawn_pitch = if version >= RESPAWN_PITCH_VERSION {
+                let (rest, stored) = tail.split_at(tail.len().checked_sub(4)?);
+                let pitch = f32::from_be_bytes(stored.try_into().ok()?);
+                if !pitch.is_finite() { return None; }
+                tail = rest;
+                pitch
+            } else { 0.0 };
+            if version >= EFFECTS_VERSION { effects = effects::take(&mut tail)?; }
             if version >= ABILITIES_VERSION {
                 let (rest, stored) = tail.split_at(tail.len().checked_sub(ABILITIES_SIZE)?);
                 abilities = Abilities::read(stored)?;
@@ -523,6 +533,11 @@ fn parse_with_catalog_and_legacy_metadata(bytes: &[u8], catalog: Option<Catalog>
                 let (rest, point) = tail.split_at(tail.len().checked_sub(crate::bed::RespawnPoint::SIZE)?);
 
                 respawn = crate::bed::RespawnPoint::read(point)?;
+                if let Some(point) = &mut respawn {
+                    point.pitch = respawn_pitch;
+                } else if respawn_pitch != 0.0 {
+                    return None;
+                }
                 tail = rest;
             }
 
@@ -662,6 +677,11 @@ fn encode_inner(data: &PlayerData, catalog: Catalog) -> io::Result<Vec<u8>> {
 
     data.abilities.write(&mut out);
     effects::append(&data.effects, &mut out)?;
+    let pitch = data.respawn.map_or(0.0, |point| point.pitch);
+    if !pitch.is_finite() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "неверный наклон точки возрождения"));
+    }
+    out.extend_from_slice(&pitch.to_be_bytes());
     Ok(out)
 }
 
@@ -890,6 +910,35 @@ mod tests {
     }
 
     #[test]
+    fn respawn_rotation_survives_saves_and_compatible_v13_reads() {
+        let mut data = sample();
+        data.respawn = Some(crate::bed::RespawnPoint {
+            dimension: crate::dimension::Dimension::Overworld, pos: (1, 100, 2),
+            yaw: -71.25, pitch: 31.5, forced: true,
+        });
+        let mut bytes = encode(&data).unwrap();
+        assert_eq!(parse(&bytes), Some(data.clone()));
+        let start = bytes.len() - 4;
+        for len in start..bytes.len() {
+            assert!(parse(&bytes[..len]).is_none());
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            bytes[start..].copy_from_slice(&bad.to_be_bytes());
+            assert!(parse(&bytes).is_none());
+            data.respawn.as_mut().unwrap().pitch = bad;
+            assert!(encode(&data).is_err());
+        }
+        bytes.truncate(start);
+        bytes[4..8].copy_from_slice(&13u32.to_be_bytes());
+        data.respawn.as_mut().unwrap().pitch = 0.0;
+        assert_eq!(parse(&bytes), Some(data));
+        let mut orphan = encode(&sample()).unwrap();
+        let start = orphan.len() - 4;
+        orphan[start..].copy_from_slice(&1f32.to_be_bytes());
+        assert!(parse(&orphan).is_none());
+    }
+
+    #[test]
     fn corrupt_or_truncated_abilities_are_rejected() {
         let mut bytes = encode(&sample()).unwrap();
         strip_effects_tail(&mut bytes);
@@ -913,6 +962,7 @@ mod tests {
     }
 
     fn strip_effects_tail(bytes: &mut Vec<u8>) {
+        bytes.truncate(bytes.len() - 4); // наклон v14
         let mut tail = bytes.as_slice();
         effects::take(&mut tail).expect("хвост эффектов v13");
         let length = tail.len();
@@ -1214,7 +1264,7 @@ mod tests {
         data.inventory.select(3);
         data.dimension = crate::dimension::Dimension::Nether;
         data.vitals = SavedVitals { health: 7.5, food: 9, saturation: 0.0, exhaustion: 2.25, air: 120, fire: 60, fall: 4.5, experience: 1234, experience_total: 6543, xp_seed: -77 };
-        data.respawn = Some(crate::bed::RespawnPoint { dimension: crate::dimension::Dimension::Nether, pos: (3, 70, -9), yaw: -90.0, forced: false });
+        data.respawn = Some(crate::bed::RespawnPoint { dimension: crate::dimension::Dimension::Nether, pos: (3, 70, -9), yaw: -90.0, pitch: 0.0, forced: false });
         data.ender[26] = Some(crate::inventory::Stack::new(stone, 64));
 
         for version in OLD_FORMAT_VERSION..=TOTAL_EXPERIENCE_VERSION {
@@ -1424,7 +1474,7 @@ mod tests {
     fn the_respawn_point_is_saved_with_the_player() {
         let directory = test_directory("respawn");
         let data = PlayerData {
-            respawn: Some(crate::bed::RespawnPoint { dimension: crate::dimension::Dimension::Nether, pos: (3, 70, -9), yaw: -90.0, forced: false }),
+            respawn: Some(crate::bed::RespawnPoint { dimension: crate::dimension::Dimension::Nether, pos: (3, 70, -9), yaw: -90.0, pitch: 0.0, forced: false }),
             ..sample()
         };
 

@@ -140,6 +140,20 @@ enum Outgoing {
 }
 
 impl Sender {
+    /// Очередь для проверки исходящих игровых пакетов без сокета и сети.
+    #[cfg(test)]
+    pub(super) fn recording() -> (Self, impl FnMut() -> Vec<Vec<u8>>) {
+        let (queue, mut rx) = mpsc::unbounded_channel();
+        let sender = Self { addr: ([127, 0, 0, 1], 0).into(), generation: 1, queue };
+        (sender, move || {
+            let mut messages = Vec::new();
+            while let Ok((_, _, message)) = rx.try_recv() {
+                if let Outgoing::Game(data) = message { messages.push(data); }
+            }
+            messages
+        })
+    }
+
     /// Отправить игровое сообщение: надёжно и по порядку.
     pub fn send(&self, body: Vec<u8>) -> bool {
         self.queue.send((self.addr, self.generation, Outgoing::Game(body))).is_ok()

@@ -231,6 +231,39 @@ pub struct Splash {
     pub volume: f32,
 }
 
+/// Движение на момент сверки с клиентом. В журнале достаточно этих полей
+/// даже после удаления моба из мира и из снимка начала такта.
+#[derive(Clone, Copy, Debug)]
+pub struct MobMotion {
+    pub entity_id: i32,
+    pub kind: crate::mob::Kind,
+    pub ticks: u64,
+    pub position: crate::players::Position,
+    pub speed: (f64, f64, f64),
+    pub head_yaw: f32,
+    pub impulses: u32,
+    pub teleports: u32,
+    pub still: bool,
+}
+
+impl From<&crate::mob::Mob> for MobMotion {
+    fn from(mob: &crate::mob::Mob) -> Self {
+        Self {
+            entity_id: mob.entity_id,
+            kind: mob.kind,
+            ticks: mob.ticks,
+            position: crate::players::Position {
+                x: mob.x, y: mob.y, z: mob.z, yaw: mob.yaw, pitch: mob.pitch, on_ground: mob.on_ground,
+            },
+            speed: (mob.vx, mob.vy, mob.vz),
+            head_yaw: mob.head_yaw,
+            impulses: mob.impulses,
+            teleports: mob.teleports,
+            still: mob.newmobs.still > 0,
+        }
+    }
+}
+
 /// Что случилось с лежащими предметами — запись журнала.
 #[derive(Clone, Debug)]
 pub enum Change {
@@ -270,6 +303,9 @@ pub enum Change {
     /// Что случилось с мобом: удар, смерть, звук, сердечки. Клиентам это
     /// уходит в порядке записи, вперемешку с прочими событиями.
     MobEvent { entity_id: i32, at: (f64, f64, f64), event: crate::mob::Event },
+
+    /// Последняя сверка места перед облачком смерти.
+    FinalMobMotion(MobMotion),
 
     /// Фактическое здоровье живой тихони 26.3: отдельно от событий моба,
     /// чтобы не менять их число и зависящий от него порядок случайности.
@@ -474,12 +510,27 @@ impl Items {
                             } else { self.drop_experience(points, at, next_id, rng); }
                         }
 
+                        if matches!(event, crate::mob::Event::Poof) && let Some(motion) = self.final_mob_motion(index) {
+                            self.changes.push(Change::FinalMobMotion(motion));
+                        }
                         self.changes.push(Change::MobEvent { entity_id, at, event });
                     }
                 }
             }
             self.publish_allay_health(index, &mut allay_view);
         }
+    }
+
+    /// В конце хода remove_mobs уберёт и снимок. К этому моменту тело уже
+    /// сделало ещё один шаг, поэтому берём координаты именно из mob_view.
+    fn final_mob_motion(&self, index: usize) -> Option<MobMotion> {
+        if self.catalog.profile() != crate::gameplay_catalog::Profile::Preview26_3 {
+            return None;
+        }
+        let mob = &self.mobs[index];
+        let same = |seen: &&crate::mob::Mob| seen.entity_id == mob.entity_id && seen.uuid == mob.uuid && seen.kind == mob.kind;
+        let seen = self.mob_view.get(index).filter(same).or_else(|| self.mob_view.iter().find(same))?;
+        (seen.is_dead() && seen.ticks.checked_add(1) == Some(mob.ticks)).then(|| MobMotion::from(seen))
     }
 
     /// Обновляет только HP прежнего снимка после фактических изменений.
@@ -1596,6 +1647,31 @@ mod allay_health_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_mob_motion_needs_the_same_body_and_preceding_snapshot() {
+        use crate::{gameplay_catalog::{Catalog, Profile}, mob::{Kind, Mob}};
+        let mut items = Items::with_catalog(Catalog::new(Profile::Preview26_3));
+        let mut cow = Mob::new(1, Kind::Cow, (5.0, 64.0, 0.0));
+        cow.dead_for = crate::mob::DEATH_TICKS;
+        cow.ticks = 60;
+        items.add_mob(cow);
+        items.add_mob(Mob::new(2, Kind::Pig, (4.0, 62.0, 2.0)));
+        items.snapshot_mobs();
+        assert!(items.final_mob_motion(0).is_none());
+        items.mobs[0].ticks += 1;
+        items.mobs[0].y -= 0.5;
+        items.mob_view.swap(0, 1);
+        let snapshot = items.final_mob_motion(0).unwrap();
+        assert_eq!((snapshot.entity_id, snapshot.ticks, snapshot.position.y), (1, 60, 64.0));
+        items.mob_view[1].uuid[0] ^= 1;
+        assert!(items.final_mob_motion(0).is_none());
+        items.mob_view[1].uuid[0] ^= 1;
+        items.mob_view[1].ticks -= 1;
+        assert!(items.final_mob_motion(0).is_none());
+        items.mob_view.clear();
+        assert!(items.final_mob_motion(0).is_none());
+    }
 
     #[test]
     fn reused_snapshots_match_full_clones_and_keep_their_tick() {

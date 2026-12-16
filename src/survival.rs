@@ -675,7 +675,7 @@ impl EffectKind {
         EffectKind::TrialOmen, EffectKind::WindCharged, EffectKind::Weaving, EffectKind::Oozing, EffectKind::Infested,
     ];
 
-    /// Мгновенный: действует при наложении, не хранится.
+    /// Мгновенное лечение или урон от зелья. У /effect срок задаётся отдельно.
     pub fn instant(self) -> bool {
         matches!(self, EffectKind::InstantHealth | EffectKind::InstantDamage)
     }
@@ -1496,8 +1496,8 @@ impl Vitals {
                 EffectKind::Hunger => exhaustion += 0.005 * (effect.amplifier + 1) as f32,
                 EffectKind::Saturation => fed += effect.amplifier + 1,
                 EffectKind::Regeneration if due(50) => heal += 1.0,
-                // Мгновенные: срок 1, действуют в такте наложения и тут же
-                // снимаются (effect-instant: Effect dur=1, Remove в том же такте).
+                // Мгновенные зелья действуют один такт. Команда /effect
+                // может повторять действие каждый такт всего указанного срока.
                 EffectKind::InstantHealth => heal += instant_base(EffectKind::InstantHealth, effect.amplifier) as f32,
                 EffectKind::InstantDamage => hurt.push((instant_base(EffectKind::InstantDamage, effect.amplifier) as f32, Source::Magic)),
                 // Поглощение снимается, когда золотые сердца кончились
@@ -1580,8 +1580,7 @@ impl Vitals {
 
         self.effect_gives = self.effect_gives.wrapping_add(1);
         self.effects.retain(|old| old.kind != effect.kind);
-        // У мгновенного срок 1 (effect-instant: dur=1 при любых секундах).
-        self.effects.push(Effect { ticks_left: if effect.kind.instant() { 1 } else { effect.ticks_left }, ..effect });
+        self.effects.push(effect);
         self.hidden_effects.retain(|hidden| hidden.kind != effect.kind || (hidden.amplifier < effect.amplifier && lasts_longer(hidden.ticks_left, effect.ticks_left)));
 
         // Поглощение: золотые сердца по уровню, не меньше уже имеющихся
@@ -1592,7 +1591,6 @@ impl Vitals {
     }
 
     fn remember_effect(&mut self, effect: Effect) {
-        if effect.kind.instant() { return; }
         if let Some(old) = self.hidden_effects.iter_mut().find(|old| old.kind == effect.kind && old.amplifier == effect.amplifier) {
             if lasts_longer(effect.ticks_left, old.ticks_left) { *old = effect; }
         } else {
@@ -2328,16 +2326,52 @@ mod tests {
         let mut v = Vitals::new();
 
         v.health = 10.0;
-        v.give_effect(EffectKind::InstantHealth, 1, 20);
+        v.give_effect(EffectKind::InstantHealth, 1, 1);
         assert_eq!(v.effects[0].ticks_left, 1);
 
         let tick = v.effects_tick();
 
         assert_eq!((v.health, tick.gone), (18.0, vec![EffectKind::InstantHealth]));
 
-        v.give_effect(EffectKind::InstantDamage, 0, 20);
+        v.give_effect(EffectKind::InstantDamage, 0, 1);
         assert_eq!(v.effects_tick().hurt, vec![(6.0, Source::Magic)]);
         assert!(v.effects.is_empty());
+    }
+
+    #[test]
+    fn instant_effect_restores_the_weaker_layer_with_elapsed_ticks() {
+        let mut v = Vitals::new();
+        for kind in [EffectKind::InstantHealth, EffectKind::Saturation] {
+            v.give_effect(kind, 0, 55);
+            v.give_effect(kind, 1, 7);
+            for _ in 0..6 {
+                assert!(v.effects_tick().restored.is_empty());
+            }
+            let tick = v.effects_tick();
+            assert!(tick.gone.is_empty());
+            assert_eq!(tick.restored.len(), 1);
+            let effect = tick.restored[0];
+            assert_eq!((effect.kind, effect.amplifier, effect.ticks_left), (kind, 0, 48));
+            v.remove_effects(None);
+        }
+    }
+
+    #[test]
+    fn instant_effect_keeps_explicit_duration_and_repeats() {
+        let mut v = Vitals::new();
+        v.health = 1.0;
+        v.give_effect(EffectKind::InstantHealth, 0, 2);
+        assert!(v.effects_tick().gone.is_empty());
+        assert_eq!((v.health, v.effects[0].ticks_left), (5.0, 1));
+        assert_eq!(v.effects_tick().gone, vec![EffectKind::InstantHealth]);
+        assert_eq!(v.health, 9.0);
+        v.give_effect(EffectKind::InstantDamage, 0, INFINITE);
+        for _ in 0..21 {
+            let tick = v.effects_tick();
+            assert_eq!(tick.hurt, vec![(6.0, Source::Magic)]);
+            assert!(tick.gone.is_empty());
+            assert_eq!(v.effects[0].ticks_left, INFINITE);
+        }
     }
 
     #[test]

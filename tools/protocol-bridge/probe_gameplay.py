@@ -118,7 +118,8 @@ class Client:
         return None
 
 
-def connect(port, protocol, client_type=Client, version=777, *, login_uuid=None, username="McsaProbe", configuration_handler=None, view_distance=2):
+def connect(port, protocol, client_type=Client, version=777, *, login_uuid=None, username="McsaProbe",
+            configuration_handler=None, view_distance=2, decline_known_packs=False):
     if login_uuid is not None and (not isinstance(login_uuid, bytes) or len(login_uuid) != 16):
         raise ValueError('login_uuid must contain16 opaque bytes')
     sock = socket.create_connection(('127.0.0.1', port), timeout=10)
@@ -138,7 +139,7 @@ def connect(port, protocol, client_type=Client, version=777, *, login_uuid=None,
             packet_id = read_varint(packet.read)
             payload = packet.read()
             if packet_id == known_packs:
-                send(sock, b'\x07' + payload)
+                send(sock, b'\x07' + (b'\x00' if decline_known_packs else payload))
             elif packet_id == 4:
                 send(sock, b'\x04' + payload)
             elif configuration_handler and configuration_handler(sock, packet_id, payload):

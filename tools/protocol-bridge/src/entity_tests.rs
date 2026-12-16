@@ -227,3 +227,79 @@ fn tnt_minecart_priming_event_maps_both_directions_without_changing_others() {
     tracker.entities.remove(&7);
     assert_eq!(tracker.translate(OLD,NEW,&event,context()).unwrap().last(),Some(&10));
 }
+
+fn track_collect_entity_774(tracker: &mut Tracker, entity_id: u8, name: &str) {
+    let kind = if name == "sulfur_cube" {
+        160 // Внутренний ID каталога Preview26_3.
+    } else {
+        entity_layouts::LAYOUTS.iter().position(|row| row.0 == name).unwrap() as u32
+    };
+    let mut spawn = vec![0x01, entity_id];
+    spawn.extend([0; 16]); // UUID
+    uint(&mut spawn, kind);
+    spawn.extend([0; 24]); // Координаты
+    spawn.extend([0; 5]); // LP Vec3, три угла, spawn data
+    let context = wire::Context {
+        items: items::Context {
+            content: crate::content::ContentCodec::white_slab_preview(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(!tracker.tracks(u32::from(entity_id)));
+    crate::client_774::clientbound(tracker, &spawn, context).unwrap();
+    assert!(tracker.tracks(u32::from(entity_id)));
+}
+
+#[test]
+fn collect_774_accepts_projectiles_and_xp_only_for_a_player() {
+    let mut tracker = Tracker::default();
+    track_collect_entity_774(&mut tracker, 1, "player");
+    track_collect_entity_774(&mut tracker, 2, "allay");
+    for (entity_id, kind) in [(3, "experience_orb"), (4, "arrow"), (5, "spectral_arrow"), (6, "trident")] {
+        track_collect_entity_774(&mut tracker, entity_id, kind);
+        let packet = [0x7c, entity_id, 1, 1];
+        assert_eq!(
+            crate::client_774::clientbound(&mut tracker, &packet, context()).unwrap().as_ref(),
+            &[0x7a, entity_id, 1, 1],
+        );
+        let with_mob = [0x7c, entity_id, 2, 1];
+        assert_eq!(
+            crate::client_774::clientbound(&mut tracker, &with_mob, context()),
+            Err(failure(Error::UnknownEntity(2))),
+        );
+        let wrong_count = [0x7c, entity_id, 1, 2];
+        assert_eq!(
+            crate::client_774::clientbound(&mut tracker, &wrong_count, context()),
+            Err(wire::Error::Invalid),
+        );
+    }
+}
+
+#[test]
+fn collect_774_accepts_item_stacks_for_supported_mobs_and_rejects_bad_references() {
+    let mut tracker = Tracker::default();
+    track_collect_entity_774(&mut tracker, 1, "item");
+    for (entity_id, kind) in [(2, "player"), (3, "allay"), (4, "fox"), (5, "panda"), (6, "piglin"), (7, "sulfur_cube")] {
+        track_collect_entity_774(&mut tracker, entity_id, kind);
+        let packet = [0x7c, 1, entity_id, 3];
+        assert_eq!(
+            crate::client_774::clientbound(&mut tracker, &packet, context()).unwrap().as_ref(),
+            &[0x7a, 1, entity_id, 3],
+        );
+    }
+    track_collect_entity_774(&mut tracker, 8, "zombie");
+    for (item, collector, unknown) in [(9, 2, 9), (8, 2, 8), (1, 8, 8), (1, 9, 9)] {
+        let packet = [0x7c, item, collector, 1];
+        assert_eq!(
+            crate::client_774::clientbound(&mut tracker, &packet, context()),
+            Err(failure(Error::UnknownEntity(unknown))),
+        );
+    }
+    for packet in [&[0x7c, 1, 2, 0][..], &[0x7c, 1, 2, 0x80, 1], &[0x7c, 1, 2, 1, 0]] {
+        assert_eq!(
+            crate::client_774::clientbound(&mut tracker, packet, context()),
+            Err(wire::Error::Invalid),
+        );
+    }
+}

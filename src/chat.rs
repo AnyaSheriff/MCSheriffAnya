@@ -43,6 +43,9 @@ pub struct Chat {
     /// Готовый компонент для клиентов Java (перевод с именами, как у
     /// оригинала: чёрный ящик, pvp-mace-heavy); у строки без него — простой текст.
     rich: Vec<Option<Vec<u8>>>,
+
+    /// Номер за последним сообщением о смерти. Сами строки остаются в ленте.
+    deaths: tokio::sync::watch::Sender<usize>,
 }
 
 impl Chat {
@@ -52,6 +55,7 @@ impl Chat {
             dropped: 0,
             hidden: Vec::new(),
             rich: Vec::new(),
+            deaths: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -63,6 +67,19 @@ impl Chat {
     /// Добавляет строку, которую не надо слать игроку `except`.
     pub fn push_hidden(&mut self, line: String, except: Option<[u8; 16]>) {
         self.push_rich(line, except, None);
+    }
+
+    /// Чужая смерть может произойти сразу после обхода чата наблюдателем.
+    /// Будим его и во время ожидания такта. Личное сообщение уже отправлено.
+    pub fn push_death(&mut self, line: String, who: [u8; 16], rich: Option<Vec<u8>>) {
+        self.push_rich(line, Some(who), rich);
+        self.deaths.send_replace(self.count());
+    }
+
+    pub fn watch_deaths(&self, sent: usize) -> tokio::sync::watch::Receiver<usize> {
+        let mut rx = self.deaths.subscribe();
+        if *rx.borrow() > sent { rx.mark_changed(); }
+        rx
     }
 
     /// То же с готовым компонентом для Java (`line` остаётся для консоли и Bedrock).
@@ -123,6 +140,25 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deaths_wake_idle_observers_even_between_join_and_subscription() {
+        let mut chat = Chat::new();
+        let mut observer = chat.watch_deaths(0);
+        chat.push("первая".into());
+        assert!(!observer.has_changed().unwrap());
+        chat.push_death("вторая".into(), [1; 16], Some(vec![9]));
+        chat.push_death("третья".into(), [2; 16], None);
+        assert!(observer.has_changed().unwrap());
+        assert!(chat.watch_deaths(1).has_changed().unwrap());
+        assert!(!chat.watch_deaths(3).has_changed().unwrap());
+        let sent = *observer.borrow_and_update();
+        assert_eq!(sent, 3);
+        assert!(!observer.has_changed().unwrap());
+        assert_eq!(chat.since_for(0, &[1; 16]), ["первая", "третья"]);
+        assert_eq!(chat.since_for_rich(1, &[2; 16]), vec![("вторая".into(), Some(vec![9]))]);
+        assert!(chat.since_for(sent, &[3; 16]).is_empty());
+    }
 
     #[test]
     fn rich_line_keeps_its_component_and_its_hidden_player() {

@@ -108,6 +108,14 @@ pub struct Connection {
 }
 
 impl Connection {
+    #[cfg(test)]
+    pub(super) fn recording() -> (Self, impl FnMut() -> Vec<Vec<u8>>) {
+        let (out, mut take) = Sender::recording();
+        (Self { out, compressed: true }, move || {
+            take().iter().flat_map(|data| codec::unbatch(data, true).expect("обёртка Bedrock")).collect()
+        })
+    }
+
     /// Отправить пакеты одной обёрткой.
     pub fn send(&self, packets: &[Vec<u8>]) {
         let body = codec::batch(packets, self.compressed, COMPRESSION_THRESHOLD);

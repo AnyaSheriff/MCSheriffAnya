@@ -143,7 +143,14 @@ class SafetyTests(unittest.TestCase):
                 return object()
             with patch.dict(live_client.CLIENT_SHA1,{'26.2':sha}), patch.object(live_client.subprocess,'Popen',side_effect=fake):
                 live_client.launch(cache,game,26030,io.StringIO(),version='26.2',gui_scale=2,pause_on_lost_focus=False)
+                other = root / 'screenshots'
+                other.mkdir()
+                live_client.launch(cache,other,26031,io.StringIO(),version='26.2',hide_tutorial=True)
+                with self.assertRaises(ValueError):
+                    live_client.launch(cache,other,26031,io.StringIO(),version='26.2',hide_tutorial='false')
+                self.assertIn('tutorialStep:none\njoinedFirstServer:true\n', (other/'options.txt').read_text())
             command,kwargs,options=seen[0]
+            self.assertNotIn('tutorialStep:', options)
             self.assertIn('guiScale:2\n',options);self.assertIn('pauseOnLostFocus:false\n',options)
             self.assertTrue(kwargs['start_new_session'])
             self.assertNotIn('DISPLAY',kwargs['env']);self.assertNotIn('WAYLAND_DISPLAY',kwargs['env'])
@@ -152,6 +159,19 @@ class SafetyTests(unittest.TestCase):
     def test_inventory_bounds_before_allocating(self):
         observer=Observer(protocol(),[]);observer.phase=dict.fromkeys(observer.phase,'play')
         with self.assertRaises(ValueError):observer.observe('toClient',b'\x12\0\1'+varint(2**30))
+
+    def test_connect_declines_known_packs_only_for_explicit_registry_probes(self):
+        class Sock:
+            def __init__(self):self.sent=[]
+            def sendall(self,body):self.sent.append(body)
+            def close(self):pass
+        packs=b'\1\x09minecraft\x04core\4test'
+        for options,expected in [({},packs),({'decline_known_packs':True},b'\0')]:
+            sock=Sock()
+            with patch.object(probe_gameplay.socket,'create_connection',return_value=sock),patch.object(
+                    probe_gameplay,'frame',side_effect=[b'\2',b'\x0e'+packs,b'\3']):
+                probe_gameplay.connect(26028,protocol(),lambda s,p:None,776,**options)
+            self.assertEqual(sock.sent[-2],varint(1+len(expected))+b'\x07'+expected)
 
     def test_connect_uses_optional_uuid_without_changing_default(self):
         class Sock:
