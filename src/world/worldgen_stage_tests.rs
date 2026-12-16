@@ -136,10 +136,35 @@ fn snapshot_names_preview_states_and_keeps_raw_id() {
 fn worldgen_stage_trace_263_export() {
     assert_eq!(std::env::var("MCSA_A6_DENSITY").as_deref(), Ok("0"), "только обычный путь плотности");
     let path = std::env::var("MCSA_WORLDGEN_STAGE_OUTPUT").expect("MCSA_WORLDGEN_STAGE_OUTPUT");
-    let file = fs::File::create(path).unwrap();
+    export_worldgen_stages(fs::File::create(path).unwrap(), &SEEDS, &CHUNKS);
+}
+
+// Локальная диагностика вокруг точки пролёта. Фиксированный набор CI выше не меняется.
+#[test]
+#[ignore]
+fn worldgen_flight_263_trace_columns() {
+    assert_eq!(std::env::var("MCSA_A6_DENSITY").as_deref(), Ok("0"), "только обычный путь плотности");
+    let focus = std::env::var("MCSA_FLIGHT_FOCUS").expect("MCSA_FLIGHT_FOCUS=seed,x,z");
+    let mut parts = focus.split(',');
+    let seed: i64 = parts.next().unwrap().parse().expect("сид");
+    let mut coordinate = || {
+        let value: i32 = parts.next().unwrap().parse().expect("координата");
+        assert!((-29_999_900..=29_999_900).contains(&value));
+        value.div_euclid(CHUNK_SIZE)
+    };
+    let (cx, cz) = (coordinate(), coordinate());
+    assert!(parts.next().is_none());
+    let chunks: Vec<_> = (cx - 1..=cx + 1)
+        .flat_map(|x| (cz - 1..=cz + 1).map(move |z| (x, z)))
+        .collect();
+    let path = std::env::var("MCSA_FLIGHT_TRACE").expect("MCSA_FLIGHT_TRACE");
+    export_worldgen_stages(fs::File::create_new(path).unwrap(), &[seed], &chunks);
+}
+
+fn export_worldgen_stages(file: fs::File, seeds: &[i64], chunks: &[(i32, i32)]) {
     let mut out = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
-    for seed in SEEDS {
-        for (cx, cz) in CHUNKS {
+    for &seed in seeds {
+        for &(cx, cz) in chunks {
             let generator = Generator::Normal(Terrain::new(seed, Style::Vanilla).with_preview(true));
             let ordinary = Chunk::generated(&generator, cx, cz);
             let mut stages = Vec::new();

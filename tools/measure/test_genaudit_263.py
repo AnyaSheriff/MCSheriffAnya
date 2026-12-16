@@ -54,6 +54,9 @@ class CensusTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             file=Path(tmp,'r.-1.0.mca');file.write_bytes(header+record)
             reader=Reader();rows=list(reader.read(file))
+            from worldgen_replay_263 import read_mcs_states
+            with self.assertRaisesRegex(ValueError, 'MCS'):
+                list(read_mcs_states(reader, file))
             self.assertEqual(rows[0][:2],(-32,0))
             self.assertTrue(np.all(rows[0][2][128:144]==reader.lookup['stone']))
             self.assertTrue(np.all(rows[0][2][:128]==reader.lookup['air']))
@@ -119,6 +122,17 @@ class CensusTests(unittest.TestCase):
             path=world/'region/r.-1.-1.mcs'
             path.write_bytes(header+record)
             decoded=list(reader.read(path))
+            from worldgen_replay_263 import read_mcs_states
+            with_ids = next(read_mcs_states(reader, path, {(-1, -1)}))
+            np.testing.assert_array_equal(with_ids[4], blocks)
+            np.testing.assert_array_equal(with_ids[2], decoded[0][2])
+            self.assertEqual(with_ids[3], decoded[0][3])
+            self.assertEqual(list(read_mcs_states(reader, path, set())), [])
+            np.testing.assert_array_equal(next(reader.read(path))[2], decoded[0][2])
+            incomplete = Reader()
+            incomplete.states[8] = 65535
+            with self.assertRaisesRegex(ValueError, 'Unknown internal states'):
+                list(read_mcs_states(incomplete, path))
             self.assertEqual(decoded[0][:2],(-1,-1))
             self.assertEqual(int(decoded[0][2][130,9,3]),reader.lookup['grass_block'])
             plan={'windows':{'overworld':[[-1,-1,-1,-1]]}}
