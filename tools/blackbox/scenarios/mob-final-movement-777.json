@@ -1,0 +1,33 @@
+{
+  "name": "mob-final-movement-777",
+  "about": "Последняя сверка места до события 60. Три коровы с интервалами 40, 41 и 42 такта до /kill и свинья с интервалом 101. Детёныши без ИИ, звуков и награды.",
+  "blocks": [],
+  "setup": [
+    "difficulty normal",
+    "gamemode creative $(bot)",
+    "fill $(-4,-1,-4) $(6,-1,6) stone",
+    "fill $(-4,0,-4) $(6,6,6) air",
+    "tp $(bot) $(3.5,0,3.5) 180 0"
+  ],
+  "actions": [
+    {"after": 1, "cmd": "summon cow $(1.5,0,1.5) {NoAI:1b,Silent:1b,Age:-24000}"},
+    {"after": 41, "cmd": "kill @e[type=cow,distance=..16]"},
+    {"after": 70, "cmd": "summon cow $(2.5,0,1.5) {NoAI:1b,Silent:1b,Age:-24000}"},
+    {"after": 111, "cmd": "kill @e[type=cow,distance=..16]"},
+    {"after": 140, "cmd": "summon cow $(3.5,0,1.5) {NoAI:1b,Silent:1b,Age:-24000}"},
+    {"after": 182, "cmd": "kill @e[type=cow,distance=..16]"},
+    {"after": 210, "cmd": "summon pig $(4.5,0,1.5) {NoAI:1b,Silent:1b,Age:-24000}"},
+    {"after": 311, "cmd": "kill @e[type=pig,distance=..16]"}
+  ],
+  "record_ticks": 343,
+  "cleanup": [
+    "kill @e[type=cow,distance=..16]",
+    "kill @e[type=pig,distance=..16]",
+    "fill $(-4,0,-4) $(6,6,6) air",
+    "fill $(-4,-1,-4) $(6,-1,6) air",
+    "difficulty peaceful"
+  ],
+  "track_self": true,
+  "track_mobs": true,
+  "exclusive": true
+}

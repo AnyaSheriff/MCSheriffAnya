@@ -1,0 +1,32 @@
+{
+  "name": "mob-first-attributes-777",
+  "about": "Когда появляются первые атрибуты при ранней смерти. Одинаковые детёныши без ИИ, один, два, три и четыре такта от призыва до команды.",
+  "blocks": [],
+  "setup": [
+    "difficulty normal",
+    "gamemode creative $(bot)",
+    "fill $(-4,-1,-4) $(6,-1,6) stone",
+    "fill $(-4,0,-4) $(6,6,6) air",
+    "tp $(bot) $(3.5,0,3.5) 180 0"
+  ],
+  "actions": [
+    {"after": 1, "cmd": "summon cow $(1.5,0,1.5) {NoAI:1b,Silent:1b,Age:-24000}"},
+    {"after": 2, "cmd": "kill @e[type=cow,distance=..16]"},
+    {"after": 32, "cmd": "summon pig $(2.5,0,1.5) {NoAI:1b,Silent:1b,Age:-24000}"},
+    {"after": 34, "cmd": "kill @e[type=pig,distance=..16]"},
+    {"after": 63, "cmd": "summon pig $(3.5,0,1.5) {NoAI:1b,Silent:1b,Age:-24000}"},
+    {"after": 66, "cmd": "kill @e[type=pig,distance=..16]"},
+    {"after": 94, "cmd": "summon cow $(4.5,0,1.5) {NoAI:1b,Silent:1b,Age:-24000}"},
+    {"after": 98, "cmd": "kill @e[type=cow,distance=..16]"}
+  ],
+  "record_ticks": 130,
+  "cleanup": [
+    "kill @e[type=cow,distance=..16]",
+    "kill @e[type=pig,distance=..16]",
+    "fill $(-4,-1,-4) $(6,0,6) air",
+    "difficulty peaceful"
+  ],
+  "track_self": true,
+  "track_mobs": true,
+  "exclusive": true
+}

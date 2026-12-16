@@ -1,0 +1,30 @@
+{
+  "name": "mob-final-fall-777",
+  "pad_up": 36,
+  "about": "Последний шаг слежения за падающим мобом. Соседние такты до, в момент и после обычной сверки движения.",
+  "blocks": [],
+  "setup": [
+    "difficulty normal",
+    "gamemode creative $(bot)",
+    "fill $(-4,-1,-4) $(6,-1,6) stone",
+    "fill $(-4,0,-4) $(6,36,6) air",
+    "tp $(bot) $(3.5,0,3.5) 180 0"
+  ],
+  "actions": [
+    {"after": 1, "cmd": "summon cow $(1.5,32,1.5) {Silent:1b,Age:-24000}"},
+    {"after": 2, "cmd": "kill @e[type=cow,distance=..48]"},
+    {"after": 32, "cmd": "summon cow $(2.5,32,1.5) {Silent:1b,Age:-24000}"},
+    {"after": 34, "cmd": "kill @e[type=cow,distance=..48]"},
+    {"after": 63, "cmd": "summon cow $(3.5,32,1.5) {Silent:1b,Age:-24000}"},
+    {"after": 66, "cmd": "kill @e[type=cow,distance=..48]"}
+  ],
+  "record_ticks": 98,
+  "cleanup": [
+    "kill @e[type=cow,distance=..48]",
+    "fill $(-4,-1,-4) $(6,0,6) air",
+    "difficulty peaceful"
+  ],
+  "track_self": true,
+  "track_mobs": true,
+  "exclusive": true
+}

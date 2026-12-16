@@ -1,0 +1,29 @@
+{
+  "name": "mob-early-changes-777",
+  "about": "Первые атрибуты при раннем изменении здоровья и свечения. Третья корова служит контролем без изменений.",
+  "blocks": [],
+  "setup": [
+    "difficulty normal",
+    "gamemode creative $(bot)",
+    "fill $(-4,-1,-4) $(6,-1,6) stone",
+    "fill $(-4,0,-4) $(6,6,6) air",
+    "tp $(bot) $(3.5,0,3.5) 180 0"
+  ],
+  "actions": [
+    {"after": 1, "cmd": "summon cow $(1.5,0,1.5) {NoAI:1b,Silent:1b,Age:-24000}"},
+    {"after": 2, "cmd": "damage @e[type=cow,distance=..16,limit=1] 1 minecraft:generic"},
+    {"after": 10, "cmd": "summon pig $(2.5,0,1.5) {NoAI:1b,Silent:1b,Age:-24000}"},
+    {"after": 12, "cmd": "effect give @e[type=pig,distance=..16] minecraft:glowing 20 0 true"},
+    {"after": 20, "cmd": "summon cow $(3.5,0,1.5) {NoAI:1b,Silent:1b,Age:-24000}"}
+  ],
+  "record_ticks": 36,
+  "cleanup": [
+    "kill @e[type=cow,distance=..16]",
+    "kill @e[type=pig,distance=..16]",
+    "fill $(-4,-1,-4) $(6,0,6) air",
+    "difficulty peaceful"
+  ],
+  "track_self": true,
+  "track_mobs": true,
+  "exclusive": true
+}

@@ -139,10 +139,11 @@ if (process.env.BB_TRACE_POS) {
   };
 }
 
+// При совпадении возрождения с обычной рассылкой сервер может дважды
+// передать один такт. Отмечаем только первый пакет и его возможную пару.
+let respawnClocks = 0;
+bot._client.on('respawn', () => { respawnClocks = 2; });
 bot._client.on('update_time', (p) => {
-  // Часы приходят раз в секунду. Если чаще — робот не успевает разбирать
-  // пакеты (например, ещё грызёт чанки), и времена в записи врут.
-  if (serverAge !== null && Date.now() - ageStamp < 800) console.error('внимание: робот отстаёт от сервера, времена в записи неточные');
   serverAge = Number(p.age); ageStamp = Date.now();
   // Первый пакет приходит при входе, вне общего порядка, и врёт на сотни
   // миллисекунд. Измерению верим, только если от предыдущего прошло столько
@@ -150,6 +151,14 @@ bot._client.on('update_time', (p) => {
   const sample = ageStamp - serverAge * TICK_MS;
   const sane = lastClock !== null
     && Math.abs((ageStamp - lastClock.at) - (serverAge - lastClock.age) * TICK_MS) < 30;
+  // При возрождении часы приходят дополнительно, например через два такта.
+  // Отличаем такой короткий интервал от пакетов, разобранных с опозданием.
+  if (lastClock !== null && ageStamp - lastClock.at < 800
+      && (!sane || ageStamp < lastClock.at || serverAge < lastClock.age
+          || (serverAge === lastClock.age && !respawnClocks))) {
+    console.error('внимание: робот отстаёт от сервера, времена в записи неточные');
+  }
+  if (respawnClocks) respawnClocks--;
   lastClock = { age: serverAge, at: ageStamp };
   if (roughBase === null) roughBase = sample;
   if (sane) {
@@ -287,7 +296,8 @@ for (const name of ['rel_entity_move', 'entity_move_look', 'entity_look']) {
     const was = cartAt.get(p.entityId);
     if (d && was) cartAt.set(p.entityId, { x: was.x + d[0] / 4096, y: was.y + d[1] / 4096, z: was.z + d[2] / 4096 });
     if (!(entKind.get(p.entityId) === 'firework_rocket' ? highPad : inPad)(cartAt.get(p.entityId) || was)) return;
-    note('cart', { ent: entKind.get(p.entityId), what: name === 'entity_look' ? 'rot' : 'move', id: p.entityId, d, yaw: p.yaw, pitch: p.pitch, ground: p.onGround });
+    note('cart', { ent: entKind.get(p.entityId), what: name === 'entity_look' ? 'rot' : 'move', id: p.entityId,
+      d, tickOffset: p.tickOffset, yaw: p.yaw, pitch: p.pitch, ground: p.onGround });
   });
 }
 // Событие сущности у вагонетки: 10 — вагонетку с динамитом подожгли.

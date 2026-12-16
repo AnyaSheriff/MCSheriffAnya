@@ -111,6 +111,10 @@ class Recorder(Client):
         self.ready_teleports = []
         self.motion = [0., 0., 0.]
         self.floor = -59.
+        self.arena = None
+        self.spawn_height = None
+        self.return_height = None
+        self.returning = False
         self.flying = True
         self.last_movement = None
         self.movement_ticks = 0
@@ -126,6 +130,13 @@ class Recorder(Client):
         self.running = True
         self.lock = threading.RLock()
 
+    def ground_level(self):
+        # На испытательной площадке свой пол. После смерти за её пределами
+        # ноги могут стоять на поверхности плоского мира выше или ниже арены.
+        if self.return_height is not None and self.return_height == self.spawn_height:
+            return self.return_height
+        return self.floor
+
     def send(self, name, payload=b'', *, scheduled=False):
         if name=='tick_end' and self.external_ticks and not scheduled:return
         with self.lock:
@@ -133,7 +144,8 @@ class Recorder(Client):
                 self.wire_sent.append({'at':time.monotonic(),'name':name,'hex':payload.hex()})
             if name == 'tick_end' and self.position:
                 x,y,z,yaw,pitch = self.position
-                grounded = y <= self.floor + 1e-7
+                floor = self.ground_level()
+                grounded = y <= floor + 1e-7
                 if not self.flying:
                     # Сухая ровная площадка; прочие коллизии явно вне покрытия.
                     if self.controls.get('forward'):
@@ -143,10 +155,10 @@ class Recorder(Client):
                     if self.controls.get('jump') and grounded:
                         self.motion[1] = .42
                     x += self.motion[0]; y += self.motion[1]; z += self.motion[2]
-                    if y <= self.floor:
+                    if y <= floor:
                         # Respawn может быть ниже площадки: до команды tp
                         # не переносим клиента вверх на десятки блоков.
-                        y = min(self.floor,self.position[1]); self.motion[1] = 0.; grounded = True
+                        y = min(floor,self.position[1]); self.motion[1] = 0.; grounded = True
                     else:
                         grounded = False
                     self.motion[1] = (self.motion[1] - .08) * .98
@@ -168,6 +180,16 @@ class Recorder(Client):
             super().send(name, payload)
 
     def confirm_teleport(self, teleport, values):
+        self.return_height = None
+        if self.returning and self.arena is not None:
+            x, y, z = values[:3]
+            ax, az = self.arena
+            # Только первая позиция у исходного спавна на плоской карте.
+            # Любая следующая команда tp снова подчиняется физике площадки.
+            outside = not (ax-8 <= x < ax+9 and az-8 <= z < az+9)
+            if outside and max(abs(x-.5), abs(z-.5)) <= 10:
+                self.return_height = y
+        self.returning = False
         self.motion = [0., 0., 0.]
         self.last_movement = None
         if self.version == 775:
@@ -196,7 +218,18 @@ class Recorder(Client):
             self.entity = struct.unpack('>i', data.read(4))[0]
         elif name == 'respawn':
             self.respawns += 1
+            self.returning = self.version == 777 and self.respawn_pending
+            self.spawn_height = self.return_height = None
             self.send('player_loaded')
+        elif name == 'spawn_position' and self.version == 777:
+            # Две независимые метки опоры: общая точка (0,Y,0) и фактический
+            # телепорт. При другой высоте или другом мире опору не придумываем.
+            prefix = b'\x13minecraft:overworld'
+            self.spawn_height = None
+            if payload.startswith(prefix) and len(payload) == len(prefix)+16:
+                packed = int.from_bytes(payload[-16:-8], 'big')
+                if packed >> 12 == 0:
+                    self.spawn_height = (packed ^ 2048) - 2048
         elif name == 'update_health':
             self.health_receipt = {'name':name,'hex':payload.hex(),'at':time.monotonic()}
             self.health = struct.unpack('>f', payload[:4])[0]
@@ -300,24 +333,187 @@ def tracking_origin(packets,entities,kind):
     return None
 
 
-def attribute_sample(payload,entity,speed_attribute=None):
+def attribute_sample(payload,entity,speed_attribute=None,*,base=None):
+    try:
+        return _attribute_sample(payload, entity, speed_attribute, base)
+    except (EOFError, ValueError, struct.error):
+        return False
+
+
+def _attribute_sample(payload, entity, speed_attribute, base):
     data=io.BytesIO(payload)
     if read_varint(data.read)!=entity:return False
-    if speed_attribute is None:return True
+    if speed_attribute is None:return base is None
     allowed=tuple(speed_attribute) if isinstance(speed_attribute,tuple) else (speed_attribute,)
     count=read_varint(data.read)
     if not 1<=count<=len(allowed):return False
-    keys=[]
+    values={}
     for _ in range(count):
-        keys.append(read_varint(data.read));data.read(8)
-        for _ in range(read_varint(data.read)):
-            data.read(read_varint(data.read));data.read(9)
+        key=read_varint(data.read)
+        if key in values:return False
+        values[key]=struct.unpack('>d',data.read(8))[0]
+        if not math.isfinite(values[key]):
+            return False
+        # Урезанная запись с верной базой не подтверждает такт измерения.
+        modifiers = read_varint(data.read)
+        if modifiers > (len(payload) - data.tell()) // 10:
+            return False
+        for _ in range(modifiers):
+            size = read_varint(data.read)
+            if not 0 < size <= len(payload) - data.tell() - 9:
+                return False
+            data.seek(size, io.SEEK_CUR)
+            amount, operation = struct.unpack('>dB', data.read(9))
+            if not math.isfinite(amount) or operation > 2:
+                return False
     # Sweeping Edge повторяется в том же пакете, полный пакет смены режима
     # сюда не относится. Оба ID — из закреплённых Slot-наблюдений.
-    return allowed[0] in keys and set(keys)<=set(allowed)
+    return (allowed[0] in values and values.keys()<=set(allowed) and not data.read(1)
+            and (base is None or values[allowed[0]]==base))
+
+
+def calibrate(clients, command):
+    for client in clients:
+        client.calibration.clear()
+    for c in clients:
+        if c.failure: raise RuntimeError(c.failure)
+        deadline=time.monotonic()+10
+        while len(c.age_samples)<2 and time.monotonic()<deadline:time.sleep(.1)
+        if len(c.age_samples)<2: raise RuntimeError('not enough server clock samples; packets='+str(collections.Counter(v['name'] for v in c.records)))
+    for c in clients: c.calibrating=True
+    for i in range(6):
+        before=len(clients[0].calibration)
+        command('setblock $(8,0,8) '+('stone' if i%2 else 'glass'))
+        # Как calibrate() в bot.js: до восьми тактов на каждый отклик,
+        # чтобы пересылка чанков после respawn не склеила шесть замен в одну.
+        deadline=time.monotonic()+.4
+        while len(clients[0].calibration)==before and time.monotonic()<deadline:time.sleep(.01)
+    deadline=time.monotonic()+10
+    while len(clients[0].calibration)<3 and time.monotonic()<deadline:time.sleep(.1)
+    for c in clients: c.calibrating=False
+    # Только поздние samples: первый update_time приходит вне тика.
+    bases=[stamp-age*.05 for age,stamp in clients[0].age_samples[1:][-6:]]
+    clock=min(bases)
+    if len(clients[0].calibration)<3: raise RuntimeError(f'calibration responses missing: {len(clients[0].calibration)}/6; client failure={clients[0].failure}')
+    phases=[(t-clock)%.05 for t in clients[0].calibration]
+    # Центр событий находится на +полтакта от счётной границы.
+    # Тот же минимум по развёрнутому кругу и порог 3/6, что у bot.js.
+    first=phases[0]
+    around=[first+((p-first+.025)%.05-.025) for p in phases]
+    clock += min(around)+.025
+    return clock
+
+
+def measure_speed(client, username, command, clock):
+    """Метка bot.js attrParity. Смена слота или полный пакет не заменяют ответ на команду."""
+    def wait_base(index, since, base):
+        deadline = since + 2
+        while time.monotonic() < deadline:
+            if client.failure:
+                raise RuntimeError(client.failure)
+            for entry in client.attribute_phase_receipts[index:]:
+                if entry['at'] >= since and attribute_sample(
+                        bytes.fromhex(entry['hex']), client.entity, client.speed_attribute, base=base):
+                    return entry['at']
+            time.sleep(.005)
+        raise RuntimeError(f'attr_phase: no fresh attack_speed={base} for {username}')
+
+    before = len(client.attribute_phase_receipts)
+    sent = time.monotonic()
+    try:
+        command(f'attribute {username} minecraft:attack_speed base set 4.5')
+        at = wait_base(before, sent, 4.5)
+    finally:
+        before_reset = len(client.attribute_phase_receipts)
+        reset = time.monotonic()
+        command(f'attribute {username} minecraft:attack_speed base reset')
+    restored = wait_base(before_reset, reset, 4.)
+    time.sleep(.30)
+    return dict(sent=sent, at=at, reset=reset, restored=restored, tick=math.floor((at-clock)/.05))
+
+
+def sync_attributes(measure, respawn, attempts):
+    """Как attr-phase.js, проверяем обоих даже после последнего разрешённого возрождения."""
+    for n in range(9):
+        pair = [measure(i) for i in range(2)]
+        attempts.append(pair)
+        if pair[0]['tick'] % 2 == pair[1]['tick'] % 2:
+            return
+        if n < 8:
+            respawn(n % 2)
+    raise RuntimeError('attr_phase: player phases differ after 8 respawns')
+
+
+def respawn_second(client, command, extra_ticks):
+    if extra_ticks:
+        time.sleep(.05)
+    prior = client.respawns
+    command('kill blackboxb')
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if client.failure:
+            raise RuntimeError(client.failure)
+        if client.respawns > prior and client.health and client.health > 0:
+            time.sleep(.5)
+            return
+        time.sleep(.02)
+    raise RuntimeError('attr_phase: second player did not respawn')
+
+
+def phase_constraint(samples):
+    phases = {sample['tick'] % 2 for sample in samples}
+    if len(phases) != 1:
+        raise ValueError('attr_phase: missing or misaligned final players')
+    return dict(source='attr_phase', period=2, residue=phases.pop())
+
+
+def check_sync_receipts(raw, speed_attribute, players):
+    """Пересчитываем чётность по пакетам, включая повторы и возврат базовой скорости."""
+    alignment = raw.get('phase_alignment', {})
+    sync = alignment.get('attribute_sync', {})
+    if not speed_attribute or sync.get('ids') != list(speed_attribute):
+        raise ValueError('attr_phase: missing or different attribute identifiers')
+    attempts, final = sync['attempts'], sync['final']
+    if (players == 1 and attempts) or (players == 2 and not 1 <= len(attempts) <= 9):
+        raise ValueError('attr_phase: unexpected number of setup measurements')
+    if len(raw['initial']) != players or len(raw['attribute_phase_receipts']) != players:
+        raise ValueError('attr_phase: wrong player count')
+    evidence = [{entry['at']: entry for entry in entries} for entries in raw['attribute_phase_receipts']]
+    if any(len(index) != len(entries) for index, entries in zip(evidence, raw['attribute_phase_receipts'])):
+        raise ValueError('attr_phase: ambiguous speed packet timestamp')
+    last = -math.inf
+    for n, samples in enumerate([*attempts, final]):
+        if len(samples) != players:
+            raise ValueError('attr_phase: incomplete measurement')
+        grid = sync['setup_clock'] if n < len(attempts) else raw['clock']
+        for i, sample in enumerate(samples):
+            at, restored = sample['at'], sample['restored']
+            if not (last < sample['sent'] <= at < sample['reset'] <= restored < raw['start']):
+                raise ValueError('attr_phase: stale or unordered speed measurement')
+            last = restored
+            for stamp, value in ((at, 4.5), (restored, 4.)):
+                entry = evidence[i].get(stamp)
+                if not entry or entry['name'] != 'entity_update_attributes' or not attribute_sample(
+                        bytes.fromhex(entry['hex']), raw['initial'][i]['entity'], speed_attribute, base=value):
+                    raise ValueError('attr_phase: missing speed packet for this player')
+            if sample['tick'] != math.floor((at-grid)/.05):
+                raise ValueError('attr_phase: wrong measured tick')
+        aligned = len({v['tick'] % 2 for v in samples}) == 1
+        if aligned != (n >= len(attempts)-1):
+            raise ValueError('attr_phase: missing alignment or unnecessary respawn')
+    constraint = phase_constraint(final)
+    tick = alignment['final_start_tick']
+    if (not alignment.get('verified') or constraint not in alignment['constraints']
+            or tick % 2 != constraint['residue'] or raw['start'] != raw['clock'] + tick*.05):
+        raise ValueError('attr_phase: start does not follow the observed tracker cycle')
 
 
 def validate(scenario):
+    explicit = scenario.get('setup', []).count('!syncattrs')
+    if explicit and (explicit != 1 or scenario.get('attr_phase') is not True or not scenario.get('second')):
+        raise ValueError('!syncattrs requires exactly one setup marker, attr_phase and two players')
+    if scenario.get('attr_phase') and scenario.get('native_phase','all') != 'all':
+        raise ValueError('attr_phase cannot be discarded by native_phase')
     policy=scenario.get('native_phase','all')
     if policy not in ('all','mob_tracking'):
         raise ValueError('unknown native_phase policy: '+str(policy))
@@ -329,7 +525,7 @@ def validate(scenario):
     for a in scenario['actions']:
         if set(a)-supported:
             raise ValueError('unsupported actions: '+str(sorted(set(a)-supported)))
-    for c in scenario.get('setup', []) + scenario.get('cleanup', []):
+    for c in [cmd for cmd in scenario.get('setup', []) if cmd != '!syncattrs'] + scenario.get('cleanup', []):
         if c.startswith('!') and c.split()[0] not in ('!wait','!hotbar','!hotbar2','!look','!look2','!stopfly','!startfly','!respawn'):
             raise ValueError('unsupported setup '+c)
 
@@ -386,6 +582,14 @@ def select_start_tick(evidence, policy='all', capture_side=None, current_origin_
 def record(port, protocol, s, rcon, output, version=777, sound_output=None, reference=None, tracking_kind=None, speed_attribute=None, entity_names=None, isolate_vitals=False, reference_sha256=None, capture_side=None, causal_menu_readiness=False):
     clients=[]; commands=[]
     phase_alignment={}
+    sync = None
+    if version == 777 and s.get('attr_phase'):
+        if not speed_attribute:
+            raise ValueError('attr_phase requires an observed attack_speed id')
+        sync = dict(attempts=[], ids=list(speed_attribute))
+        phase_alignment['attribute_sync'] = sync
+    elif '!syncattrs' in s.get('setup', []):
+        raise ValueError('!syncattrs requires protocol 777')
     origin=s.get('origin',[100,-59,100])
     def command(text, delay=True):
         text=expand(text,origin)
@@ -444,6 +648,7 @@ def record(port, protocol, s, rcon, output, version=777, sound_output=None, refe
                 return False
             c=connect(port,protocol,lambda sock,table: make_recorder(sock,table,version,speed_attribute),version=version,username=username,configuration_handler=configuration)
             c.registry_names=registries
+            c.arena = (origin[0], origin[2])
             clients[i]=c
             # Те же наборы и границы, что у исходного bot.js: случайный
             # предмет/игрок не должен становиться целью Attack.
@@ -540,9 +745,28 @@ def record(port, protocol, s, rcon, output, version=777, sound_output=None, refe
             name='blackboxb' if i else 'blackbox'
             for cmd in [f'gamemode creative {name}',f'clear {name}',f'effect clear {name}',f'attribute {name} minecraft:attack_damage base reset',f'tp {name} $(3.5,0,3.5)']:
                 command(cmd)
+        # После kill в setup первый игрок может оказаться вне дальности
+        # площадки. Как в bot.js, измеряем сетку на ней до расстановки.
+        if sync and len(clients)==2:
+            grid = calibrate(clients, command)
+            sync['setup_clock'] = grid
+            sync['setup_calibration'] = list(clients[0].calibration)
+            command('setblock $(8,0,8) air')
+
+        def align_players():
+            sync_attributes(
+                lambda i: measure_speed(clients[i], usernames[i], command, grid),
+                lambda extra: respawn_second(clients[1], command, extra),
+                sync['attempts'])
+
+        if sync and len(clients)==2 and '!syncattrs' not in s.get('setup', []):
+            align_players()
         for block in s['blocks']:
             command('setblock $('+','.join(map(str,block['at']))+') '+block['state'])
         for text in s.get('setup',[]):
+            if text == '!syncattrs':
+                align_players()
+                continue
             special(text,clients) if text.startswith('!') else command(text)
         # Второй игрок в survival тоже использует ту же физику площадки.
         for c in clients:
@@ -554,37 +778,18 @@ def record(port, protocol, s, rcon, output, version=777, sound_output=None, refe
         if first_click:
             aim_at(clients[0],[origin[i]+first_click['click'][i]+.5 for i in range(3)])
             time.sleep(.5)
-        for c in clients:
-            if c.failure: raise RuntimeError(c.failure)
-            deadline=time.monotonic()+10
-            while len(c.age_samples)<2 and time.monotonic()<deadline:time.sleep(.1)
-            if len(c.age_samples)<2: raise RuntimeError('not enough server clock samples; packets='+str(collections.Counter(v['name'] for v in c.records)))
-        for c in clients: c.calibrating=True
-        for i in range(6):
-            before=len(clients[0].calibration)
-            command('setblock $(8,0,8) '+('stone' if i%2 else 'glass'))
-            # Как calibrate() в bot.js: до восьми тактов на каждый отклик,
-            # чтобы пересылка чанков после respawn не склеила шесть замен в одну.
-            deadline=time.monotonic()+.4
-            while len(clients[0].calibration)==before and time.monotonic()<deadline:time.sleep(.01)
-        deadline=time.monotonic()+10
-        while len(clients[0].calibration)<3 and time.monotonic()<deadline:time.sleep(.1)
-        for c in clients: c.calibrating=False
-        # Только поздние samples: первый update_time приходит вне тика.
-        bases=[stamp-age*.05 for age,stamp in clients[0].age_samples[1:][-6:]]
-        clock=min(bases)
-        if len(clients[0].calibration)<3: raise RuntimeError(f'calibration responses missing: {len(clients[0].calibration)}/6; client failure={clients[0].failure}')
-        phases=[(t-clock)%.05 for t in clients[0].calibration]
-        # Центр событий находится на +полтакта от счётной границы.
-        # Тот же минимум по развёрнутому кругу и порог 3/6, что у bot.js.
-        first=phases[0]
-        around=[first+((p-first+.025)%.05-.025) for p in phases]
-        clock += min(around)+.025
+        clock=calibrate(clients, command)
+        if sync:
+            final = [measure_speed(c, name, command, clock) for c, name in zip(clients, usernames)]
+            sync['final'] = final
         start_tick=math.ceil((time.monotonic()-clock)/.05)+3
         phase_alignment={'declared_policy':s.get('native_phase','all'),'initial_start_tick':start_tick,'reference_sha256':reference_sha256,'verified':False,'constraints':[]}
         constraints=phase_alignment['constraints']
         if s.get('align'): constraints.append({'source':'scenario.align','period':s['align'],'residue':0})
-        elif any(c.attribute_samples for c in clients):
+        if sync:
+            phase_alignment['attribute_sync'] = sync
+            constraints.append(phase_constraint(sync['final']))
+        elif not s.get('align') and any(c.attribute_samples for c in clients):
             # Слежение игрока идёт через такт. Совмещаем фазу нажатия с уже
             # наблюдённой рассылкой атрибутов; допуск compare.js не расширяем.
             first_attack=next((action for action in s['actions'] if action.get('attack')),{})
@@ -668,7 +873,7 @@ def record(port, protocol, s, rcon, output, version=777, sound_output=None, refe
                 pos=[int(origin[i]+action['click'][i]) for i in range(3)];c.sequence+=1
                 if action.get('bot')!=2:
                     aim_at(c,[v+.5 for v in pos])
-                    c.send('look',struct.pack('>ffB',*c.position[3:],int(c.position[1]<=c.floor+1e-7)))
+                    c.send('look',struct.pack('>ffB',*c.position[3:],int(c.position[1]<=c.ground_level()+1e-7)))
                 c.send('block_place',b'\0'+pack_position(pos)+varint(action.get('face',1))+struct.pack('>fff',*action.get('cursor',[.5,.5,.5]))+b'\0\0'+varint(c.sequence))
                 c.send('arm_animation',b'\0')
                 if causal_menu_readiness:
@@ -701,6 +906,8 @@ def record(port, protocol, s, rcon, output, version=777, sound_output=None, refe
         time.sleep(max(0,start+(s['record_ticks']+13)*.05-time.monotonic()))
         for c in clients:c.recording=False;c.external_ticks=False
         result={'scenario':s['name'],'protocol':version,'phase_alignment':phase_alignment,'origin':origin,'port':port,'start':start,'clock':clock,'initial':initial,'attribute_phase_samples':[c.attribute_samples for c in clients],'attribute_phase_receipts':[c.attribute_phase_receipts for c in clients],'calibration_samples':[c.calibration for c in clients],'sent':sent,'clients':[{'events':c.events,'preroll':c.preroll,'outbound':c.outbound,'moves':c.moves,'failure':c.failure,'registry_names':c.registry_names} for c in clients],'commands':commands,'recorder_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),'isolate_vitals':isolate_vitals,'scope':'raw flat stone physics; original bot.js comparison projection'}
+        if sync:
+            check_sync_receipts(result, speed_attribute, len(clients))
         if causal_menu_readiness:
             result['causal_menu_readiness'] = True
             for value, client in zip(result['clients'], clients):value['wire_sent'] = client.wire_sent
@@ -753,7 +960,7 @@ def cleanup_servers(servers,lifecycle,save_lifecycle,all_ports):
     except Exception as error:lifecycle['cleanup_errors'].append(repr(error))
 
 
-def checked_reference(raw, scenario, version, isolate_vitals):
+def checked_reference(raw, scenario, version, isolate_vitals, speed_attribute=None):
     if (raw.get('scenario') != scenario['name'] or raw.get('protocol') != version
             or raw.get('isolate_vitals') != isolate_vitals
             or not re.fullmatch('[0-9a-f]{64}', str(raw.get('recorder_sha256','')))
@@ -764,6 +971,8 @@ def checked_reference(raw, scenario, version, isolate_vitals):
             or not isinstance(raw.get('clock'), (int, float))
             or any(not client.get('events') or client.get('failure') for client in raw['clients'])):
         raise ValueError('official reference is incomplete or has a different capture identity')
+    if version == 777 and scenario.get('attr_phase'):
+        check_sync_receipts(raw, speed_attribute, 2 if scenario.get('second') else 1)
     return raw
 
 
@@ -781,7 +990,7 @@ def run_scenario_sides(args, scenario, servers, protocol, speed_attribute, previ
         if not previous or previous.get('record_status') != 'complete' or previous.get('record_error'):
             raise ValueError('saved official reference needs a completed previous scenario')
         raw=checked_reference(json.loads((args.output/f'{name}-official.json').read_text()),
-                              scenario, args.version, args.isolate_vitals)
+                              scenario, args.version, args.isolate_vitals, speed_attribute)
         scenario_sha=hashlib.sha256((ROOT/f'tools/blackbox/scenarios/{name}.json').read_bytes()).hexdigest()
         matches=[manifest for manifest in saved_manifests
                  if manifest.get('protocol')==args.version
@@ -820,7 +1029,7 @@ def run_scenario_sides(args, scenario, servers, protocol, speed_attribute, previ
         if label=='official' and not args.parallel:
             # record уже завершил cleanup. Берём неизменный JSON, а не его
             # возвращённые живые списки, которые cleanup мог дополнить.
-            reference = checked_reference(json.loads(output.read_text()), scenario, args.version, args.isolate_vitals)
+            reference = checked_reference(json.loads(output.read_text()), scenario, args.version, args.isolate_vitals, speed_attribute)
             reference_sha256=hashlib.sha256(output.read_bytes()).hexdigest()
 
     if args.parallel:

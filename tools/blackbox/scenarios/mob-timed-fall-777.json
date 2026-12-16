@@ -1,0 +1,31 @@
+{
+  "name": "mob-timed-fall-777",
+  "pad_up": 36,
+  "about": "У падающего моба меняются свойства на соседних тактах. Сравнить длину шага движения с падением без изменений.",
+  "blocks": [],
+  "setup": [
+    "difficulty normal",
+    "gamemode creative $(bot)",
+    "fill $(-4,-1,-4) $(6,-1,6) stone",
+    "fill $(-4,0,-4) $(6,36,6) air",
+    "tp $(bot) $(3.5,0,3.5) 180 0"
+  ],
+  "actions": [
+    {"after": 1, "cmd": "summon cow $(1.5,32,1.5) {Silent:1b,Age:-24000}"},
+    {"after": 2, "cmd": "summon pig $(4.5,32,1.5) {Silent:1b,Age:-24000}"},
+    {"after": 5, "cmd": "effect give @e[type=cow,distance=..48] minecraft:glowing 20 0 true"},
+    {"after": 6, "cmd": "effect clear @e[type=cow,distance=..48] minecraft:glowing"},
+    {"after": 9, "cmd": "effect give @e[type=cow,distance=..48] minecraft:glowing 20 0 true"},
+    {"after": 11, "cmd": "effect clear @e[type=cow,distance=..48] minecraft:glowing"}
+  ],
+  "record_ticks": 18,
+  "cleanup": [
+    "kill @e[type=cow,distance=..48]",
+    "kill @e[type=pig,distance=..48]",
+    "fill $(-4,-1,-4) $(6,0,6) air",
+    "difficulty peaceful"
+  ],
+  "track_self": true,
+  "track_mobs": true,
+  "exclusive": true
+}

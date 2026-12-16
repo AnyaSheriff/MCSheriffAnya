@@ -12,10 +12,90 @@ from record777 import aim_at, dig_status, make_recorder, protocol_rotation, vali
 from smoke import read_varint
 from types import SimpleNamespace
 from record777 import run_scenario_sides, aligned_start, select_start_tick
-from record777 import Recorder
+from record777 import Recorder, attribute_sample, check_sync_receipts, measure_speed, phase_constraint, sync_attributes
+
+
+class AttributeSyncTests(unittest.TestCase):
+    def test_setup_marker_requires_two_players_in_an_attribute_scenario(self):
+        base = dict(setup=['!syncattrs'], second=True, attr_phase=True, actions=[])
+        validate(base)
+        for change in (dict(setup=['!syncattrs', '!syncattrs']), dict(second=False), dict(attr_phase=False),
+                       dict(cleanup=['!syncattrs']), dict(setup=['!syncattrs 1']), dict(native_phase='mob_tracking')):
+            with self.assertRaises(ValueError):
+                validate(dict(base, **change))
+
+    def test_alternating_retries_measure_both_players_even_after_last_respawn(self):
+        attempts, delays = [], []
+        sync_attributes(lambda i: {'tick': i if len(delays)<8 else 1}, delays.append, attempts)
+        self.assertEqual(delays, [0, 1]*4)
+        self.assertEqual(len(attempts), 9)
+        self.assertEqual(phase_constraint(attempts[-1])['residue'], 1)
+        with self.assertRaisesRegex(RuntimeError, 'after 8 respawns'):
+            sync_attributes(lambda i: {'tick': i}, lambda _: None, [])
+        for bad in ([], [{'tick': 1}, {'tick': 2}]):
+            with self.assertRaises(ValueError):
+                phase_constraint(bad)
+
+    def test_speed_probe_resets_on_failure_instead_of_accepting_an_old_sample(self):
+        commands = []
+        peer = SimpleNamespace(entity=1, speed_attribute=(5,35), failure=None,
+                               attribute_phase_receipts=[self.packet(1, .1, 4.5)])
+        with patch('record777.time.monotonic', side_effect=[.5, 3., 3.]):
+            with self.assertRaisesRegex(RuntimeError, 'no fresh attack_speed'):
+                measure_speed(peer, 'Alice', commands.append, 0.)
+        self.assertEqual(commands, ['attribute Alice minecraft:attack_speed base set 4.5',
+                                    'attribute Alice minecraft:attack_speed base reset'])
+
+    @staticmethod
+    def packet(entity, at, value):
+        payload = bytes([entity, 1, 5]) + struct.pack('>d', value) + b'\0'
+        return dict(at=at, name='entity_update_attributes', hex=payload.hex())
+
+    def example(self):
+        receipts = [[], []]
+        def measure(i, tick):
+            at = tick*.05 + .02
+            receipts[i].extend([self.packet(i+1, at, 4.5), self.packet(i+1, at+.15, 4.)])
+            return dict(sent=at-.01, at=at, reset=at+.1, restored=at+.15, tick=tick)
+        sync = dict(ids=[5,35], setup_clock=0., attempts=[[measure(0, 2), measure(1, 7)],
+                    [measure(0, 16), measure(1, 24)]], final=[measure(0, 31), measure(1, 37)])
+        constraint = phase_constraint(sync['final'])
+        return dict(clock=0., start=45*.05, initial=[dict(entity=1), dict(entity=2)],
+                    attribute_phase_receipts=receipts, phase_alignment=dict(verified=True,
+                    attribute_sync=sync, constraints=[constraint], final_start_tick=45))
+
+    def test_replay_checks_packets_player_identity_ticks_reset_and_final_start(self):
+        check_sync_receipts(self.example(), (5,35), 2)
+        for mutate in (
+                lambda d: d['initial'][0].update(entity=3),
+                lambda d: d['attribute_phase_receipts'][0].pop(0),
+                lambda d: d['attribute_phase_receipts'][1].pop(),
+                lambda d: d['attribute_phase_receipts'][0].append(d['attribute_phase_receipts'][0][0]),
+                lambda d: d['phase_alignment']['attribute_sync']['final'][0].update(tick=33),
+                lambda d: d['phase_alignment']['attribute_sync']['attempts'].pop(),
+                lambda d: d['phase_alignment']['attribute_sync']['final'][1].update(sent=0.),
+                lambda d: d['phase_alignment'].update(final_start_tick=46),
+                lambda d: d.update(start=d['start']+.05)):
+            raw = self.example()
+            mutate(raw)
+            with self.assertRaisesRegex(ValueError, 'attr_phase'):
+                check_sync_receipts(raw, (5,35), 2)
 
 
 class AttributeReceiptTests(unittest.TestCase):
+    def test_partial_or_malformed_modifiers_cannot_confirm_speed(self):
+        head = b'\2\1\5' + struct.pack('>d', 4.5) + b'\1'
+        packet = head + b'\3a:b' + struct.pack('>dB', -1., 2)
+        def speed(payload):
+            return attribute_sample(payload, 2, (5, 35), base=4.5)
+        self.assertTrue(speed(packet))
+        for n in range(len(packet)):
+            self.assertFalse(speed(packet[:n]), n)
+        self.assertFalse(speed(packet[:-1] + b'\3'))
+        self.assertFalse(speed(head + b'\3a:b' + struct.pack('>dB', float('nan'), 0)))
+        self.assertFalse(speed(head + b'\x7f' + packet[len(head)+1:]))
+        self.assertFalse(speed(packet + b'\0'))
+
     def recorder(self, recording):
         client = Recorder.__new__(Recorder)
         client.entity = 2
@@ -244,6 +324,82 @@ class RecordingSequenceTests(unittest.TestCase):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_respawn_clock_update_is_checked_against_elapsed_server_ticks(self):
+        protocol={'types':{},'play':{'toClient':{'types':{'packet_respawn':['container',[]],'packet_update_time':['container',[
+            {'name':'age','type':'i64'}]]}},'toServer':{'types':{}}}}
+        with tempfile.TemporaryDirectory() as folder:
+            data=Path(folder)
+            for name in ('items','entities','blocks'):(data/f'{name}.json').write_text('[]')
+            def project(age, delta, *, respawn=False, third=False):
+                def clock(tick, at):
+                    return dict(name='update_time',at=at,hex=struct.pack('>q',tick).hex())
+                events=[clock(100,0),clock(age,delta)]
+                if respawn: events.insert(0,dict(name='respawn',at=-.001,hex=''))
+                if third: events.append(clock(age,delta+.005))
+                record={'protocol':777,'origin':[100,-59,100],'initial':[{'entity':1}], 'start':0,'sent':[],
+                        'clients':[{'events':events}]}
+                warnings=[]
+                scenario=dict(name='pvp-mace-heavy',record_ticks=12)
+                with patch('sys.stderr',new_callable=io.StringIO) as stderr:
+                    errors=project_record(record,Decoder(protocol),scenario,data,data/'test-events.json',{},warnings)
+                self.assertEqual(errors,[])
+                self.assertEqual(bool(warnings), 'робот отстаёт' in stderr.getvalue())
+                return warnings
+            self.assertEqual(project(102,.101),[])
+            self.assertEqual(project(115,.751),[])
+            self.assertEqual(project(100,.011,respawn=True),[])
+            self.assertEqual(len(project(100,.011)),1)
+            self.assertEqual(len(project(100,.011,respawn=True,third=True)),1)
+            self.assertEqual(len(project(100,.052,respawn=True)),1)
+            for age in (100,99,120):
+                self.assertEqual(len(project(age,.101)),1)
+
+    def test_respawn_uses_advertised_overworld_surface_then_returns_to_arena(self):
+        class Socket:
+            def setsockopt(self, *args): pass
+        protocol = {'play': {direction: {'types': {'packet': ['container', [
+            {'type': ['mapper', {'mappings': {}}]}]]}} for direction in ('toClient','toServer')}}
+        def case(y, *, advertised=None, x=3.5, arena=(100,100), death=True, version=777, dimension='overworld', late=False, stale=False):
+            c = make_recorder(Socket(), protocol, version)
+            c.arena = arena
+            c.flying = False
+            c.recording = True
+            name = ('minecraft:' + dimension).encode()
+            level = int(y) if advertised is None else advertised
+            packet = bytes([len(name)]) + name + struct.pack('>Qff', level & 4095, 0, 0)
+            if stale:
+                c.observe_packet('spawn_position', packet)
+            if death:
+                c.observe_packet('update_health', struct.pack('>fBf', 0., 20, 5.))
+            c.observe_packet('respawn', b'')
+            if not late and not stale:
+                c.observe_packet('spawn_position', packet)
+            c.position = [x, float(y), -5.5, 0., 0.]
+            c.confirm_teleport(7, c.position)
+            if late:
+                c.observe_packet('spawn_position', packet)
+            return c
+        with patch('record777.Client.send'):
+            for y in (1, -60):
+                for late in (False, True):
+                    c = case(y, late=late)
+                    for _ in range(41):
+                        c.send('tick_end')
+                    self.assertEqual(c.ground_level(), y)
+                    self.assertEqual([(m['position']['y'],m['onGround']) for m in c.moves], [(y, True)]*3)
+                    c.position = [103.5, -51., 101.5, 0., 0.]
+                    c.confirm_teleport(8, c.position)
+                    for _ in range(4):
+                        c.send('tick_end')
+                    self.assertEqual(c.ground_level(), -59.)
+                    self.assertGreater(c.position[1], -59.)
+                    self.assertLess(c.position[1], -51.)
+                    self.assertFalse(c.moves[-1]['onGround'])
+            for kw in [dict(advertised=2),dict(arena=(0,0)),dict(x=21.5),dict(death=False),
+                       dict(version=775),dict(dimension='the_end'),dict(stale=True)]:
+                with self.subTest(**kw):
+                    self.assertEqual(case(1, **kw).ground_level(), -59.)
+
     def test_stationary_client_keeps_twenty_tick_heartbeat_and_moves_immediately(self):
         class Socket:
             def setsockopt(self,*args):pass
@@ -303,6 +459,47 @@ class HarnessTests(unittest.TestCase):
             output=data/'events.json'
             self.assertEqual(project_record(record,decoder,scenario,data,output,{}),[])
             self.assertEqual(json.loads(output.read_text())['window']['last'],scenario['record_ticks']+10)
+
+    def test_projection_and_comparison_keep_the_movement_interval(self):
+        def packet(**fields):
+            return ['container', [dict(name=name, type=kind) for name, kind in fields.items()]]
+        packets = {
+            'packet_spawn_entity': packet(entityId='varint', type='varint', x='f64', y='f64', z='f64'),
+            'packet_rel_entity_move': packet(entityId='varint', move='entityDelta'),
+            'packet_entity_move_look': packet(entityId='varint', move='entityDelta', yaw='i8', pitch='i8'),
+        }
+        decoder = Decoder({'types': {}, 'play': {'toClient': {'types': packets}, 'toServer': {'types': {}}}})
+        tools = Path(__file__).parent
+        scenario = json.loads((tools/'scenarios/mob-timed-fall-777.json').read_text())
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            for name in ('items', 'blocks'):
+                (data/f'{name}.json').write_text('[]')
+            (data/'entities.json').write_text('[{"id": 30, "name": "cow"}]')
+            def project(ticks, label='sample'):
+                flags = bytes([0] if ticks is None else [2, ticks])
+                delta = bytes([42]) + flags + struct.pack('>hhh', 0, -957, 0)
+                events = [
+                    dict(at=.01, name='spawn_entity', hex=struct.pack('>BBddd', 42, 30, 101.5, -27., 101.5).hex()),
+                    dict(at=.15, name='rel_entity_move', hex=delta.hex()),
+                    dict(at=.3, name='entity_move_look', hex=(delta + bytes([64, 224])).hex()),
+                ]
+                record = dict(protocol=777, origin=[100, -59, 100], initial=[{'entity': 1}],
+                              clients=[dict(events=events)], start=0,
+                              sent=[dict(at=0, tick=0, action=scenario['actions'][0])])
+                path = data/f'{label}-{ticks}.json'
+                self.assertEqual(project_record(record, decoder, scenario, data, path, {}), [])
+                moves = [e for e in json.loads(path.read_text())['events'] if e.get('what') == 'move']
+                self.assertEqual([(e.get('tickOffset'), e['d']) for e in moves], [(ticks, [0, -957, 0])]*2)
+                self.assertEqual((moves[-1]['yaw'], moves[-1]['pitch']), (64, -32))
+                return path
+            reference = project(3, 'reference')
+            for ticks in (None, 0, 1, 3):
+                result = subprocess.run(['node', tools/'compare.js', scenario['name'], '--files', reference, project(ticks)],
+                                        text=True, capture_output=True, check=False)
+                difference = 0 if ticks == 3 else 2
+                self.assertEqual(result.returncode, int(difference != 0), result.stderr)
+                self.assertIn(f'Нет у нас: {difference}. Лишнее у нас: {difference}.', result.stdout, result.stderr)
 
     def test_jukebox_projection_uses_the_advertised_song_name(self):
         from record777 import pack_position

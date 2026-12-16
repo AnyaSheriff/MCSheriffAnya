@@ -107,9 +107,10 @@ const describe = (e) => {
 // Пакет о вагонетке: сдвиг (в 1/4096 блока), скорость, перенос, сверка места.
 const describeCart = (e) => {
   const ground = e.ground ? ' на земле' : '';
+  const interval = e.tickOffset === undefined ? '' : ` шаг ${e.tickOffset} т.`;
   const who = e.ent || 'вагонетка';
   switch (e.what) {
-    case 'move': return `${who} сдвиг ${e.d ? e.d.join(',') : ''}${e.yaw !== undefined ? ` поворот ${e.yaw}/${e.pitch}` : ''}${ground}`;
+    case 'move': return `${who} сдвиг ${e.d ? e.d.join(',') : ''}${e.yaw !== undefined ? ` поворот ${e.yaw}/${e.pitch}` : ''}${ground}${interval}`;
     case 'rot': return `${who} поворот ${e.yaw}/${e.pitch}${ground}`;
     case 'vel': return `${who} скорость ${e.v.join(',')}`;
     case 'tp': return `${who} перенос (${e.at.join(',')}) скорость ${e.v.join(',')}${ground}`;

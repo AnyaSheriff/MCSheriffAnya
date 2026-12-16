@@ -1,0 +1,96 @@
+{
+  "name": "itemaudit4-knockback-four-777",
+  "attr_phase": true,
+  "about": "Четыре полностью заряженных удара с отбрасыванием III в разные стороны, с интервалами 41, 42 и 41 такт. Отдельная цель для каждого удара. Результат не зависит от добычи после смерти.",
+  "blocks": [],
+  "setup": [
+    "difficulty normal",
+    "gamemode creative $(bot)",
+    "clear $(bot)",
+    "effect clear $(bot)",
+    "fill $(-4,-1,-4) $(6,-1,6) stone",
+    "fill $(-4,0,-4) $(6,6,6) air",
+    "tp $(bot) $(1.5,0,1.5) 180 0",
+    "!hotbar 0",
+    "give $(bot) wooden_sword[enchantments={\"minecraft:knockback\":3}]",
+    "gamemode survival $(bot)"
+  ],
+  "actions": [
+    {
+      "after": 1,
+      "cmd": "summon cow $(1.5,0,-1) {NoAI:1b,Silent:1b,Tags:[\"itemaudit4\"]}"
+    },
+    {
+      "after": 9,
+      "look": [
+        0,
+        -0.15
+      ]
+    },
+    {
+      "after": 15,
+      "attack": true
+    },
+    {
+      "after": 42,
+      "cmd": "summon cow $(4,0,1.5) {NoAI:1b,Silent:1b,Tags:[\"itemaudit4\"]}"
+    },
+    {
+      "after": 50,
+      "look": [
+        -1.5707963267948966,
+        -0.15
+      ]
+    },
+    {
+      "after": 56,
+      "attack": true
+    },
+    {
+      "after": 84,
+      "cmd": "summon cow $(1.5,0,4) {NoAI:1b,Silent:1b,Tags:[\"itemaudit4\"]}"
+    },
+    {
+      "after": 92,
+      "look": [
+        3.141592653589793,
+        -0.15
+      ]
+    },
+    {
+      "after": 98,
+      "attack": true
+    },
+    {
+      "after": 125,
+      "cmd": "summon cow $(-1,0,1.5) {NoAI:1b,Silent:1b,Tags:[\"itemaudit4\"]}"
+    },
+    {
+      "after": 133,
+      "look": [
+        1.5707963267948966,
+        -0.15
+      ]
+    },
+    {
+      "after": 139,
+      "attack": true
+    }
+  ],
+  "record_ticks": 180,
+  "cleanup": [
+    "effect clear $(bot)",
+    "clear $(bot)",
+    "gamemode creative $(bot)",
+    "kill @e[tag=itemaudit4,distance=..32]",
+    "kill @e[type=item,distance=..32]",
+    "fill $(-4,0,-4) $(6,6,6) air",
+    "difficulty peaceful",
+    "fill $(-4,-1,-4) $(6,6,6) air"
+  ],
+  "track_self": true,
+  "track_mobs": true,
+  "inventory": true,
+  "item_components": true,
+  "exclusive": true
+}
