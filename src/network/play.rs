@@ -9378,10 +9378,8 @@ fn strike_mob(shared: &Shared, player: &mut PlayerState, target: i32, since: u32
         shared.world_in(player.dimension).lock().expect("мир захвачен другим потоком").note_level_event(x, y, z, 2013, crate::combat::SMASH_PARTICLES);
     }
 
-    // «Порыв ветра» и по мобу: взрыв ветра у нападающего за частицами удара
-    // о землю, как в pvp::strike_player: подброс после сокрушающего удара
-    // по любой цели, не только по игроку (вики, Wind Burst) [проверить по
-    // мобу ящиком].
+    // В cow-mace-wind-burst 26.3 центр порыва совпадает с координатами
+    // ног нападающего при ударе, как и для цели-игрока в pvp::strike_player.
     let wind = data.level("wind_burst");
 
     if smash && landed && wind > 0 {
@@ -9393,7 +9391,7 @@ fn strike_mob(shared: &Shared, player: &mut PlayerState, target: i32, since: u32
         let mut world = shared.world_in(player.dimension).lock().expect("мир захвачен другим потоком");
         let mut items = shared.items_in(player.dimension).lock().expect("предметы захвачены другим потоком");
 
-        crate::tnt::wind_burst(&mut world, &mut items, &targets, (from.0, from.1 - 0.1, from.2), crate::tnt::wind_burst_knockback(wind), player.entity_id);
+        crate::tnt::wind_burst(&mut world, &mut items, &targets, from, crate::tnt::wind_burst_knockback(wind), player.entity_id);
     }
 
     if let Some((at, guardian)) = spikes {

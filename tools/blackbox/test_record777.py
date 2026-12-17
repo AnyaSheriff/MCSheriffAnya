@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from analyze777 import Decoder, project_record
+from analyze777 import Decoder, project_record, wind_burst_warnings
 from record777 import aim_at, dig_status, make_recorder, protocol_rotation, validate, window_click_payload, pack_interact_location, velocity
 from smoke import read_varint
 from types import SimpleNamespace
@@ -321,6 +321,36 @@ class RecordingSequenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'requires track_mobs'):validate(invalid)
         with self.assertRaisesRegex(ValueError,'explicit align'):validate(dict(scenario,align=2))
 
+
+
+class WindBurstTests(unittest.TestCase):
+    @staticmethod
+    def hit(y):
+        return dict(at=8, action={'attack': True}, pose=[3.5, y, 1.5, 0, 0])
+
+    @staticmethod
+    def burst(peer, y, at=9):
+        return dict(client=peer, name='explosion', at=at, value=dict(center=dict(x=3.5, y=y, z=1.5)))
+
+    def test_exact_centre_for_each_record_and_each_recipient(self):
+        for y in (-56.59260451635713, 1.890448):
+            record = dict(sent=[self.hit(y)])
+            first = self.burst(0, y)
+            self.assertEqual(wind_burst_warnings(record, [first], 1), [])
+            self.assertEqual(wind_burst_warnings(record, [first, self.burst(1, y)], 2), [])
+            for offset in (-0.1, 0.00001):
+                warnings = wind_burst_warnings(record, [first, self.burst(1, y + offset)], 2)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn('Игрок 2', warnings[0])
+
+    def test_one_attack_and_one_burst_per_peer_after_it(self):
+        hit, burst = self.hit(3.0), self.burst(0, 3.0)
+        for sent in ([], [hit, hit], [dict(hit, pose=None)]):
+            self.assertTrue(wind_burst_warnings(dict(sent=sent), [burst], 1))
+        record = dict(sent=[hit])
+        self.assertTrue(wind_burst_warnings(record, [burst], 2))
+        self.assertTrue(wind_burst_warnings(record, [burst, burst], 1))
+        self.assertTrue(wind_burst_warnings(record, [self.burst(0, 3.0, at=7)], 1))
 
 
 class HarnessTests(unittest.TestCase):

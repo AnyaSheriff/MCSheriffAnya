@@ -361,11 +361,9 @@ pub(super) fn strike_player(shared: &Shared, player: &mut PlayerState, target: i
                         world.note_level_event(at.0.floor() as i32, at.1.floor() as i32 - 1, at.2.floor() as i32, 2013, combat::SMASH_PARTICLES);
                     }
 
-                    // «Порыв ветра»: взрыв ветра у нападающего подбрасывает
-                    // его (вики, Wind Burst) — за частицами удара о землю, до
-                    // частиц урона (чёрный ящик, pvp-mace-wind-burst). Центр —
-                    // на 0,1 ниже ног: удар и звук на высоте 2,5…2,625, взрыв
-                    // на 2,407 [проверить].
+                    // В записях pvp-mace-wind-burst 26.3 оба игрока получают
+                    // центр порыва точно у ног нападающего в момент удара.
+                    // Координаты звука округлены, высоту берём из позиции игрока.
                     let wind = data.level("wind_burst");
 
                     if wind > 0 && lands {
@@ -376,7 +374,7 @@ pub(super) fn strike_player(shared: &Shared, player: &mut PlayerState, target: i
                         }
                         let mut items = shared.items_in(player.dimension).lock().expect("предметы захвачены другим потоком");
 
-                        crate::tnt::wind_burst(&mut world, &mut items, &targets, (from.0, from.1 - 0.1, from.2), crate::tnt::wind_burst_knockback(wind), player.entity_id);
+                        crate::tnt::wind_burst(&mut world, &mut items, &targets, from, crate::tnt::wind_burst_knockback(wind), player.entity_id);
                     }
                 }
 

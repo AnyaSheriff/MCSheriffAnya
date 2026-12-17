@@ -132,6 +132,27 @@ def observed_attribute_names(decoder,baseline):
     mapping(decoder.protocol).clear();mapping(decoder.protocol).update(names)
 
 
+def wind_burst_warnings(record, packets, peers):
+    # В этих двух опытах ровно один удар. В разных записях игрок успевает
+    # упасть на разную высоту, поэтому у каждой записи своя точка отсчёта.
+    hits = [s for s in record.get('sent', []) if s.get('action', {}).get('attack')]
+    if len(hits) != 1 or len(hits[0].get('pose') or ()) < 3 or 'at' not in hits[0]:
+        return ['Нет однозначной позиции нападающего при ударе булавой']
+    hit = hits[0]
+    feet = tuple(hit['pose'][:3])
+    warnings = []
+    for i in range(peers):
+        centres = [p['value']['center'] for p in packets
+                   if p['client'] == i and p['name'] == 'explosion' and p['at'] >= hit['at']]
+        if len(centres) != 1:
+            warnings.append(f'Игрок {i+1} получил {len(centres)} порывов вместо одного')
+            continue
+        centre = tuple(centres[0][axis] for axis in 'xyz')
+        if centre != feet:
+            warnings.append(f'Игрок {i+1} получил порыв в {centre}, ожидалось {feet}')
+    return warnings
+
+
 def project_record(record,decoder,scenario,data,output,sounds,warnings=None):
     # Читаем лишь пакеты, на которые подписан bot.js; ошибки не скрываем.
     source=(Path(__file__).parent/'bot.js').read_text().split("bot.once('spawn', async () => {")[0]
@@ -177,6 +198,9 @@ def project_record(record,decoder,scenario,data,output,sounds,warnings=None):
                     value.update(steps[0])
                 packets.append({'client':i,'at':e['at'],'name':e['name'],'value':value})
             except Exception as error:errors.append({'client':i,'name':e['name'],'error':repr(error)})
+    if warnings is not None and scenario.get('check_wind_burst_origin') and record.get('protocol') == 777:
+        peers = 2 if scenario.get('second') else 1
+        warnings.extend(f'{output.stem}: {w}' for w in wind_burst_warnings(record, packets, peers))
     outgoing=Decoder(decoder.protocol,direction='toServer')
     for i,client in enumerate(record['clients']):
         if scenario.get('track_client_moves'):

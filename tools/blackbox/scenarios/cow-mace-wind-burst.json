@@ -1,5 +1,6 @@
 {
   "name": "cow-mace-wind-burst",
+  "check_wind_burst_origin": true,
   "about": "Сокрушающий удар с Wind Burst I по мобу, без второго робота.",
   "track_mobs": true,
   "track_self": true,
