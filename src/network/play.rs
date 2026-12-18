@@ -901,6 +901,7 @@ fn finish_play(shared: &Shared, player: &mut PlayerState) {
 
     // При выходе записываем положение в любом случае — в том числе когда
     // соединение оборвалось ошибкой. Иначе последние метры пути пропали бы.
+    player_leaving(shared, &player.name, &player.uuid);
     player.progress.custom("leave_game", 1);
     player.save_with_catalog(&shared.playerdata, shared.catalog());
     log_debug!(
@@ -970,14 +971,19 @@ fn forget_reader(shared: &Shared,
 ///
 /// Зовётся при любом окончании сессии — и когда игрок вышел сам, и когда
 /// соединение оборвалось ошибкой. Иначе он остался бы в списке навсегда.
+pub(crate) fn player_leaving(shared: &Shared, name: &str, uuid: &[u8; 16]) {
+    // ServerPlayerEvents.LEAVE идёт до сохранения. Плагин вызывается без
+    // замка списка, пока доступен снимок именно этого игрока.
+    if crate::plugins::active()
+        && let Some(view) = crate::plugins::PlayerView::find(shared, name)
+        && &view.uuid == uuid {
+        crate::plugins::player_quit(&view);
+    }
+}
+
 pub fn player_left(shared: &Shared, name: &str, uuid: &[u8; 16]) {
     crate::commands_admin::forget_address(uuid);
     shared.advancement_states.lock().expect("достижения захвачены другим потоком").remove(uuid);
-
-    // Во время quit игрок и его снимок ещё доступны Bukkit-обработчикам.
-    // Вызов идёт без замков; удаляем запись только после завершения события.
-    let view = if crate::plugins::active() { crate::plugins::PlayerView::find(shared, name) } else { None };
-    if let Some(view) = view { crate::plugins::player_quit(&view); }
 
     let removed = shared
         .players
@@ -1237,6 +1243,7 @@ async fn enter_world(
             .push(format!("{} зашёл на сервер", player.name));
 
         publish_ui(shared, player);
+        crate::usercache::remember(&player.name, &player.uuid);
         crate::plugins::player_join(shared, &player.name);
 
         Ok(Some(Entered {
@@ -4020,10 +4027,10 @@ fn push_text_component(out: &mut Vec<u8>, text: &str) {
 
 /// Уровень и право на собственную ветвь проверяются раздельно: замки
 /// ops/permissions никогда не удерживаются во время записи в сеть.
-fn command_access(shared: &Shared, who: &[u8; 16]) -> (i32, bool) {
+fn command_access(shared: &Shared, who: &[u8; 16]) -> (i32, bool, usize) {
     let level = shared.ops.lock().expect("права").level_of(who);
     let may_tnt = crate::permissions::allowed(shared, who, crate::custom_tnt::GIVE_NODE);
-    (level, may_tnt)
+    (level, may_tnt, crate::plugins::command_generation())
 }
 
 async fn send_commands(stream: &mut Outgoing<'_>, shared: &Shared, who: &[u8; 16], may_tnt: bool) -> io::Result<()> {
@@ -4332,8 +4339,9 @@ fn suggestions_for_input(id: i32, text: &str, shared: &Shared, who: &[u8; 16], p
             let names = crate::plugins::command_names(shared, who);
             if names.iter().any(|name| name.eq_ignore_ascii_case(command)) {
                 let typed = line.rsplit(' ').next().unwrap_or("");
-                let matches = crate::plugins::tab_complete(shared, who, line).unwrap_or_default()
-                    .into_iter().filter(|value| value.starts_with(typed)).collect::<Vec<_>>();
+                // Хозяин уже выбрал варианты. Обработчик Bukkit вправе заменить
+                // всё слово, даже когда новый вариант иначе начинается.
+                let matches = crate::plugins::tab_complete(shared, who, line).unwrap_or_default();
                 result = Suggestions { id, start: text_length(text) - text_length(typed), length: text_length(typed),
                     tooltips: vec![None; matches.len()], matches };
             }
@@ -4396,10 +4404,11 @@ fn hints_for(text: &str, typed: &str, shared: &Shared, who: &[u8; 16]) -> Vec<St
 
     if written == 0 {
         let names = crate::plugins::command_names(shared, who);
-        let matches: Vec<_> = names.into_iter().filter(|name| name.starts_with(command)).collect();
+        let prefix = command.to_ascii_lowercase();
+        let matches: Vec<_> = names.into_iter().filter(|name| name.starts_with(&prefix)).collect();
         if !matches.is_empty() { return matches; }
     } else if let Some(values) = crate::plugins::tab_complete(shared, who, line) {
-        return values.into_iter().filter(|value| value.starts_with(typed)).collect();
+        return values;
     }
 
     // Особый динамит: подсказки — только тем, кому он позволен.
@@ -7002,7 +7011,7 @@ async fn read_and_log_play_packets(
         note_criteria(shared, player, &mut criteria_seen);
         send_pending_score(stream, shared, &player.uuid, &mut score_sent).await?;
 
-        // После op/deop клиент сразу получает новое дерево, без переподключения.
+        // После op/deop или смены плагинов обновляем дерево без переподключения.
         let access = command_access(shared, &player.uuid);
         if Some(access) != player.net.command_access {
             send_commands(stream, shared, &player.uuid, access.1).await?;
@@ -9890,7 +9899,9 @@ fn use_golem(shared: &Shared, player: &mut PlayerState, items: &mut items::Items
 fn break_block(payload: &[u8], player: &mut PlayerState, shared: &Shared) -> Option<Reaction> {
     let held = player.inventory.held();
     let mut mined = None;
-    let result = break_block_inner(payload, player, shared, &mut mined);
+    let mut after = None;
+    let result = break_block_inner(payload, player, shared, &mut mined, &mut after);
+    if let Some(event) = after { event.fire(); }
     if player.game_mode == GAME_MODE_SURVIVAL && let Some(state) = mined {
         if let Some(stack) = held { pvp::wear_held(shared, player, stack, crate::mining::wear_with_catalog(shared.catalog(), state, stack), false); }
         player.vit.add_exhaustion(0.005);
@@ -9898,7 +9909,8 @@ fn break_block(payload: &[u8], player: &mut PlayerState, shared: &Shared) -> Opt
     result
 }
 
-fn break_block_inner(payload: &[u8], player: &mut PlayerState, shared: &Shared, mined: &mut Option<i32>) -> Option<Reaction> {
+fn break_block_inner(payload: &[u8], player: &mut PlayerState, shared: &Shared,
+                     mined: &mut Option<i32>, after: &mut Option<crate::plugins::AfterBreak>) -> Option<Reaction> {
     /// Начал копать.
     const STARTED_DIGGING: i32 = 0;
 
@@ -10081,14 +10093,15 @@ fn break_block_inner(payload: &[u8], player: &mut PlayerState, shared: &Shared, 
 
     // Плагины могут не дать сломать (plugins/): до яиц, чешуйниц,
     // износа инструмента и добычи, без замка мира. Подтверждение вернёт блок.
-    if crate::plugins::active() {
+    let notify = if crate::plugins::active() {
         let block = format!("minecraft:{}", blocks::block_at_state(state).unwrap_or("air"));
-
-        if crate::plugins::block_break(&plugin_view(player), (x, y, z), &block) == crate::plugins::Verdict::Deny {
+        let (verdict, notify) = crate::plugins::block_break(&plugin_view(player), (x, y, z), &block);
+        if verdict == crate::plugins::Verdict::Deny {
             log_debug!("Play: плагин не дал {} сломать {} {} {}", player.name, x, y, z);
             return Some(answer);
         }
-    }
+        notify
+    } else { None };
 
     let mut data=format!("minecraft:{}",blocks::block_at_state(state).unwrap_or("air"));
     if let Some(block)=blocks::orientation_of(state) {let props:Vec<_>=block.properties.iter().filter_map(|p|Some(format!("{}={}",p.name,block.value(state,p.name)?))).collect();if !props.is_empty(){data.push_str(&format!("[{}]",props.join(",")));}}
@@ -10097,8 +10110,11 @@ fn break_block_inner(payload: &[u8], player: &mut PlayerState, shared: &Shared, 
         let silk = player.inventory.held().is_some_and(|stack| stack.extras().level("silk_touch") > 0);
         let drop_egg = !creative && silk && shared.block_drops.load(std::sync::atomic::Ordering::Relaxed);
         let mut world = shared.world_in(player.dimension).lock().expect("мир захвачен другим потоком");
-        if creative { world.set_block(x,y,z,world::AIR); }
-        else { crate::mob::water::eggs::break_one(&mut world,(x,y,z)); }
+        if world.get_block(x, y, z) != state { return Some(answer); }
+        let changed = if creative { world.set_block(x,y,z,world::AIR) }
+            else { crate::mob::water::eggs::break_one(&mut world,(x,y,z)) };
+        if !changed { return Some(answer); }
+        *after = notify;
         redstone::settle(&mut world);
         drop(world);
         block_drops.enabled=!creative&&shared.block_drops.load(std::sync::atomic::Ordering::Relaxed);
@@ -10118,16 +10134,15 @@ fn break_block_inner(payload: &[u8], player: &mut PlayerState, shared: &Shared, 
 
     let released = release.then(|| crate::mob::arthropod::released(shared.next_entity_id(), (x, y, z)));
 
-    if let Some(mob) = &released {
-        shared.items_in(player.dimension).lock().expect("предметы захвачены другим потоком").add_mob_late(mob.clone());
-    }
-
     let mut world = shared
         .world_in(player.dimension)
         .lock()
         .expect("мир захвачен другим потоком");
 
+    // Пока плагины проверяли исходный блок, его мог заменить другой игрок.
+    if world.get_block(x, y, z) != state { return Some(answer); }
     if let Some(mob) = released {
+        shared.items_in(player.dimension).lock().expect("предметы захвачены другим потоком").add_mob_late(mob.clone());
         world.note_mob_spawn(mob);
     }
 
@@ -10181,6 +10196,7 @@ fn break_block_inner(payload: &[u8], player: &mut PlayerState, shared: &Shared, 
 
     block_drops.enabled=!creative&&drops;
     *mined = Some(broken);
+    *after = notify;
     crate::frost::broken(&mut world, (x, y, z), broken, creative, hive_silk);
 
     if let Some(sides) = pot {

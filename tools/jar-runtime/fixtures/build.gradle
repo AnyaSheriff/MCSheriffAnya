@@ -1,0 +1,78 @@
+// Сборка только своих проб. Ни один класс тестового API не попадает в JAR.
+plugins { id 'java' }
+
+layout.buildDirectory.set(file(providers.gradleProperty('probeOutput').getOrElse('build')))
+def api = layout.buildDirectory.dir('compile-only')
+apply from: 'stubs.gradle'
+def writeApi = tasks.register('writeApi') {
+    inputs.files('stubs.gradle', 'fabric-contracts.gradle', '../contracts/fabric.json', '../contracts/fabric-events.json')
+    outputs.dir(api)
+    doLast {
+        def base = api.get().asFile
+        project.ext.signatures.each { full, signature ->
+            int dot = full.lastIndexOf('.')
+            def file = new File(base, full.replace('.', '/') + '.java')
+            file.parentFile.mkdirs()
+            file.setText('package ' + full.substring(0, dot) + ';\n' + signature + '\n', 'UTF-8')
+        }
+    }
+}
+
+sourceSets {
+    contracts {
+        java.srcDirs = [api, '../../mod-api/src']
+    }
+    main {
+        java.srcDirs = ['src', '../../mod-api/fixtures']
+        compileClasspath += contracts.output
+    }
+}
+tasks.named('compileContractsJava') { dependsOn writeApi }
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release.set(providers.gradleProperty('javaLevel').map { it as Integer }.orElse(17))
+    options.compilerArgs.add('-proc:none')
+    if (providers.gradleProperty('probeJavac').isPresent()) {
+        options.fork = true
+        options.forkOptions.executable = providers.gradleProperty('probeJavac').get()
+    }
+}
+
+def probes = tasks.register('probes')
+[
+    'bukkit': ['probe/WelcomePlugin*'],
+    'order-a': ['probe/OrderA*'],
+    'order-b': ['probe/OrderB*'],
+    'access': ['probe/AccessPlugin*'],
+    'hints': ['probe/HintsPlugin*'],
+    'scheduled': ['probe/ScheduledPlugin*'],
+    'modinfo': ['probe/ModInfo*'],
+    'named': ['probe/NamedEvents*'],
+    'fabric': ['probe/TunnelMod*'],
+    'sdk': ['Welcome*', 'ChatAudit*', 'CommandAudit*'],
+    'aa_late': ['probe/StartupLate*'],
+    'alpha_fault': ['probe/StartupFault*'],
+    'beta_healthy': ['probe/StartupHealthy*'],
+    'observer_peer': ['probe/StartupObserver*'],
+    'blocked': ['probe/BlockedPlugin*'],
+    'spin': ['probe/SpinPlugin*'],
+    'cycle': ['probe/CyclePlugin*'],
+    'conflict': ['probe/WelcomePlugin*'],
+    'mixin': ['probe/TunnelMod*']
+].each { label, files ->
+    def task = tasks.register("probe" + label.capitalize(), Jar) {
+        dependsOn tasks.named('compileJava')
+        from(sourceSets.main.output.classesDirs) { spec ->
+            spec.include(files.collect { it + '.class' })
+        }
+        from("descriptors/" + label)
+        destinationDirectory = layout.buildDirectory.dir('jars')
+        archiveFileName.set(label + '.jar')
+        preserveFileTimestamps = false
+        reproducibleFileOrder = true
+        // Режим файлов внутри тестовых JAR не зависит от umask при checkout.
+        filePermissions { unix("0644") }
+        dirPermissions { unix("0755") }
+    }
+    probes.configure { dependsOn task }
+}

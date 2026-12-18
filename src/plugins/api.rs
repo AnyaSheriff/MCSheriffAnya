@@ -38,7 +38,7 @@ pub const MAX_FILE: usize = 4 * 1024 * 1024;
 const RESERVED: &[&str] = &[
     "op", "deop", "stop", "ban", "ban-ip", "pardon", "pardon-ip", "banlist", "kick", "whitelist", "gamemode", "give", "tp", "teleport", "help", "list", "say", "me", "msg", "tell",
     "w", "execute", "function", "data", "setblock", "fill", "summon", "kill", "effect", "time", "weather", "gamerule", "difficulty", "save-all", "save-off", "save-on", "plugman",
-    "reload", "trigger", "scoreboard", "team", "tag", "tick", "clear", "xp", "experience", "enchant", "item", "damage", "spawnpoint", "setworldspawn", "worldborder",
+    "reload", "recipe", "trigger", "scoreboard", "team", "tag", "tick", "clear", "xp", "experience", "enchant", "item", "damage", "spawnpoint", "setworldspawn", "worldborder",
     "advancement", "attribute", "bossbar", "clone", "datapack", "fillbiome", "forceload", "locate", "loot", "place", "random", "return", "ride", "rotate", "schedule",
     "spectate", "spreadplayers", "teammsg", "tm", "tnt",
 ];
@@ -316,6 +316,25 @@ impl mcsa::api::log::Host for PluginCtx {
     }
 }
 
+/// И WASM, и переводчик JAR публикуют сообщения через одни фильтры.
+pub(super) fn broadcast(shared: &Shared, message: &str) {
+    let clean: String = message.chars().filter(|c| !c.is_control() && *c != '§').take(crate::chat::MAX_MESSAGE).collect();
+    if !clean.is_empty() {
+        shared.chat.lock().expect("чат захвачен другим потоком").push(clean);
+    }
+}
+
+pub(super) fn send_message(shared: &Shared, uuid: &str, message: &str) -> bool {
+    let Some(uuid) = parse_uuid(uuid) else { return false };
+    let mut players = shared.players.lock().expect("список игроков захвачен другим потоком");
+    if !players.members().iter().any(|member| member.uuid == uuid) {
+        return false;
+    }
+    let clean: String = message.chars().filter(|c| !c.is_control() || *c == '\n').collect();
+    players.order(&uuid, Order::Message { component: crate::network::nbt::text_component(&clean) });
+    true
+}
+
 impl mcsa::api::server::Host for PluginCtx {
     fn is_stopping(&mut self) -> bool {super::stopping()}
     fn api_version(&mut self) -> String {
@@ -327,13 +346,7 @@ impl mcsa::api::server::Host for PluginCtx {
     }
 
     fn broadcast(&mut self, message: String) {
-        // Как любое сообщение в чат: без управляющих знаков и не длиннее
-        // предела. Цвета («§») плагину пока нельзя — как и игрокам.
-        let clean: String = message.chars().filter(|c| !c.is_control() && *c != '§').take(crate::chat::MAX_MESSAGE).collect();
-
-        if !clean.is_empty() {
-            self.shared.chat.lock().expect("чат захвачен другим потоком").push(clean);
-        }
+        broadcast(&self.shared, &message);
     }
 
     fn ready_players(&mut self) -> Vec<wit::Player> {
@@ -501,17 +514,7 @@ impl mcsa::api::player::Host for PluginCtx {
     }
 
     fn send_message(&mut self, uuid: String, message: String) -> bool {
-        let Some(uuid) = parse_uuid(&uuid) else { return false };
-        let mut players = self.shared.players.lock().expect("список игроков захвачен другим потоком");
-
-        if !players.members().iter().any(|member| member.uuid == uuid) {
-            return false;
-        }
-
-        let clean: String = message.chars().filter(|c| !c.is_control() || *c == '\n').collect();
-
-        players.order(&uuid, Order::Message { component: crate::network::nbt::text_component(&clean) });
-        true
+        send_message(&self.shared, &uuid, &message)
     }
 
     fn teleport(&mut self, uuid: String, to: wit::Location) -> bool {
@@ -582,7 +585,7 @@ impl mcsa::api::player::Host for PluginCtx {
     fn operator_level(&mut self, uuid: String) -> Option<u8> {
         let uuid = parse_uuid(&uuid)?;
         if !self.shared.players.lock().expect("список игроков занят").members().iter().any(|member| member.uuid == uuid) { return None; }
-        Some(self.shared.ops.lock().expect("список операторов занят").level_of(&uuid) as u8)
+        Some(super::player_level(&self.shared, &uuid))
     }
 
     fn set_inventory_slot(&mut self, uuid: String, slot: u32, stack: Option<wit::ItemStack>) -> Result<(), String> {
@@ -889,17 +892,21 @@ impl mcsa::api::scheduler::Host for PluginCtx {
     }
 }
 
+pub(super) fn validate_command(name: &str) -> Result<(), String> {
+    if !super::manifest::valid_name(name) {
+        return Err(format!("имя команды «{name}» не годится: a-z, 0-9, «-», «_»"));
+    }
+    if crate::auth::sensitive_command(name) || RESERVED.contains(&name) || crate::commands_admin::NAMES.contains(&name) {
+        return Err(format!("команда «{name}» принадлежит ядру — другое имя"));
+    }
+    Ok(())
+}
+
 impl mcsa::api::command::Host for PluginCtx {
     fn register(&mut self, spec: mcsa::api::command::CommandSpec) -> Result<(), String> {
         let name = spec.name.to_ascii_lowercase();
 
-        if !super::manifest::valid_name(&name) {
-            return Err(format!("имя команды «{}» не годится: a-z, 0-9, «-», «_»", spec.name));
-        }
-
-        if crate::auth::sensitive_command(&name) || RESERVED.contains(&name.as_str()) || crate::commands_admin::NAMES.contains(&name.as_str()) {
-            return Err(format!("команда «{name}» принадлежит ядру — другое имя"));
-        }
+        validate_command(&name)?;
 
         if self.commands.len() >= MAX_COMMANDS {
             return Err("слишком много команд".to_string());
@@ -917,6 +924,7 @@ impl mcsa::api::command::Host for PluginCtx {
 
         registry.insert(name.clone(), self.name.clone());
         self.commands.push(Registered { name, description: spec.description, usage: spec.usage, level: spec.level });
+        super::enabled::command_registered();
         Ok(())
     }
 }

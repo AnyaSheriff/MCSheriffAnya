@@ -94,9 +94,6 @@ const INVENTORY_VERSION: u32 = 2;
 /// Прежняя версия формата, которую сервер ещё умеет читать.
 const OLD_FORMAT_VERSION: u32 = 1;
 
-/// Директория с файлами игроков внутри директории мира. Как в оригинале.
-pub const DIRECTORY: &str = "world/playerdata";
-
 /// Длина постоянной части файла: подпись, версия, три координаты, два угла
 /// и режим игры. Дальше идёт инвентарь, а он разной длины.
 const SIZE: usize = 4 + 4 + 8 * 3 + 4 * 2 + 4;
@@ -352,6 +349,36 @@ pub fn path_for(directory: &Path, uuid: &[u8; 16]) -> PathBuf {
     directory.join(format!("{}.mcrw", name))
 }
 
+// Файл мог появиться уже после запуска. Оборванная ссылка не означает,
+// что у игрока нет данных, и не разрешает создание файла за пределами мира.
+fn ordinary_file(path: &Path, in_place: bool) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            crate::layout::check_world_file(path, &meta, in_place)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Копия старого профиля при смене UUID. Существующий профиль важнее
+/// копии, включая появившийся между проверкой и созданием.
+pub fn adopt_file(old: &Path, new: &Path) -> io::Result<bool> {
+    if ordinary_file(new, false)? || !ordinary_file(old, false)? { return Ok(false); }
+    let mut previous = fs::File::open(old)?;
+    let mut fresh = match fs::File::create_new(new) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        result => result?,
+    };
+    if let Err(e) = io::copy(&mut previous, &mut fresh).and_then(|_| fresh.sync_all()) {
+        drop(fresh);
+        let _ = fs::remove_file(new);
+        return Err(e);
+    }
+    Ok(true)
+}
+
 /// Причина отказа, которую нельзя заменить входом с пустыми данными.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError { UnsupportedLayout(u32), InvalidData, ReadFailure(io::ErrorKind), IncompatibleInventory(StackError) }
@@ -378,12 +405,8 @@ pub fn load_checked(directory: &Path, uuid: &[u8; 16]) -> Result<Option<PlayerDa
 pub fn load_checked_for_catalog(directory: &Path, uuid: &[u8; 16], catalog: Catalog) -> Result<Option<PlayerData>, LoadError> {
     let path = path_for(directory, uuid);
     let result = (|| {
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound
-                && matches!(fs::symlink_metadata(&path), Err(ref absent) if absent.kind() == io::ErrorKind::NotFound) => return Ok(None),
-            Err(error) => return Err(LoadError::ReadFailure(error.kind())),
-        };
+        if !ordinary_file(&path, false).map_err(|e| LoadError::ReadFailure(e.kind()))? { return Ok(None); }
+        let bytes = fs::read(&path).map_err(|e| LoadError::ReadFailure(e.kind()))?;
         check_layout(&bytes)?;
         let data = parse_with_catalog(&bytes, Some(Catalog::new(Profile::Preview26_3))).ok_or(LoadError::InvalidData)?;
         validate_player(&data, catalog).map_err(LoadError::IncompatibleInventory)?;
@@ -634,6 +657,8 @@ pub fn save_for_catalog(directory: &Path, uuid: &[u8; 16], data: &PlayerData, ca
     let out = encode_for_catalog(data, catalog)?;
     let path = path_for(directory, uuid);
     let temporary = path.with_extension("tmp");
+    ordinary_file(&path, false)?;
+    ordinary_file(&temporary, true)?;
     fs::write(&temporary, out)?;
     fs::rename(temporary, path)
 }
@@ -790,6 +815,43 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         assert_eq!(load_checked_for_catalog(&root, &uuid, Catalog::new(Profile::Preview26_3)), Err(LoadError::InvalidData));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_change_does_not_follow_links_or_replace_a_player() {
+        let root = test_directory("identity-change");
+        let old = path_for(&root, &[3; 16]);
+        let uuid = [4; 16];
+        let new = path_for(&root, &uuid);
+        let original = root.join("original");
+        let absent = root.join("absent");
+        fs::write(&old, b"file-a").unwrap();
+        fs::write(&original, b"preserve").unwrap();
+        let runtime = Catalog::new(Profile::Preview26_3);
+        for target in [&original, &absent] {
+            std::os::unix::fs::symlink(target, &new).unwrap();
+            assert!(adopt_file(&old, &new).is_err());
+            assert!(matches!(load_checked_for_catalog(&root, &uuid, runtime), Err(LoadError::ReadFailure(_))));
+            assert!(save_for_catalog(&root, &uuid, &sample(), runtime).is_err());
+            assert!(new.is_symlink());
+            fs::remove_file(&new).unwrap();
+            std::os::unix::fs::symlink(target, new.with_extension("tmp")).unwrap();
+            assert!(save_for_catalog(&root, &uuid, &sample(), runtime).is_err());
+            fs::remove_file(new.with_extension("tmp")).unwrap();
+            assert!(!absent.exists());
+            assert_eq!(fs::read(&original).unwrap(), b"preserve");
+        }
+        assert!(adopt_file(&old, &new).unwrap());
+        fs::write(&old, b"file-b").unwrap();
+        assert!(!adopt_file(&old, &new).unwrap());
+        assert_eq!(fs::read(&new).unwrap(), b"file-a");
+        fs::remove_file(&old).unwrap();
+        fs::remove_file(&new).unwrap();
+        std::os::unix::fs::symlink(&original, &old).unwrap();
+        assert!(adopt_file(&old, &new).is_err());
+        assert!(!new.exists());
         fs::remove_dir_all(root).unwrap();
     }
 

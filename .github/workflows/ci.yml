@@ -18,14 +18,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: python3 -B tools/fetch-release-lock.py
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --release --all-targets --workspace
+      - run: cargo clippy --release --locked --all-targets --workspace
       # Тесты плагинов грузят примеры из plugins-examples — собрать их заранее.
       - run: rustup target add wasm32-wasip2
       - run: cargo build --release --target wasm32-wasip2
         working-directory: plugins-examples
-      - run: cargo test --release --workspace
-      - run: cargo test --release --no-default-features
+      - run: cargo test --release --locked --workspace
+      - name: Compile local JAR fixtures and run them inside the Rust host
+        run: |
+          out="$(mktemp -d "$RUNNER_TEMP/mcsa-jar-XXXXXXXX")"
+          JAVA_HOME="$JAVA_HOME_17_X64" bash android/gradlew --no-daemon --offline --max-workers=2 \
+            --project-cache-dir "$out/gradle" -p tools/jar-runtime/fixtures -PprobeOutput="$out/build" probes
+          MCSA_PROBE_JARS="$out/build/jars" cargo test --release --locked -p mcsa-jar --test probes -- --ignored
+          cargo build --release --locked
+          python3 -B tools/jar-runtime/check_server.py --binary target/release/mcsheriffanya \
+            --jars "$out/build/jars" --output "$out/live" --port 26868
+          python3 -B tools/check_server_layout.py --binary target/release/mcsheriffanya --port 26902
+      - run: cargo test --release --locked --no-default-features
 
   build-other:
     name: Build (${{ matrix.os }})
@@ -35,6 +46,14 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     steps:
+      - name: Preserve pinned source bytes on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -B tools/fetch-release-lock.py
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
+      - run: cargo build --release --locked

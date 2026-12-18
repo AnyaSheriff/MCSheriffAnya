@@ -1,0 +1,64 @@
+package probe;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.ModContainer;
+import net.fabricmc.loader.api.metadata.ModMetadata;
+
+public final class ModInfo implements ModInitializer {
+    private static ModContainer original;
+
+    @Override public void onInitialize() {
+        original = FabricLoader.getInstance().getModContainer("modinfo").get();
+        ModMetadata mine = original.getMetadata();
+        System.out.println("mods self/" + mine.getId() + "/" + mine.getName() + "/"
+            + mine.getVersion().getFriendlyString() + "/" + mine.getDescription());
+        query();
+        // При входе запрашиваем актуальный список после ручных замен модов.
+        ServerPlayerEvents.JOIN.register(player -> query());
+    }
+
+    private static void query() {
+        FabricLoader loader = FabricLoader.getInstance();
+        Collection<ModContainer> all = loader.getAllMods();
+        ModContainer self = loader.getModContainer("modinfo").get();
+        Optional<ModContainer> absent = loader.getModContainer("missing_probe");
+        if (all.isEmpty() || !all.contains(original) || absent.isPresent() || absent.orElse(null) != null)
+            System.out.println("mods unexpected");
+        System.out.println("mods query/" + all.size() + "/" + all.contains(self)
+            + "/" + loader.isModLoaded("modinfo") + "/" + loader.isModLoaded("tunnels")
+            + "/" + loader.isModLoaded("jarwelcome") + "/" + loader.isModLoaded("missing_probe"));
+        int count = 0, mine = 0, tunnels = 0;
+        for (ModContainer mod : all) {
+            String id = mod.getMetadata().getId();
+            count++;
+            if (id.equals("modinfo")) mine++;
+            if (id.equals("tunnels")) tunnels++;
+        }
+        List<String> names = new ArrayList<>();
+        names.add("a");
+        names.add("b");
+        Set<String> unique = new HashSet<>();
+        int checksum = 0;
+        for (String name : names) {
+            unique.add(name);
+            checksum += name.length();
+        }
+        for (String name : unique) checksum += name.length();
+        Iterable<String> again = unique;
+        for (String name : again) checksum += name.length();
+        System.out.println("mods iter/" + count + "/" + mine + "/" + tunnels + "/" + checksum);
+        Optional<ModContainer> peer = loader.getModContainer("tunnels");
+        if (peer.isPresent()) {
+            ModMetadata info = peer.get().getMetadata();
+            System.out.println("mods peer/" + info.getId() + "/" + info.getVersion().getFriendlyString());
+        }
+    }
+}

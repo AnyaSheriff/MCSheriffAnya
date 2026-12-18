@@ -1,0 +1,107 @@
+// Минимальные объявления по публичным контрактам для компиляции проб.
+// В тестируемом сервере API реализован на Rust. Заглушки здесь не исполняются.
+ext.signatures = [
+    'org.bukkit.plugin.Plugin': 'public interface Plugin {}',
+    'org.bukkit.plugin.PluginDescriptionFile': '''
+        public abstract class PluginDescriptionFile {
+            public abstract String getName();
+            public abstract String getFullName();
+            public abstract String getVersion();
+            public abstract String getMain();
+            public abstract String getDescription();
+        }''',
+    'org.bukkit.plugin.java.JavaPlugin': '''
+        import org.bukkit.command.*;
+        public abstract class JavaPlugin implements org.bukkit.plugin.Plugin, TabExecutor {
+            public final String getName() { throw new AssertionError(); }
+            public final org.bukkit.plugin.PluginDescriptionFile getDescription() { throw new AssertionError(); }
+            public final boolean isEnabled() { throw new AssertionError(); }
+            public final org.bukkit.Server getServer() { throw new AssertionError(); }
+            public java.util.logging.Logger getLogger() { throw new AssertionError(); }
+            public PluginCommand getCommand(String name) { throw new AssertionError(); }
+            public void onLoad() {} public void onEnable() {} public void onDisable() {}
+            public boolean onCommand(CommandSender s, Command c, String label, String[] a) { return false; }
+            public java.util.List<String> onTabComplete(CommandSender s, Command c, String label, String[] a) { return null; }
+        }''',
+    'org.bukkit.Server': '''public interface Server {
+        org.bukkit.plugin.PluginManager getPluginManager();
+        org.bukkit.scheduler.BukkitScheduler getScheduler();
+    }''',
+    'org.bukkit.plugin.PluginManager': 'public interface PluginManager { void registerEvents(org.bukkit.event.Listener l, Plugin p); }',
+    'org.bukkit.event.Listener': 'public interface Listener {}',
+    'org.bukkit.Material': 'public enum Material { STONE, GOLD_BLOCK, DIRT }',
+    'org.bukkit.block.Block': '''public interface Block {
+        int getX(); int getY(); int getZ(); org.bukkit.Material getType();
+    }''',
+    'org.bukkit.event.block.BlockBreakEvent': '''public abstract class BlockBreakEvent {
+        public abstract org.bukkit.block.Block getBlock();
+        public abstract org.bukkit.entity.Player getPlayer();
+        public abstract boolean isCancelled();
+        public abstract void setCancelled(boolean flag);
+    }''',
+    'org.bukkit.event.EventPriority': 'public enum EventPriority { LOWEST, LOW, NORMAL, HIGH, HIGHEST, MONITOR }',
+    'org.bukkit.event.EventHandler': '''@java.lang.annotation.Target(java.lang.annotation.ElementType.METHOD)
+        @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+        public @interface EventHandler {
+            EventPriority priority() default EventPriority.NORMAL;
+            boolean ignoreCancelled() default false;
+        }''',
+    'org.bukkit.event.player.PlayerEvent': 'public abstract class PlayerEvent { public abstract org.bukkit.entity.Player getPlayer(); }',
+    'org.bukkit.event.player.PlayerJoinEvent': 'public abstract class PlayerJoinEvent extends PlayerEvent {}',
+    'org.bukkit.event.player.PlayerQuitEvent': 'public abstract class PlayerQuitEvent extends PlayerEvent {}',
+    'org.bukkit.event.player.AsyncPlayerChatEvent': '''public abstract class AsyncPlayerChatEvent extends PlayerEvent {
+        public abstract boolean isCancelled();
+        public abstract String getMessage(); public abstract void setMessage(String message); public abstract void setCancelled(boolean flag);
+    }''',
+    'org.bukkit.command.CommandSender': 'public interface CommandSender { String getName(); void sendMessage(String s); boolean isOp(); boolean hasPermission(String name); }',
+    'org.bukkit.entity.Player': 'public interface Player extends org.bukkit.command.CommandSender { java.util.UUID getUniqueId(); }',
+    'org.bukkit.command.Command': '''public abstract class Command {
+        public abstract String getName();
+        public abstract String getDescription();
+        public abstract String getUsage();
+        public abstract String getPermission();
+        public abstract boolean testPermissionSilent(CommandSender sender);
+    }''',
+    'org.bukkit.command.CommandExecutor': 'public interface CommandExecutor { boolean onCommand(CommandSender s, Command c, String label, String[] args); }',
+    'org.bukkit.command.TabCompleter': 'public interface TabCompleter { java.util.List<String> onTabComplete(CommandSender s, Command c, String label, String[] a); }',
+    'org.bukkit.command.TabExecutor': 'public interface TabExecutor extends CommandExecutor, TabCompleter {}',
+    'org.bukkit.command.PluginCommand': '''public abstract class PluginCommand extends Command {
+        public abstract void setExecutor(CommandExecutor e);
+        public abstract void setTabCompleter(TabCompleter t);
+        public abstract TabCompleter getTabCompleter();
+    }''',
+    'org.bukkit.scheduler.BukkitTask': 'public interface BukkitTask { void cancel(); int getTaskId(); boolean isSync(); boolean isCancelled(); org.bukkit.plugin.Plugin getOwner(); }',
+    'org.bukkit.scheduler.BukkitScheduler': '''public interface BukkitScheduler {
+        void cancelTask(int id);
+        void cancelTasks(org.bukkit.plugin.Plugin p);
+        boolean isCurrentlyRunning(int id);
+        boolean isQueued(int id);
+        BukkitTask runTask(org.bukkit.plugin.Plugin p, Runnable r);
+        BukkitTask runTaskLater(org.bukkit.plugin.Plugin p, Runnable r, long delay);
+        BukkitTask runTaskTimer(org.bukkit.plugin.Plugin p, Runnable r, long delay, long period);
+    }''',
+    'net.minecraft.core.BlockPos': '''public abstract class BlockPos {
+        public abstract int getX(); public abstract int getY(); public abstract int getZ();
+    }''',
+    'net.minecraft.commands.CommandSourceStack': '''public abstract class CommandSourceStack {
+        public abstract String getTextName(); public abstract void sendSystemMessage(net.minecraft.network.chat.Component message);
+    }''',
+    'net.minecraft.network.chat.Component': 'public interface Component { static MutableComponent literal(String s) { throw new AssertionError(); } }',
+    'net.minecraft.network.chat.MutableComponent': 'public abstract class MutableComponent implements Component {}',
+    'com.mojang.brigadier.context.CommandContext': 'public abstract class CommandContext<S> { public abstract S getSource(); }',
+    'com.mojang.brigadier.Command': 'public interface Command<S> { int run(com.mojang.brigadier.context.CommandContext<S> context); }',
+    'com.mojang.brigadier.builder.ArgumentBuilder': '''public abstract class ArgumentBuilder<S,T extends ArgumentBuilder<S,T>> {
+        public abstract T executes(com.mojang.brigadier.Command<S> callback);
+    }''',
+    'com.mojang.brigadier.builder.LiteralArgumentBuilder': '''public abstract class LiteralArgumentBuilder<S> extends ArgumentBuilder<S, LiteralArgumentBuilder<S>> {
+        public static <S> LiteralArgumentBuilder<S> literal(String name) { throw new AssertionError(); }
+    }''',
+    'com.mojang.brigadier.tree.LiteralCommandNode': 'public abstract class LiteralCommandNode<S> {}',
+    'com.mojang.brigadier.CommandDispatcher': '''public abstract class CommandDispatcher<S> {
+        public abstract com.mojang.brigadier.tree.LiteralCommandNode<S> register(com.mojang.brigadier.builder.LiteralArgumentBuilder<S> literal);
+    }''',
+    'org.slf4j.Logger': 'public interface Logger { void info(String s); }',
+    'org.slf4j.LoggerFactory': 'public final class LoggerFactory { public static Logger getLogger(String s) { throw new AssertionError(); } }'
+]
+
+apply from: 'fabric-contracts.gradle'

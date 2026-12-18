@@ -176,7 +176,7 @@ MCSheriffAnya — независимая реализация серверног
 | Команды | ✅ | Ванильные команды, командные блоки, функции датапаков, счёт |
 | Погода | ✅ | |
 | Известные отличия | 🟡 | Взгляд эндермена, снаряды шалкера, побочные эффекты тягуна, частицы ветряного взрыва булавы |
-| Плагины | 🟡 | Плагины и модули WebAssembly, `/plugman` на ходу, API `mcsa:api` (WIT) — [docs/plugins.md](docs/plugins.md). Перевод Java-плагинов через TeaVM/Jar2WASM поддерживает часть API; новые Material26.3 покрыты частично, полной совместимости Paper/Bukkit нет |
+| Плагины | 🟡 | [WebAssembly, модули и TeaVM](docs/plugins.md). [Экспериментальная загрузка JAR без Java](tools/jar-runtime/README.md) для части плагинов Bukkit в `plugins/` и серверных модов Fabric в `mods/`. Mixin и полные сборки модов пока не поддерживаются. |
 | Несколько версий протокола | ❌ | В планах |
 | Эндер-сундуки, шалкеры | ❌ | |
 | Сжатие пакетов | ❌ | |
@@ -279,18 +279,18 @@ docker attach "$(docker compose ps -q mcsa)"
 docker compose stop
 ```
 
-Именованный том в `/data` хранит `world/` (включая `world/playerdata/`),
-`config/`, `ops.json`, `auth.db`, `logs/`, `skins/`, `plugins/` и `modules/`.
+Именованный том в `/data` хранит мир, игроков, настройки, списки доступа,
+`auth.db`, `logs/`, `skins/`, `plugins/`, `mods/` и `modules/`.
 Compose создаёт отдельный том с префиксом проекта. `docker compose down`
 сохраняет его, а `docker compose down -v` удаляет.
 
-При первом запуске создаются `/data/config/server.properties` и
+При первом запуске на пустом томе создаются `/data/server.properties` и
 `/data/config/mcsa.properties`. Перед правкой файлов в томе остановите сервер,
 после правки выполните `docker start mcsa` или `docker compose up -d`.
 Для удобной правки с хоста замените `mcsa-data:/data` на `./mcsa-data:/data`
 (для `docker run` укажите абсолютный путь), заранее создайте папку и дайте
 UID/GID `10001:10001` право записи. Настройки Java меняются в
-`mcsa-data/config/server.properties`, настройки MCSA, включая `bedrock-port`, —
+`mcsa-data/server.properties`, настройки MCSA, включая `bedrock-port`, —
 в `mcsa-data/config/mcsa.properties`. Java использует **25565/TCP**; для Bedrock
 нужно пробросить **19132/UDP** и разрешить UDP в межсетевом экране. При изменении
 внутреннего порта обновите и проброс.
@@ -310,8 +310,9 @@ UID/GID `10001:10001` право записи. Настройки Java меня�
 совместимость охватывает отдельные старые версии; полная игра1.12.2 не заявлена.
 Подробнее: [совместимость версий](docs/java-multiversion.md).
 
-- `config/server.properties` — те же ключи и формат, что у оригинала. Ничего
-  из него в код не зашито.
+- Для новой установки используется `server.properties` в корне. На старых
+  установках и в панелях приоритет сохраняет `config/server.properties`.
+  [Расположение папок и перенос настроек](docs/server-layout.md).
 - `config/mcsa.properties` (MCSheriffAnya.properties, тот же вид `ключ=значение`, что у `server.properties`) — собственные настройки MCSheriffAnya: `debug`; `prefetch-chunks` и `prefetch-at-once` — на сколько чанков дальше прорисовки мир складывается заранее (0 — выключить); `bedrock-port` и `bedrock-online-mode` (если true, заходят только проверенные Xbox Live; если false — все, но права оператора только проверенные); `autumn-forests` и `pink-cherry-groves` — небольшие дополнения, которых нет у оригинала (редкие осенние пятна в лесу, розоватая трава и больше лепестков в вишнёвых рощах; `false` — мир как у оригинала); `text-info` — справка о сервере текстом для `telnet адрес порт`, браузера и curl; `portal-delay` — сколько тактов стоять в портале перед переходом в Незер в выживании (80 по умолчанию, как у оригинала); `portal-min-width`, `portal-min-height`, `portal-max-width`, `portal-max-height` — какие проёмы портала зажигаются (по умолчанию от 2×3 до 21×21, как у оригинала; сторона от 1 до 256); `send-error-reports` — отправлять ли анонимные отчёты об ошибках разработчикам (true для новой установки; сохранённое false не меняется; в отчётах удаляются ники, адреса и опознаватели).
 - `config/skins.toml` — какие источники скинов использовать (Mojang, Ely.by) и загружать ли скины игроков Bedrock в Mojang через MineSkin для видимости у игроков Java.
 - `ops.json` — операторы, формат оригинала.

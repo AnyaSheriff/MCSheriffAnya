@@ -20,7 +20,7 @@ OUT = ROOT / 'bukkit-gui-items-evidence'
 CONTROL = ROOT / 'tmp/bukkit-gui-items-old-control'
 BASE = 'aa889fbc7b8a04643fdc9d91154f243805f2f423'
 CHEST = 'tools/plugin-translator/mcsa-bukkit/src/main/java/ru/mcsa/bukkit/ChestInventory.java'
-LOCK_SHA = '6508363c084753b8b60f779a7b7fae6f4222fa6b6c900ddbaa6575ea36fbe1f8'
+LOCK_SHA = (ROOT / '.github/release-lock.sha256').read_text(encoding='ascii').strip()
 WORKFLOW = '.github/workflows/bukkit-gui-items-checks.yml'
 NODE = 'tools/blackbox/ci/attr-phase'
 GRADLE_PATHS = {str(path.relative_to(ROOT)) for path in GRADLE_INPUTS}

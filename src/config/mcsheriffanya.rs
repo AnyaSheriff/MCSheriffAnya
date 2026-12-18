@@ -48,6 +48,8 @@ pub struct Settings {
     pub ore_retention_percent: u8,
     /// Явные разрешения HTTPS: имя плагина → точные DNS-имена.
     pub plugin_network_hosts: std::collections::BTreeMap<String, Vec<String>>,
+    /// Переводить совместимые JAR в памяти при загрузке расширений.
+    pub jar_runtime: bool,
     /// Требовать заголовок PROXY v1/v2 для Java TCP.
     pub proxy_protocol: bool,
     pub viaproxy_port: u16,
@@ -135,6 +137,11 @@ pub struct Settings {
     pub send_error_reports: bool,
 }
 
+pub(super) fn unsupported_version() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput,
+        format!("В config/mcsa.properties поддерживается только java-version=26.3. Перед переносом старого мира сохраните резервную копию. Инструмент --upgrade-world-26.3 доступен в сборке для Linux. Папка мира «{}». Мир автоматически не изменяется.", crate::layout::world().display()))
+}
+
 impl Settings {
     /// Ошибка в режиме не должна молча включать обращения к Mojang.
     pub fn validate(&self) -> std::io::Result<()> {
@@ -143,8 +150,7 @@ impl Settings {
                 "config/mcsa.properties: при viaproxy=true требуется viaproxy-memory не менее 320M (по умолчанию 512M)"));
         }
         if !matches!(self.java_version, Some(mcsa_protocol::JavaVersion::V26_3)) {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
-                "config/mcsa.properties: поддерживается только java-version=26.3. Для старого мира сохраните резервную копию, выполните mcsheriffanya --upgrade-world-26.3 world, затем укажите java-version=26.3"));
+            return Err(unsupported_version());
         }
         if self.dimension_tick_threads > 3 {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
@@ -187,6 +193,7 @@ impl Default for Settings {
             monster_spawn_multiplier: 1.0,
             ore_retention_percent: 100,
             plugin_network_hosts: Default::default(),
+            jar_runtime: true,
             proxy_protocol: false,
             viaproxy_port: 26101,
             viaproxy_java: "java".into(),
@@ -281,6 +288,7 @@ impl Settings {
             monster_spawn_multiplier: { let value: f64 = take(&values,"monster-spawn-multiplier",1.0,path); if value.is_finite() && (0.0..=16.0).contains(&value) {value} else {log_warn!("monster-spawn-multiplier: нужно число от 0 до 16; беру 1");1.0} },
             ore_retention_percent: { let value: u8 = take(&values,"ore-retention-percent",100,path); if value <= 100 {value} else {log_warn!("ore-retention-percent: нужно число от 0 до 100; беру 100");100} },
             plugin_network_hosts: values.get("plugin-network-hosts").map(|value| value.split(',').filter_map(|entry| entry.split_once(':')).map(|(plugin, hosts)| (plugin.trim().to_string(), hosts.split('|').map(|host| host.trim().to_string()).collect())).collect()).unwrap_or_default(),
+            jar_runtime: take(&values, "jar-runtime", default.jar_runtime, path),
             viaproxy_port: take(&values, "viaproxy-port", default.viaproxy_port, path),
             viaproxy_java: take(&values, "viaproxy-java", default.viaproxy_java, path),
             auth_mode: take(&values, "auth-mode", default.auth_mode, path),
@@ -343,11 +351,12 @@ impl Settings {
 
     /// Каждая настройка с пояснением над ней — по порядку файла. Ключ идёт
     /// отдельно: по нему видно, какой настройки в файле ещё нет.
-    pub(super) fn sections(&self) -> [(&'static str, String); 37] {
+    pub(super) fn sections(&self) -> [(&'static str, String); 38] {
         [
             ("monster-spawn-multiplier", format!("# Предел естественных монстров: множитель 0..16; 1 — обычный предел. Не влияет на спавнеры и команды.\nmonster-spawn-multiplier={}\n",self.monster_spawn_multiplier)),
             ("ore-retention-percent", format!("# Сколько процентов руды оставить в НОВЫХ чанках (0..100); 100 — обычная генерация.\nore-retention-percent={}\n",self.ore_retention_percent)),
             ("plugin-network-hosts", format!("# HTTPS плагинов выключен по умолчанию. Разрешения: plugin:api.example.org|other.example.org,another:api.example.net\nplugin-network-hosts={}\n", self.plugin_network_hosts.iter().map(|(plugin, hosts)| format!("{plugin}:{}", hosts.join("|"))).collect::<Vec<_>>().join(","))),
+            ("jar-runtime", format!("# Экспериментальный перевод JAR без Java. Bukkit в plugins/, Fabric в mods/.\njar-runtime={}\n", self.jar_runtime)),
             ("viaproxy-port", format!("viaproxy-port={}\n", self.viaproxy_port)),
             ("viaproxy-java", format!("# Путь к Java 17+ (рекомендуется 21).\nviaproxy-java={}\n", self.viaproxy_java)),
             ("auth-mode", format!("# dialog или chat; доверенный PROXY всегда использует chat.\nauth-mode={}\n", self.auth_mode)),
@@ -607,6 +616,16 @@ mod tests {
         let defaults = super::Settings::parse("viaproxy=true\n", path);
         assert_eq!(defaults.viaproxy_memory, 512 * 1024 * 1024);
         assert!(defaults.validate().is_ok());
+    }
+
+    #[test]
+    fn jar_loading_can_be_switched_off_without_disabling_wasm() {
+        let path = std::path::Path::new("unused");
+        assert!(super::Settings::parse("", path).jar_runtime);
+        let settings = super::Settings::parse("jar-runtime=false\n", path);
+        assert!(!settings.jar_runtime);
+        assert!(settings.to_file().contains("jar-runtime=false\n"));
+        assert_eq!(super::Settings::parse(&settings.to_file(), path), settings);
     }
 
     #[test]

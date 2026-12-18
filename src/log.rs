@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::io::IsTerminal;
 use crate::colors::ConsoleColors;
+mod file;
+pub(crate) use file::start as start_file;
 
 /// Что печатается, если время у системы спросить не удалось.
 #[cfg(unix)]
@@ -107,10 +109,13 @@ pub fn print(level: &str, message: std::fmt::Arguments) {
 
     // Печатаем не прямо в терминал, а через консоль: там может идти набор
     // команды, и строку ввода надо перерисовать под сообщением, а не порвать.
-    crate::console::prompt::print_above(&format_line(level, &local_time(), &text, colors_enabled()));
+    let time = local_time();
+    crate::console::prompt::print_above(&format_line(level, &time, &text, colors_enabled()));
+    let plain = crate::colors::plain(&text);
+    file::record(level, &time, &plain);
 
     // Для отчётов об ошибках, если владелец их включил.
-    crate::reports::line(level, &crate::colors::plain(&text));
+    crate::reports::line(level, &plain);
 }
 
 /// Текущее местное время в виде ЧЧ:ММ:СС (Windows: системные часы через WinAPI).

@@ -1,0 +1,22 @@
+name: AccessProbe
+version: '1.3'
+main: probe.AccessPlugin
+description: Visits
+api-version: '1.21'
+commands:
+  visits:
+    aliases: [vis]
+    permission: probe.read
+    description: Counter
+    usage: /<command>
+  locked:
+    aliases: [ld]
+    permission: probe.blocked
+permissions:
+  probe.member:
+    default: notop
+    children:
+      probe.read: true
+      probe.denied: false
+  probe.blocked:
+    default: false

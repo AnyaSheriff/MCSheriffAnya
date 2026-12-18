@@ -249,6 +249,7 @@ async fn run_with_budget(shared: Arc<Shared>, mut policy: adaptive_mobs::Policy,
 
         let started = std::time::Instant::now();
         shared.world_cmd.ticking.lock().expect("такт").note_start(started);
+        crate::plugins::tick_start(ticks);
 
         // Где лежат предметы к началу такта — по этим местам их подбирают
         // игроки, как у оригинала, где подбор идёт раньше шага предметов.
@@ -577,6 +578,8 @@ async fn run_with_budget(shared: Arc<Shared>, mut policy: adaptive_mobs::Policy,
                 for stack in drops {let at=if stand {(at.0.floor()+0.5+(mob_rng.unit()-0.5)*0.5,at.1.floor()+0.375+(mob_rng.unit()-0.5)*0.5,at.2.floor()+0.5+(mob_rng.unit()-0.5)*0.5)}else {at};let velocity=(mob_rng.unit()*0.2-0.1,0.2,mob_rng.unit()*0.2-0.1);items.drop_item(shared.next_entity_id(),stack,at,velocity,items::MINED_DELAY);}
             }
         }
+        // Замки измерений отпущены, публикация игрокам ещё не началась.
+        crate::plugins::tick_end(ticks);
         // Работа такта сделана: подключения рассылают, что случилось.
         // Долгий такт — повод разобраться: подключения узнают о нём позже,
         // и схемы у игроков начинают запаздывать.

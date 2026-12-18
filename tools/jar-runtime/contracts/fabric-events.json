@@ -1,0 +1,16 @@
+[
+  ["event.lifecycle.v1.ServerLifecycleEvents", "SERVER_STARTING", "ServerStarting", "Starting"],
+  ["event.lifecycle.v1.ServerLifecycleEvents", "SERVER_STARTED", "ServerStarted", "Started"],
+  ["event.lifecycle.v1.ServerLifecycleEvents", "SERVER_STOPPING", "ServerStopping", "Stopping"],
+  ["event.lifecycle.v1.ServerLifecycleEvents", "SERVER_STOPPED", "ServerStopped", "Stopped"],
+  ["event.lifecycle.v1.ServerTickEvents", "START_SERVER_TICK", "StartTick", "TickStart"],
+  ["event.lifecycle.v1.ServerTickEvents", "END_SERVER_TICK", "EndTick", "TickEnd"],
+  ["networking.v1.ServerPlayConnectionEvents", "JOIN", "Join", "Connect"],
+  ["networking.v1.ServerPlayConnectionEvents", "DISCONNECT", "Disconnect", "Disconnect"],
+  ["entity.event.v1.ServerPlayerEvents", "JOIN", "Join", "PlayerJoin"],
+  ["entity.event.v1.ServerPlayerEvents", "LEAVE", "Leave", "PlayerLeave"],
+  ["event.player.PlayerBlockBreakEvents", "BEFORE", "Before", "BeforeBreak"],
+  ["event.player.PlayerBlockBreakEvents", "AFTER", "After", "AfterBreak"],
+  ["event.player.PlayerBlockBreakEvents", "CANCELED", "Canceled", "BreakCancelled"],
+  ["command.v2.CommandRegistrationCallback", "EVENT", "", "Commands"]
+]

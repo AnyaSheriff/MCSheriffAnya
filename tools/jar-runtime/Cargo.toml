@@ -1,0 +1,17 @@
+[package]
+name = "mcsa-jar"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[build-dependencies]
+serde_json = "1"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+yaml-rust2 = { version = "0.10.4", default-features = false }
+zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
+# Тот же Rust-декодер, что и у сервера, в том числе при тестах без сервера.
+flate2 = "1"

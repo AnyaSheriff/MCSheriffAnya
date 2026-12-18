@@ -258,7 +258,7 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     loop {let n=a.read(&mut x)?;if n==0{return Ok(true);}b.read_exact(&mut y[..n])?;if x[..n]!=y[..n]{return Ok(false);}}
 }
 fn target_manifest(id: &str) -> profile::Manifest {
-    profile::Manifest{schema:profile::MANIFEST_SCHEMA,save_format:profile::current_profile().save_format,
+    profile::Manifest{schema:profile::MANIFEST_SCHEMA,directories:Default::default(),save_format:profile::current_profile().save_format,
         registry_id:Catalog::new(Profile::Preview26_3).registry_id().into_owned(),gameplay_version:"26.3".into(),snapshot_id:id.into()}
 }
 #[cfg(test)]

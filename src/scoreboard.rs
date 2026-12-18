@@ -254,7 +254,11 @@ impl Scoreboard {
 
     /// Читает табло мира (или пустое, если файла нет).
     pub fn open(world: &Path) -> Self {
-        let file = world.join("data").join("scoreboard.dat");
+        Self::open_data(&world.join("data"))
+    }
+
+    pub fn open_data(data: &Path) -> Self {
+        let file = data.join("scoreboard.dat");
         let mut board = Self::new();
 
         if let Ok(text) = std::fs::read_to_string(&file) {

@@ -1,13 +1,14 @@
-// Плагины WebAssembly.
+// Плагины WebAssembly и экспериментальный перевод серверных JAR.
 //
 // Плагин — модуль-компонент wasm, написанный под API `mcsa:api`
 // (wit/mcsa-api.wit; по-Java — пакет `ru.sheriffanya.mcsa.api`). Сервер
 // исполняет их встроенным wasmtime: никакой JVM, всё на Rust.
 //
-// Две папки рядом с сервером:
+// Папки рядом с сервером:
 //
 //   plugins/<имя>/{plugin.toml, <имя>.wasm}   — обычные плагины, песочница
 //   modules/<имя>/{plugin.toml, <имя>.wasm}   — доверенные модули, шире права
+//   plugins/*.jar, mods/*.jar                  — подмножества Bukkit и Fabric
 //
 // Загрузка, выгрузка и перезагрузка — на ходу: `/plugman list|load|unload|
 // reload|info`. Упавший плагин выгружается с записью в лог, сервер идёт
@@ -44,17 +45,53 @@ mod attributes;
 #[cfg(feature = "plugins")]
 mod host;
 #[cfg(feature = "plugins")]
+pub(crate) use host::{inside_plugin, jar::check_jars};
+#[cfg(feature = "plugins")]
 mod priority;
 #[cfg(feature = "plugins")]
 pub(crate) mod race_menu;
 #[cfg(feature = "plugins")]
-pub(crate) use enabled::{client_races, race_generation};
+pub(crate) use enabled::{AfterBreak, client_races, command_generation, race_generation};
+#[cfg(not(feature = "plugins"))]
+pub(crate) use disabled::AfterBreak;
+#[cfg(not(feature = "plugins"))]
+pub(crate) fn command_generation() -> usize { 0 }
 #[cfg(feature = "plugins")]
 mod manifest;
 #[cfg(feature = "plugins")]
 mod plugman;
 #[cfg(all(feature = "plugins", test))]
 mod tests;
+
+// В старом ops.json уровень может быть вне 0–4. При прямом приведении
+// отрицательное число превращалось в права оператора у обработчиков JAR.
+#[cfg(feature = "plugins")]
+fn bounded_level(level: i32) -> u8 {
+    level.clamp(0, crate::ops::HIGHEST_LEVEL) as u8
+}
+
+#[cfg(feature = "plugins")]
+fn player_level(shared: &Shared, uuid: &[u8; 16]) -> u8 {
+    bounded_level(shared.ops.lock().expect("операторы").level_of(uuid))
+}
+
+#[cfg(feature = "plugins")]
+fn command_answer(success: bool, message: String) -> Answer {
+    let mut answer = Answer::saying(message);
+    if !success { answer.result = None; }
+    answer
+}
+
+#[cfg(feature = "plugins")]
+fn command_replies(success: bool, messages: Vec<String>) -> Answer {
+    let mut answer = command_answer(success, messages.join("\n"));
+    // У строки NBT два байта длины. Даже допустимые по отдельности ответы
+    // JAR могут не поместиться в одну строку. Сохраняем границы sendMessage.
+    if messages.len() > 1 {
+        answer.rich = messages.iter().map(|s| crate::network::nbt::text_component(s)).collect();
+    }
+    answer
+}
 
 /// Игрок в момент события — копия нужного, без ссылок в состояние сервера.
 #[cfg_attr(not(feature = "plugins"), allow(dead_code))] // без плагинов её никто не читает
@@ -119,7 +156,14 @@ mod enabled {
         }
 
         fn publish(&self) {
+            TICK_LISTENERS.store(self.host.as_ref().is_some_and(|host| host.tick_listeners), Ordering::Release);
             ACTIVE.store(self.host.as_ref().is_some_and(|host| !host.is_empty()), Ordering::Relaxed);
+            // Публикуем номер после ACTIVE и всех изменений за один вызов.
+            // Во время reload клиенты не увидят временно пустое дерево.
+            let commands = self.host.as_ref().map_or(0, |host| tree_generation(host.command_generation));
+            if commands != COMMAND_GENERATION.load(Ordering::Relaxed) {
+                COMMAND_GENERATION.store(commands, Ordering::Release);
+            }
             let generation = self.host.as_ref().map_or(0, |host| host.race_generation);
             if generation != RACE_GENERATION.load(Ordering::Relaxed) {
                 RACE_GENERATION.store(generation, Ordering::Release);
@@ -132,6 +176,21 @@ mod enabled {
     /// Очередь работ потоку плагинов.
     static JOBS: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
     static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static TICK_LISTENERS: AtomicBool = AtomicBool::new(false);
+    // Компонент WASM может добавить команду и после enable. Публикуем
+    // изменение вместе с остальными итогами вызова. Смена набора команд
+    // сама по себе не означает смены подписчиков на события.
+    thread_local! {
+        static REGISTRATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    pub(super) fn command_registered() {
+        REGISTRATIONS.with(|n| n.set(n.get().wrapping_add(1)));
+    }
+    pub(super) fn tree_generation(lifecycle: usize) -> usize {
+        REGISTRATIONS.with(|n| lifecycle.wrapping_add(n.get()))
+    }
+    static COMMAND_GENERATION: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) fn command_generation() -> usize { COMMAND_GENERATION.load(Ordering::Acquire) }
     static RACE_GENERATION: AtomicUsize = AtomicUsize::new(0);
     pub(crate) fn race_generation() -> usize { RACE_GENERATION.load(Ordering::Acquire) }
     static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -183,29 +242,46 @@ mod enabled {
         }
     }
 
-    /// Запуск: папки, поток плагинов, хозяин (если есть что грузить),
-    /// загрузка всего, что лежит на диске.
-    pub fn start(shared: Arc<Shared>) {
-        start_in(shared, PathBuf::from("."));
+    pub struct Prepared {
+        jobs: mpsc::Sender<Job>,
+        worlds: mpsc::SyncSender<Arc<Shared>>,
+        jars: host::Startup,
     }
 
-    /// То же, но папки `plugins/` и `modules/` — внутри `root`.
+    pub fn prepare_start(jars: bool) -> Option<Prepared> {
+        prepare_in(PathBuf::from("."), jars)
+    }
+
+    #[cfg(test)]
     pub fn start_in(shared: Arc<Shared>, root: PathBuf) {
+        let prepared = prepare_in(root, shared.settings.jar_runtime);
+        start(shared, prepared);
+    }
+
+    // Поток один и тот же до и после открытия мира. Если открытие не
+    // удалось, вместе с Prepared закроется канал и поток сам завершится.
+    fn prepare_in(root: PathBuf, jars: bool) -> Option<Prepared> {
         STOPPING.store(false, Ordering::Relaxed);
-        for dir in [host::PLUGINS_DIR, host::MODULES_DIR] {
+        let mut dirs = vec![host::PLUGINS_DIR, host::MODULES_DIR];
+        if jars { dirs.push(host::MODS_DIR); }
+        for dir in dirs {
             if let Err(error) = std::fs::create_dir_all(root.join(dir)) {
                 log_warn!("Плагины: не создать папку {}: {}", dir, error);
             }
         }
 
         let (jobs, queue) = mpsc::channel::<Job>();
-        let mut slot = Slot { shared, root, host: None };
+        let (ready, prepared) = mpsc::sync_channel(1);
+        let (worlds, opened) = mpsc::sync_channel(1);
 
         // Стек побольше обычного: компилятор wasm рекурсивен.
         let started = std::thread::Builder::new().name("plugins".into()).stack_size(16 << 20).spawn(move || {
             // Не на ядре такта: такт ждёт ответа и сидит на своём.
             crate::tick::keep_off_tick_core();
 
+            if ready.send(host::Startup::prepare(&root, jars)).is_err() { return; }
+            let Ok(shared) = opened.recv() else { return };
+            let mut slot = Slot { shared, root, host: None };
             for job in queue {
                 job(&mut slot);
             }
@@ -213,23 +289,37 @@ mod enabled {
 
         if let Err(error) = started {
             log_warn!("Плагины не запущены: нет потока ({})", error);
-            return;
+            return None;
         }
 
-        JOBS.set(jobs).ok();
+        match prepared.recv() {
+            Ok(jars) => Some(Prepared { jobs, worlds, jars }),
+            Err(_) => {
+                log_error!("Плагины не запущены: не удалось подготовить моды");
+                None
+            }
+        }
+    }
 
-        let report = call(Vec::new(), |slot| {
-            let found = host::available_in(&slot.root).len();
+    pub fn start(shared: Arc<Shared>, prepared: Option<Prepared>) {
+        let Some(Prepared { jobs, worlds, jars }) = prepared else { return };
+        if worlds.send(shared).is_err() || JOBS.set(jobs).is_err() {
+            log_error!("Не удалось подключить поток плагинов");
+            return;
+        }
+        let report = call(Vec::new(), move |slot| {
+            let found = host::available_in(&slot.root).len() + jars.found;
 
             if found == 0 {
-                return Some(vec![Ok(format!("папки {}/ и {}/ пусты", host::PLUGINS_DIR, host::MODULES_DIR))]);
+                let folders = if slot.shared.settings.jar_runtime { "plugins/, modules/ и mods/" } else { "plugins/ и modules/" };
+                return Some(vec![Ok(format!("папки {folders} пусты"))]);
             }
 
             Some(match slot.host() {
                 Ok(host) => {
                     let mut lines = vec![Ok(format!("найдено {found}"))];
 
-                    lines.extend(host.load_all());
+                    lines.extend(host.load_prepared(jars));
                     lines
                 }
                 Err(error) => vec![Err(error)],
@@ -246,25 +336,41 @@ mod enabled {
         }
     }
 
-    /// Остановка сервера: всех выгрузить, чтобы плагины сохранились.
-    pub fn shutdown() {
-        STOPPING.store(true, Ordering::Relaxed);
-        call((), |slot| {
-            if let Some(host) = slot.host.as_mut()
-                && !host.is_empty()
-            {
-                log_info!("Остановка плагинов");
-                host.unload_all();
-            }
+    pub fn begin_stopping() {
+        STOPPING.store(true, Ordering::Release);
+        with_host((), Host::begin_stopping);
+    }
 
+    pub fn before_save() {
+        with_host((), |host| {
+            log_info!("Остановка плагинов");
+            host.before_save();
+        });
+    }
+
+    /// Финальные события идут после сохранения, даже если на этот момент
+    /// у расширений уже нет доступных команд и активных обработчиков.
+    pub fn shutdown() {
+        STOPPING.store(true, Ordering::Release);
+        call((), |slot| {
+            if let Some(host) = slot.host.as_mut() { host.unload_all(); }
             Some(())
         });
     }
 
     /// Вызов хозяина для `/plugman`: плагинов может ещё не быть, а хозяин —
     /// не заведён (заводится здесь). None — плагины не запущены.
-    pub(super) fn with_host_always<R: Send + 'static>(call_host: impl FnOnce(&mut Host) -> R + Send + 'static) -> Option<Result<R, String>> {
-        call(None, |slot| Some(Some(slot.host().map(call_host))))
+    pub(super) fn with_host_always<R: Send + 'static>(manager: super::plugman::Manager,
+        call_host: impl FnOnce(&mut Host) -> R + Send + 'static) -> Option<Result<R, String>> {
+        call(None, move |slot| {
+            if stopping() {
+                return Some(Some(Err("Сервер останавливается".into())));
+            }
+            if !manager.allowed(&slot.shared) {
+                return Some(Some(Err("На это у тебя нет прав".into())));
+            }
+            Some(Some(slot.host().map(call_host)))
+        })
     }
 
     /// Вызов хозяина по событию: только если плагины есть.
@@ -280,8 +386,22 @@ mod enabled {
         with_host(None, move |host| host.client_races(uuid, name, request))
     }
 
+    // У сервера без подписчиков на границы такта нет лишних ожиданий
+    // потока плагинов. Обычные задачи по-прежнему идут после пакетов.
+    pub fn tick_start(now: u64) {
+        if TICK_LISTENERS.load(Ordering::Acquire) && !stopping() {
+            with_host((), move |host| host.tick_jars(now, mcsa_jar::TickPart::Start));
+        }
+    }
+
+    pub fn tick_end(now: u64) {
+        if TICK_LISTENERS.load(Ordering::Acquire) && !stopping() {
+            with_host((), move |host| host.tick_jars(now, mcsa_jar::TickPart::End));
+        }
+    }
+
     pub fn tick(now: u64) {
-        if active() {
+        if active() && !stopping() {
             call((), move |slot| {
                 slot.host.as_mut().map(|host| host.tick(now))
             });
@@ -314,11 +434,38 @@ mod enabled {
         with_host(ChatOutcome::Pass, move |host| host.chat(&who, &message))
     }
 
-    pub fn block_break(who: &PlayerView, at: (i32, i32, i32), block: &str) -> Verdict {
+    /// Снимок для AFTER создаётся только при наличии подписчика. Отдельный
+    /// вызов после изменения мира не даёт выдать разрешение за успех.
+    pub struct AfterBreak {
+        who: PlayerView,
+        pos: wit::BlockPos,
+        original: String,
+        listeners: Vec<mcsa_jar::FabricMod>,
+    }
+
+    impl AfterBreak {
+        pub(crate) fn fire(self) {
+            with_host((), move |host| {
+                // Перезагрузка другого плагина не отменяет событие. Новый
+                // экземпляр с тем же именем не видел начало этого действия.
+                host.after_break(&self.who, &self.pos, &self.original, &self.listeners);
+            });
+        }
+    }
+
+    pub fn block_break(who: &PlayerView, at: (i32, i32, i32), block: &str) -> (Verdict, Option<AfterBreak>) {
         let pos = wit::BlockPos { dimension: super::api::dimension_to_wit(who.dimension), x: at.0, y: at.1, z: at.2 };
         let (who, block) = (who.clone(), block.to_string());
 
-        with_host(Verdict::Allow, move |host| host.block_break(&who, &pos, &block))
+        with_host((Verdict::Allow, None), move |host| {
+            let verdict = host.block_break(&who, &pos, &block);
+            if verdict != Verdict::Allow { return (verdict, None); }
+            let listeners = host.after_break_listeners();
+            let after = (!listeners.is_empty()).then_some(AfterBreak {
+                who, pos, original: block, listeners,
+            });
+            (verdict, after)
+        })
     }
 
     pub fn block_place(who: &PlayerView, at: (i32, i32, i32), block: &str) -> Verdict {
@@ -415,82 +562,63 @@ mod enabled {
         with_host((), move |host| host.death_legacy(&who, keep_inventory));
     }
 
-    pub fn command_names(shared: &Shared, uuid: &[u8;16]) -> Vec<String> {
-        let level = shared.ops.lock().expect("операторы").level_of(uuid) as u8;
-        with_host(Vec::new(), move |host| host.command_names(level))
+    pub fn command_names(_shared: &Shared, uuid: &[u8;16]) -> Vec<String> {
+        let uuid = *uuid;
+        with_host(Vec::new(), move |host| host.command_names(&uuid))
     }
 
     pub fn tab_complete(shared: &Shared, uuid: &[u8;16], line: &str) -> Option<Vec<String>> {
         if crate::auth::sensitive_command(line) || line.len() > 8192 { return None; }
         let mut words = line.split(' ');
-        let name = words.next()?.to_ascii_lowercase();
+        let label = words.next()?.to_owned();
         let args: Vec<String> = words.map(str::to_string).collect();
         let caller = {
             let players = shared.players.lock().expect("игроки");
             let member = players.members().iter().find(|member| &member.uuid == uuid)?;
             wit::Sender { kind: wit::SenderKind::Player, uuid: Some(crate::network::login::format_uuid(uuid)), name: member.name.clone() }
         };
-        let level = shared.ops.lock().expect("операторы").level_of(uuid) as u8;
-        with_host(None, move |host| host.complete(caller, level, &name, args))
+        with_host(None, move |host| host.complete(caller, &label, args))
     }
 
     /// `/plugman` и команды плагинов: вызывается в начале `commands::run`.
     /// None — это не наша команда.
-    pub fn run_command(command: &str, source: &Source, shared: &Shared) -> Option<Answer> {
+    pub fn run_command(command: &str, source: &Source, authority: &Source, shared: &Shared) -> Option<Answer> {
         let mut words = command.split_whitespace();
         let first = words.next()?;
 
         if first.eq_ignore_ascii_case("plugman") {
             let args: Vec<String> = words.map(str::to_string).collect();
 
-            return Some(super::plugman::run(&args, source, shared));
+            return Some(super::plugman::run(&args, authority, shared));
         }
 
         if !active() {
             return None;
         }
 
-        let name = first.to_ascii_lowercase();
+        let label = first.to_owned();
         let args: Vec<String> = words.map(str::to_string).collect();
 
-        let level = match source {
-            Source::Console => crate::ops::HIGHEST_LEVEL,
-            // Командный блок — уровень 2 (commands.rs).
-            Source::Block { .. } => 2,
-            Source::Player { uuid, .. } => shared.ops.lock().expect("права захвачены другим потоком").level_of(uuid),
-        };
-
-        let sender = match source {
+        let sender = |who: &Source| match who {
             Source::Player { uuid, name } => wit::Sender { kind: wit::SenderKind::Player, uuid: Some(crate::network::login::format_uuid(uuid)), name: name.clone() },
             Source::Console => wit::Sender { kind: wit::SenderKind::Console, uuid: None, name: "Console".to_string() },
             Source::Block { name, .. } => wit::Sender { kind: wit::SenderKind::CommandBlock, uuid: None, name: name.clone() },
         };
 
-        // (ответ, успех)
-        let (message, success) = with_host(None, move |host| {
-            let needed = host.command_level(&name)?;
-
-            if level < needed {
-                return Some(("На это у тебя нет прав".to_string(), true));
-            }
-
-            let (success, message) = host.run_command(sender, &name, &args)?;
-
-            Some((message, success))
-        })?;
-
-        let mut answer = Answer::saying(message);
-
-        if !success {
-            answer.result = None;
+        // Обработчик видит выбранного исполнителя, а разрешения хозяин
+        // проверяет у исходного отправителя после ожидания в очереди.
+        let actor = sender(source);
+        let original = sender(authority);
+        let (success, messages) = with_host(None, move |host| host.run_command_as(actor, &original, &label, &args))?;
+        if matches!(authority, Source::Block { .. }) {
+            crate::commands::note_result(i32::from(success));
         }
-
-        Some(answer)
+        Some(command_replies(success, messages))
     }
 }
 
 #[cfg(feature = "plugins")]
-pub use enabled::{world_init, generated_loot, populate, entity_death, native_event, block_drop, ground_item, furnace_event, trade_event, food_level, prepare_enchant, enchant_event, prepare_anvil, prepare_craft, entity_interact, damage_from, drag_event, stopping, item_event, respawn, player_move, interact, inventory_event, command_names, tab_complete, active, block_break, block_place, chat, death, player_changed_world, player_command, player_join, player_quit, run_command, shutdown, start, tick};
+pub use enabled::{world_init, generated_loot, populate, entity_death, native_event, block_drop, ground_item, furnace_event, trade_event, food_level, prepare_enchant, enchant_event, prepare_anvil, prepare_craft, entity_interact, damage_from, drag_event, stopping, item_event, respawn, player_move, interact, inventory_event, command_names, tab_complete, active, block_break, block_place, chat, death, player_changed_world, player_command, player_join, player_quit, run_command, begin_stopping, before_save, shutdown, prepare_start, start, tick, tick_start, tick_end};
 
 #[cfg(feature = "plugins")]
 impl PlayerView {
@@ -524,12 +652,17 @@ mod disabled {
         false
     }
 
-    pub fn start(_shared: Arc<Shared>) {}
+    pub fn prepare_start(_jars: bool) -> Option<()> { None }
+    pub fn start(_shared: Arc<Shared>, _prepared: Option<()>) {}
 
+    pub fn begin_stopping() {}
+    pub fn before_save() {}
     pub fn shutdown() {}
     pub fn stopping() -> bool {false}
 
     pub fn tick(_now: u64) {}
+    pub fn tick_start(_now: u64) {}
+    pub fn tick_end(_now: u64) {}
 
     pub fn player_join(_shared: &Shared, _name: &str) {}
 
@@ -539,8 +672,13 @@ mod disabled {
         ChatOutcome::Pass
     }
 
-    pub fn block_break(_who: &PlayerView, _at: (i32, i32, i32), _block: &str) -> Verdict {
-        Verdict::Allow
+    pub struct AfterBreak;
+    impl AfterBreak {
+        pub(crate) fn fire(self) {}
+    }
+
+    pub fn block_break(_who: &PlayerView, _at: (i32, i32, i32), _block: &str) -> (Verdict, Option<AfterBreak>) {
+        (Verdict::Allow, None)
     }
 
     pub fn block_place(_who: &PlayerView, _at: (i32, i32, i32), _block: &str) -> Verdict {
@@ -583,13 +721,13 @@ mod disabled {
 
     pub fn tab_complete(_shared: &Shared, _uuid: &[u8;16], _line: &str) -> Option<Vec<String>> { None }
 
-    pub fn run_command(_command: &str, _source: &Source, _shared: &Shared) -> Option<Answer> {
+    pub fn run_command(_command: &str, _source: &Source, _authority: &Source, _shared: &Shared) -> Option<Answer> {
         None
     }
 }
 
 #[cfg(not(feature = "plugins"))]
-pub use disabled::{world_init, generated_loot, populate, entity_death, native_event, block_drop, ground_item, furnace_event, trade_event, food_level, prepare_enchant, enchant_event, prepare_anvil, prepare_craft, entity_interact, damage_from, drag_event, stopping, item_event, respawn, player_move, interact, inventory_event, command_names, tab_complete, active, block_break, block_place, chat, death, player_changed_world, player_command, player_join, player_quit, run_command, shutdown, start, tick};
+pub use disabled::{world_init, generated_loot, populate, entity_death, native_event, block_drop, ground_item, furnace_event, trade_event, food_level, prepare_enchant, enchant_event, prepare_anvil, prepare_craft, entity_interact, damage_from, drag_event, stopping, item_event, respawn, player_move, interact, inventory_event, command_names, tab_complete, active, block_break, block_place, chat, death, player_changed_world, player_command, player_join, player_quit, run_command, begin_stopping, before_save, shutdown, prepare_start, start, tick, tick_start, tick_end};
 
 #[cfg(not(feature = "plugins"))]
 impl PlayerView {
@@ -604,7 +742,7 @@ pub(crate) mod place_staged_worker {
     use super::*;
     pub(crate) fn start(shared: Arc<Shared>, root: std::path::PathBuf) { enabled::start_in(shared, root); }
     fn call<R: Send + 'static>(f: impl FnOnce(&mut host::Host) -> R + Send + 'static) -> R {
-        enabled::with_host_always(f).expect("worker отсутствует").expect("Host не готов")
+        enabled::with_host_always(plugman::Manager::Console, f).expect("worker отсутствует").expect("Host не готов")
     }
     pub(crate) fn count() -> usize { call(|host| host.loaded.len()) }
     pub(crate) fn load(name: String) { call(move |host| host.load(&name).unwrap()); }
@@ -617,4 +755,39 @@ pub(crate) mod place_staged_worker {
     pub(crate) fn mode() -> String { call(|host| host.block_place_mode().to_owned()) }
     pub(crate) fn trace() -> Vec<serde_json::Value> { call(|host| host.priority_test_trace().to_vec()) }
 
+}
+
+#[cfg(all(test, feature = "plugins"))]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn permission_levels_do_not_wrap_around() {
+        for (raw, expected) in [(i32::MIN, 0), (-1, 0), (0, 0), (2, 2), (4, 4), (256, 4), (i32::MAX, 4)] {
+            assert_eq!(bounded_level(raw), expected);
+        }
+    }
+
+    #[test]
+    fn command_result_uses_the_handler_status_even_for_empty_replies() {
+        for reply in ["", "Готово", "На это у тебя нет прав"] {
+            assert_eq!(command_answer(false, reply.into()).result, None);
+            assert_eq!(command_answer(true, reply.into()).result, Some(1));
+        }
+    }
+
+    #[test]
+    fn individual_replies_keep_the_end_of_a_long_answer() {
+        let messages: Vec<_> = (0..64).map(|i| format!("{i:02} {}", "x".repeat(4093))).collect();
+        let reply = command_replies(false, messages.clone());
+        assert_eq!(reply.result, None);
+        assert_eq!(reply.reply, messages.join("\n"));
+        assert_eq!(reply.rich.len(), messages.len());
+        for (component, message) in reply.rich.iter().zip(messages) {
+            assert_eq!(component, &crate::network::nbt::text_component(&message));
+            assert_eq!(&component[3..], message.as_bytes());
+        }
+        assert!(command_replies(true, vec!["OK".into()]).rich.is_empty());
+        assert!(command_replies(true, Vec::new()).reply.is_empty());
+    }
 }

@@ -151,7 +151,7 @@ pub(crate) fn level_needed(command: &str) -> i32 {
 }
 
 /// Хватает ли прав у того, кто вызвал команду. У консоли права полные.
-fn allowed(command: &str, source: &Source, shared: &Shared) -> bool {
+pub(crate) fn allowed(command: &str, source: &Source, shared: &Shared) -> bool {
     let needed = level_needed(command);
 
     if needed == 0 {
@@ -168,7 +168,7 @@ fn allowed(command: &str, source: &Source, shared: &Shared) -> bool {
                 .expect("права захвачены другим потоком")
                 .level_of(uuid);
 
-            level >= needed || source_mob(uuid, shared).is_some()
+            level >= needed
         }
     }
 }
@@ -216,48 +216,70 @@ pub(crate) fn stack_from_spec_for_catalog(catalog: crate::gameplay_catalog::Cata
 }
 
 pub fn run(command: &str, source: &Source, shared: &Shared) -> Answer {
-    run_inner(command, source, shared, false)
+    let answer = run_as(command, source, source, shared);
+    // После execute as ответ мог уже уйти игроку. Пустая строка при
+    // отказе не должна дать командному блоку положительный SuccessCount.
+    if matches!(source, Source::Block { .. }) && answer.result.is_none() {
+        note_result(0);
+    }
+    answer
+}
+
+/// execute as и execute on owner меняют исполнителя (@s), но оставляют
+/// права того, кто начал всю цепочку команд.
+pub(crate) fn run_as(command: &str, source: &Source, authority: &Source, shared: &Shared) -> Answer {
+    run_inner(command, source, authority, shared, false)
+}
+
+fn denied() -> Answer {
+    Answer { result: None, ..Answer::saying("На это у тебя нет прав".into()) }
 }
 
 /// Только реальные внешние dispatchers умеют завершать отложенное чтение.
-/// Рекурсивный execute/function вызывает обычный run и не наследует разрешение.
+/// Вложенный вызов через run_as не наследует возможность отложенного чтения.
 pub(crate) fn run_external(command: &str, source: &Source, shared: &Shared) -> Answer {
-    run_inner(command, source, shared, true)
+    run_inner(command, source, source, shared, true)
 }
 
-fn run_inner(command: &str, source: &Source, shared: &Shared, live_query: bool) -> Answer {
+fn run_inner(command: &str, source: &Source, authority: &Source, shared: &Shared, live_query: bool) -> Answer {
     if !shared.dimension_enabled(dimension_of(source, shared)) {
         return Answer::saying("Это измерение отключено".into());
     }
-    if let Some(answer) = crate::auth::command(command, source, shared) { return answer; }
+    // Вложенные execute, return и строки функции тоже проходят здесь.
+    // Доверенный модуль не должен получить доступ к учётным записям.
+    #[cfg(feature = "plugins")]
+    if crate::plugins::inside_plugin() && crate::auth::sensitive_command(command) {
+        return denied();
+    }
+    if let Some(answer) = crate::auth::command(command, authority, shared) { return answer; }
     // `/plugman` и команды плагинов (plugins/): раньше всего прочего, чтобы
     // права плагина проверял он сам, а не общая таблица уровней.
-    if let Some(answer) = crate::plugins::run_command(command, source, shared) {
+    if let Some(answer) = crate::plugins::run_command(command, source, authority, shared) {
         return answer;
     }
 
     // Команды commands_admin.rs разбирают строку сами и целиком, до сжатия
     // пробелов (в `tellraw` и `particle` в скобках важен каждый знак).
-    if let Some(answer) = crate::commands_admin::run(command, source, shared) {
+    if let Some(answer) = crate::commands_admin::run(command, source, authority, shared) {
         return answer;
     }
 
     let mut parts = command_arguments(command);
     let name = parts.next().unwrap_or("");
 
-    if !allowed(name, source, shared) {
+    if !allowed(name, authority, shared) {
         // Новый read-only путь не должен сообщать execute store об успехе отказа.
         if name == "data" && command_arguments(command).nth(1) == Some("get") {
             return crate::commands_world::fail("commands.generic.permission", &[]);
         }
-        return Answer::saying("На это у тебя нет прав".to_string());
+        return denied();
     }
 
     if name == "random" {
         let arguments: Vec<_> = command.split_whitespace().collect();
         if (arguments.get(1) == Some(&"reset") || arguments.len() > 3)
-            && !allowed("execute", source, shared) {
-            return Answer::saying("На это у тебя нет прав".to_string());
+            && !allowed("execute", authority, shared) {
+            return denied();
         }
     }
 
@@ -569,7 +591,7 @@ fn run_inner(command: &str, source: &Source, shared: &Shared, live_query: bool) 
         }
         "summon" => summon(parts.collect::<Vec<&str>>().as_slice(), source, shared),
         "data" => data_command(parts.collect::<Vec<&str>>().as_slice(), source, shared, live_query),
-        "tnt" => custom_tnt(parts.collect::<Vec<&str>>().as_slice(), source, shared),
+        "tnt" => custom_tnt(parts.collect::<Vec<&str>>().as_slice(), source, authority, shared),
         "kill" => kill(parts.collect::<Vec<&str>>().as_slice(), source, shared),
         "damage" => damage(parts.collect::<Vec<&str>>().as_slice(), source, shared),
         "difficulty" => difficulty(parts.collect::<Vec<&str>>().as_slice(), shared),
@@ -578,7 +600,7 @@ fn run_inner(command: &str, source: &Source, shared: &Shared, live_query: bool) 
         "experience" | "xp" => experience(parts.collect::<Vec<&str>>().as_slice(), source, shared),
         "recipe" => recipe(parts.collect::<Vec<&str>>().as_slice(), source, shared),
         "gamerule" => gamerule(parts.collect::<Vec<&str>>().as_slice(), shared),
-        "scoreboard" | "team" | "tag" | "bossbar" | "trigger" | "teammsg" | "tm" | "function" | "schedule" | "datapack" | "return" => crate::commands_score::run(command, source, shared),
+        "scoreboard" | "team" | "tag" | "bossbar" | "trigger" | "teammsg" | "tm" | "function" | "schedule" | "datapack" | "return" => crate::commands_score::run(command, source, authority, shared),
 
         // Команды мира и сущностей (commands_world.rs).
         "worldborder" | "tick" | "clone" | "attribute" | "enchant" | "locate" | "forceload" | "spreadplayers" | "random" | "ride"
@@ -603,8 +625,8 @@ fn run_inner(command: &str, source: &Source, shared: &Shared, live_query: bool) 
                     if !shared.dimension_enabled(dimension) {
                         return Answer::saying("Это измерение отключено".into());
                     }
-                    if !allowed(subcommand, source, shared) {
-                        return Answer::saying("На это у тебя нет прав".into());
+                    if !allowed(subcommand, authority, shared) {
+                        return denied();
                     }
                     let origin = || {
                         let scale = dimension_of(source, shared).scale() / dimension.scale();
@@ -627,7 +649,7 @@ fn run_inner(command: &str, source: &Source, shared: &Shared, live_query: bool) 
                     }
                 }
                 // Остальное (as, if/unless, store, run) — commands_score.rs.
-                _ => crate::commands_score::run(command, source, shared),
+                _ => crate::commands_score::run(command, source, authority, shared),
             }
         }
         "help" => {
@@ -635,7 +657,7 @@ fn run_inner(command: &str, source: &Source, shared: &Shared, live_query: bool) 
             // недоступное — только путать.
             let mut names = vec!["help", "list", "say <текст>"];
 
-            if allowed("gamemode", source, shared) {
+            if allowed("gamemode", authority, shared) {
                 names.extend([
                     "gamemode <режим> [игрок]",
                     "tp <куда>",
@@ -650,17 +672,17 @@ fn run_inner(command: &str, source: &Source, shared: &Shared, live_query: bool) 
                 ]);
             }
 
-            if crate::permissions::allowed_for(shared, source, crate::custom_tnt::GIVE_NODE) {
+            if crate::permissions::allowed_for(shared, authority, crate::custom_tnt::GIVE_NODE) {
                 names.extend(["tnt give <игрок> <вид> [сколько]", "tnt list"]);
             }
 
-            if matches!(source, Source::Console) {
+            if matches!(authority, Source::Console) {
                 names.push("stop");
             }
 
             Answer::saying(format!("Команды: {}", names.join(", ")))
         }
-        "stop" => match source {
+        "stop" => match authority {
             Source::Console => Answer {
                 reply: "Останавливаю сервер".to_string(),
                 effect: Effect::Stop,
@@ -678,11 +700,11 @@ fn run_inner(command: &str, source: &Source, shared: &Shared, live_query: bool) 
 
 /// `tnt give <игрок> <вид> [сколько]` и `tnt list` — особый динамит
 /// (custom_tnt.rs). Только тем, кому позволено (узел `GIVE_NODE`).
-fn custom_tnt(parts: &[&str], source: &Source, shared: &Shared) -> Answer {
+fn custom_tnt(parts: &[&str], source: &Source, authority: &Source, shared: &Shared) -> Answer {
     use crate::custom_tnt::{self, KINDS};
 
-    if !crate::permissions::allowed_for(shared, source, custom_tnt::GIVE_NODE) {
-        return Answer::saying("На это у тебя нет прав".to_string());
+    if !crate::permissions::allowed_for(shared, authority, custom_tnt::GIVE_NODE) {
+        return denied();
     }
 
     let kinds = custom_tnt::names().collect::<Vec<&str>>().join(", ");
@@ -4094,6 +4116,78 @@ mod tests {
         assert!(run("tnt give Второй safe 0", &op, &shared).reply.contains("больше нуля"));
         assert!(run("tnt list", &op, &shared).reply.contains("nuke"));
         assert!(run("tnt list", &Source::Console, &shared).reply.contains("cluster"));
+    }
+
+    #[test]
+    fn execute_as_keeps_original_authority_across_nested_commands() {
+        let shared = server();
+        let player = Source::Player { uuid: [1; 16], name: "Первый".into() };
+        shared.ops.lock().unwrap().give(&[1; 16], "Первый", 2);
+        let block = Source::Block { x: 0, y: 1, z: 0, dimension: Default::default(), name: "@".into() };
+
+        for caller in [&player, &block] {
+            // Второй — оператор высшего уровня. Его права не передаются вызывающему.
+            let nested = |line: &str| run(&format!("execute as Второй run {line}"), caller, &shared);
+            assert!(nested("list").result.is_some());
+            assert_eq!(nested("return run execute as @s run deop Второй").result, None);
+            assert_eq!(shared.ops.lock().unwrap().level_of(&[2; 16]), crate::ops::HIGHEST_LEVEL);
+            take_result();
+            assert_eq!(nested("banlist").result, None);
+            if matches!(caller, Source::Block { .. }) {
+                assert_eq!(take_result(), Some(0));
+            }
+            assert_eq!(nested("tnt list").result, None);
+            #[cfg(feature = "plugins")]
+            assert!(nested("plugman list").reply.contains("нет прав"));
+        }
+    }
+
+    #[test]
+    fn execute_as_mob_does_not_grant_extra_rights() {
+        let shared = server();
+        let caller = Source::Player { uuid: [1; 16], name: "Первый".into() };
+        shared.ops.lock().unwrap().give(&[1; 16], "Первый", 2);
+        run("summon cow 1 64 2 {NoAI:1b}", &Source::Console, &shared);
+        let prefix = "execute as @e[type=cow,limit=1] run";
+        assert!(run(&format!("{prefix} tnt list"), &Source::Console, &shared).reply.contains("nuke"));
+        assert_eq!(run(&format!("{prefix} deop Второй"), &caller, &shared).result, None);
+        assert_eq!(shared.ops.lock().unwrap().level_of(&[2; 16]), crate::ops::HIGHEST_LEVEL);
+    }
+
+    #[test]
+    fn function_lines_and_return_run_keep_original_authority() {
+        let shared = server();
+        let root = own_ops_file().with_extension("functions");
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("datapacks/test/data/test/function");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("check.mcfunction"), "tnt give @s mega 3\nreturn run tnt list\n").unwrap();
+        *shared.functions.lock().unwrap() = crate::functions::Functions::new(&root);
+
+        shared.ops.lock().unwrap().give(&[1; 16], "Первый", 2);
+        let caller = Source::Player { uuid: [1; 16], name: "Первый".into() };
+        let denied = run("execute as Второй run function test:check", &caller, &shared);
+        let allowed = run("execute as Первый run function test:check", &Source::Console, &shared);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(denied.result, None);
+        assert!(orders_for(&shared, 2).is_empty());
+        assert_eq!(allowed.result, Some(1));
+        assert!(matches!(orders_for(&shared, 1).first(), Some(Order::Give { stack }) if stack.count == 3));
+    }
+
+    #[test]
+    fn execute_as_uses_selected_player_for_self_and_original_rights_for_give() {
+        let shared = server();
+        shared.ops.lock().unwrap().take_away(None, "Второй");
+        let player = Source::Player { uuid: [1; 16], name: "Первый".into() };
+
+        for caller in [&player, &Source::Console] {
+            let answer = run("execute as Второй run return run execute as @s run tnt give @s mega 3", caller, &shared);
+            assert!(answer.reply.contains("Мега-ТНТ"), "{}", answer.reply);
+            assert!(matches!(orders_for(&shared, 2).first(), Some(Order::Give { stack }) if stack.count == 3));
+            assert!(orders_for(&shared, 1).is_empty());
+        }
     }
 
     /// Без прав команды, меняющие мир, не работают, а безобидные — работают.

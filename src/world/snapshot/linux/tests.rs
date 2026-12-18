@@ -351,6 +351,7 @@ fn storage_upgrade_failures_retain_partial_or_verified_backup_without_replacing_
         let mut guard = fixture.guard();
         let current = profile::current_profile();
         let old = profile::Manifest { schema: profile::MANIFEST_SCHEMA,
+            directories: Default::default(),
             save_format: profile::SaveFormat { region_layout: 1, playerdata_layout: 10 },
             registry_id: current.registry_id, gameplay_version: current.gameplay_version, snapshot_id: ID.into() };
         let old_bytes = serde_json::to_vec_pretty(&old).unwrap();
@@ -384,6 +385,7 @@ fn storage_manifest_publication_keeps_dimension_locks_and_rejects_temp_collision
     let mut guard = fixture.guard();
     let current = profile::current_profile();
     let old = profile::Manifest { schema: profile::MANIFEST_SCHEMA,
+        directories: Default::default(),
         save_format: profile::SaveFormat { region_layout: 1, playerdata_layout: 10 },
         registry_id: current.registry_id, gameplay_version: current.gameplay_version, snapshot_id: ID.into() };
     let old_bytes = serde_json::to_vec(&old).unwrap();

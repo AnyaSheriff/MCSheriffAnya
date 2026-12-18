@@ -1,0 +1,4 @@
+name: JarScheduled
+version: '1.0'
+main: probe.ScheduledPlugin
+api-version: '1.21'

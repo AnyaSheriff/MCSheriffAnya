@@ -1393,8 +1393,8 @@ pub struct World {
     parked: Vec<Scheduled>,
 
 
-    /// Файл, в котором мир лежит на диске.
-    path: PathBuf,
+    /// Расположение региона, состояния измерения, сущностей и метаданных.
+    storage: crate::layout::Storage,
 
     /// Сколько тактов мир уже прожил.
     ///
@@ -1678,7 +1678,7 @@ impl World {
 
     /// У мира в памяти нет каталога: проверки не должны писать в рабочий мир.
     pub(crate) fn storage_directory(&self) -> Option<&Path> {
-        (!self.path.as_os_str().is_empty()).then_some(self.path.as_path())
+        (!self.storage.entities.as_os_str().is_empty()).then_some(self.storage.entities.as_path())
     }
 
     /// Пустой мир без файла на диске — только для проверок.
@@ -1714,7 +1714,7 @@ impl World {
             chunks: HashMap::default(),
             events: Journal::new(),
             parked: Vec::new(),
-            path: PathBuf::new(),
+            storage: Default::default(),
             tick: 0,
             scheduled: BinaryHeap::new(),
             waiting: HashMap::new(),
@@ -1782,13 +1782,22 @@ impl World {
         directory: impl AsRef<Path>, wanted_seed: Option<i64>, wanted_kind: WorldKind,
         catalog: crate::gameplay_catalog::Catalog,
     ) -> io::Result<Self> {
-        let path = directory.as_ref().to_path_buf();
+        Self::open_files(crate::layout::Storage::legacy(directory.as_ref()), wanted_seed, wanted_kind, catalog)
+    }
 
-        fs::create_dir_all(path.join(REGIONS))?;
+    pub(crate) fn open_files(
+        storage: crate::layout::Storage, wanted_seed: Option<i64>, wanted_kind: WorldKind,
+        catalog: crate::gameplay_catalog::Catalog,
+    ) -> io::Result<Self> {
+        let path = &storage.terrain;
+        fs::create_dir_all(&storage.session)?;
 
         // Папку мира держит только один сервер: двое писали бы одни и те же
         // регионы вперемешку и испортили бы их.
-        let session = lock_session(&path)?;
+        let session = lock_session(&storage.session)?;
+        fs::create_dir_all(path.join(REGIONS))?;
+        fs::create_dir_all(&storage.entities)?;
+        fs::create_dir_all(&storage.data)?;
 
         // Мир прежнего образца лежал одним файлом. Читать его нечем, и
         // устройство мира с тех пор поменялось, поэтому просто откладываем
@@ -1816,8 +1825,8 @@ impl World {
 
         // Сколько мир уже прожил, который в нём час и что ждёт своего
         // такта — из файла мира. Нет файла — мир новый, время утреннее.
-        let mut level = load_level(&path)?;
-        read_ticks(&path.join(TICKS), &mut level);
+        let mut level = load_level(&storage.level, path)?;
+        read_ticks(&storage.data.join(TICKS), &mut level);
         let (tick, time_offset) = (level.age, level.time_offset);
 
         // Семя: у сложенного мира своё, записанное в level.dat, и менять его
@@ -1890,7 +1899,7 @@ impl World {
             chunks: HashMap::default(),
             events: Journal::new(),
             parked: Vec::new(),
-            path,
+            storage,
             tick,
             scheduled: BinaryHeap::new(),
             waiting: HashMap::new(),
@@ -1950,7 +1959,7 @@ impl World {
             *world.spawn.lock().expect("точка появления захвачена другим потоком") = Some(spawn);
         }
 
-        world.portals = read_portals(&world.path.join(PORTALS));
+        world.portals = read_portals(&world.storage.data.join(PORTALS));
 
         if !level.waiting.is_empty() {
             log_debug!("Мир: ждут своего такта мест — {}", level.waiting.len());
@@ -2038,7 +2047,7 @@ impl World {
     }
 
     fn save_with_flush(&mut self, everything: bool, flush: bool) {
-        if self.path.as_os_str().is_empty() {
+        if self.storage.terrain.as_os_str().is_empty() {
             self.dirty.clear();
             self.fresh.clear();
             return;
@@ -2046,7 +2055,7 @@ impl World {
 
         self.last_save = Some(Instant::now());
 
-        let directory = self.path.join(REGIONS);
+        let directory = self.storage.terrain.join(REGIONS);
 
         // Что писать: всё изменённое и часть сложенного заново.
         let limit = if everything { usize::MAX } else { FRESH_PER_SAVE };
@@ -3472,7 +3481,7 @@ impl World {
     pub fn source(&self) -> ChunkSource {
         ChunkSource {
             catalog: self.catalog,
-            path: self.path.clone(),
+            path: self.storage.terrain.clone(),
             generator: Arc::clone(&self.generator),
             epoch: self.unload_epoch,
         }
@@ -3680,7 +3689,7 @@ impl World {
             return false;
         }
 
-        match take_chunk(&self.path, &self.generator, self.catalog, chunk_x, chunk_z) {
+        match take_chunk(&self.storage.terrain, &self.generator, self.catalog, chunk_x, chunk_z) {
             Taken::Loaded { chunk, from_disk, wake } => {
                 self.insert_chunk(chunk_x, chunk_z, chunk, from_disk, &wake);
                 true
@@ -4252,8 +4261,7 @@ impl World {
             return;
         }
 
-        let path = self.path.clone();
-
+        let path = self.storage.level.clone();
         writer::write_file(LEVEL, move || write_level(&path, &text));
         self.level_written.set(Some((Instant::now(), print)));
     }
@@ -4315,8 +4323,7 @@ impl World {
             return;
         }
 
-        let path = self.path.clone();
-
+        let path = self.storage.data.clone();
         writer::write_file(TICKS, move || write_atomically(&path, TICKS, &text));
         self.ticks_written.set(print);
     }
@@ -4761,13 +4768,13 @@ impl World {
 
     fn save_portals(&self) {
         // Мир в памяти (тесты) на диск не пишет.
-        if self.path.as_os_str().is_empty() {
+        if self.storage.data.as_os_str().is_empty() {
             return;
         }
 
         let text: String = self.portals.iter().map(|(x, y, z)| format!("portal = {} {} {}\n", x, y, z)).collect();
 
-        if let Err(error) = write_atomically(&self.path, PORTALS, &text) {
+        if let Err(error) = write_atomically(&self.storage.data, PORTALS, &text) {
             log_error!("Не удалось записать {}: {}", PORTALS, error);
         }
     }
@@ -4955,13 +4962,17 @@ fn set_aside(directory: &Path, chunk_x: i32, chunk_z: i32, raw: &[u8]) -> io::Re
     let corrupt = directory.join("corrupt");
 
     fs::create_dir_all(&corrupt)?;
+    let meta = corrupt.symlink_metadata()?;
+    if !meta.is_dir() || startup::is_reparse_point(&meta) {
+        return Err(io::Error::other(format!("ожидалась обычная папка {}", corrupt.display())));
+    }
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
+        .map_or(0, |since| since.as_nanos());
     let copy = corrupt.join(format!("c.{}.{}.{}.bin", chunk_x, chunk_z, now));
 
-    let mut file = File::create(&copy)?;
+    let mut file = File::create_new(&copy)?;
 
     file.write_all(raw)?;
     file.sync_all()?;
@@ -5972,18 +5983,50 @@ const LEVEL_NEW: &str = "level.dat_new";
 /// Куда откладывается испорченный level.dat, если мир прочитан по копии.
 const LEVEL_CORRUPT: &str = "level.dat_corrupt";
 
+/// Проверяем сам открытый файл до изменения его размера. Неблокирующее
+/// открытие на Unix защищает также от зависания на именованном канале.
+fn open_world_write(path: &Path, read: bool) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(read).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    crate::layout::check_open_world_file(path, &file)?;
+    Ok(file)
+}
+
+fn write_pending(path: &Path, text: &str) -> io::Result<()> {
+    // Только для level.dat_new, ticks.dat_new и portals.dat_new. Не пишем
+    // в прежний файл даже после проверки числа ссылок. Если за время между
+    // удалением незавершённой записи и созданием появилась другая, отказываем.
+    let mut file = match File::create_new(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            crate::layout::check_world_file(path, &path.symlink_metadata()?, true)?;
+            fs::remove_file(path)?;
+            File::create_new(path)?
+        }
+        Err(e) => return Err(e),
+    };
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
 /// Записывает файл в папке мира целиком или никак: новое пишется рядом,
 /// сбрасывается на диск и встаёт на место прежнего.
 fn write_atomically(directory: &Path, name: &str, text: &str) -> io::Result<()> {
     let target = directory.join(name);
     let fresh = directory.join(format!("{}_new", name));
 
-    {
-        let mut file = File::create(&fresh)?;
-
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-    }
+    write_pending(&fresh, text)?;
 
     fs::rename(&fresh, &target)?;
     region::sync_directory(directory);
@@ -6002,12 +6045,7 @@ fn write_level(directory: &Path, text: &str) -> io::Result<()> {
     let target = directory.join(LEVEL);
     let fresh = directory.join(LEVEL_NEW);
 
-    {
-        let mut file = File::create(&fresh)?;
-
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-    }
+    write_pending(&fresh, text)?;
 
     if target.exists() {
         fs::rename(&target, directory.join(LEVEL_OLD))?;
@@ -6024,7 +6062,7 @@ fn write_level(directory: &Path, text: &str) -> io::Result<()> {
 /// Если не читается ни то ни другое, а регионы в папке мира есть — это
 /// ошибка, и сервер не должен стартовать: иначе мир получил бы новое
 /// случайное семя, и новые чанки не сошлись бы со старыми.
-fn load_level(directory: &Path) -> io::Result<Level> {
+fn load_level(directory: &Path, terrain: &Path) -> io::Result<Level> {
     let main = read_level(&directory.join(LEVEL));
 
     if let Ok(Some(level)) = main {
@@ -6054,7 +6092,7 @@ fn load_level(directory: &Path) -> io::Result<Level> {
         _ => None,
     };
 
-    if has_regions(&directory.join(REGIONS)) {
+    if has_regions(&terrain.join(REGIONS)) {
         return Err(io::Error::other(format!(
             "в {} есть регионы, но файл мира не читается ({}): ни {}, ни {}. \
              Сервер не запущен, чтобы не выдумать миру новое семя. Восстановите {} \
@@ -6093,12 +6131,7 @@ fn lock_session(directory: &Path) -> io::Result<File> {
     use std::os::unix::io::AsRawFd;
 
     let path = directory.join("session.lock");
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)?;
+    let mut file = open_world_write(&path, true)?;
 
     // SAFETY: дескриптор принадлежит открытому здесь файлу и жив, пока
     // жив `file`.
@@ -6132,12 +6165,7 @@ fn lock_session(directory: &Path) -> io::Result<File> {
 
 #[cfg(not(unix))]
 fn lock_session(directory: &Path) -> io::Result<File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join("session.lock"))
+    open_world_write(&directory.join("session.lock"), true)
 }
 
 impl Level {
@@ -7092,6 +7120,94 @@ mod safety_tests {
         world.set_time_of_day(13_000);
         world.save_if_needed();
         assert!(read_level(&path.join(LEVEL)).expect("читается").is_some_and(|level| level.time_offset != 0), "перевод часов не записан");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_added_after_preflight_do_not_truncate_other_files() {
+        use crate::layout::tests::Scratch;
+        use std::os::unix::fs::symlink;
+        let dir = Scratch::new();
+        let other = Scratch::new();
+        let target = other.0.join("keep");
+        fs::write(&target, b"preserve").unwrap();
+        for name in ["session.lock", LEVEL_NEW, "ticks.dat_new", "portals.dat_new"] {
+            let path = dir.0.join(name);
+            for hard in [false, true] {
+                if hard { fs::hard_link(&target, &path).unwrap(); }
+                else { symlink(&target, &path).unwrap(); }
+                let result = match name {
+                    "session.lock" => lock_session(&dir.0).map(drop),
+                    LEVEL_NEW => write_level(&dir.0, "new level"),
+                    "ticks.dat_new" => write_atomically(&dir.0, TICKS, "new ticks"),
+                    _ => write_atomically(&dir.0, PORTALS, "new portals"),
+                };
+                assert!(result.is_err(), "{name}");
+                assert_eq!(fs::read(&target).unwrap(), b"preserve");
+                fs::remove_file(&path).unwrap();
+            }
+        }
+        symlink(&other.0, dir.0.join("corrupt")).unwrap();
+        assert!(set_aside(&dir.0, 0, 0, b"damaged").is_err());
+        assert_eq!(fs::read_dir(&other.0).unwrap().count(), 1);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn hard_linked_pending_saves_leave_both_the_final_and_recovery_files_untouched() {
+        use crate::layout::tests::Scratch;
+        let dir = Scratch::new();
+        let other = Scratch::new();
+        let keep = other.0.join("keep");
+        fs::write(&keep, b"preserve").unwrap();
+        let old = dir.0.join(LEVEL_OLD);
+        fs::write(&old, b"backup").unwrap();
+        for name in [TICKS, PORTALS, LEVEL] {
+            let target = dir.0.join(name);
+            let fresh = dir.0.join(format!("{name}_new"));
+            fs::write(&target, b"previous").unwrap();
+            let save = || if name == LEVEL { write_level(&dir.0, "new") }
+                else { write_atomically(&dir.0, name, "new") };
+            for source in [&keep, &target] {
+                fs::hard_link(source, &fresh).unwrap();
+                assert!(save().is_err(), "{name}");
+                assert_eq!(fs::read(&keep).unwrap(), b"preserve");
+                assert_eq!(fs::read(&target).unwrap(), b"previous");
+                assert_eq!(fs::read(&old).unwrap(), b"backup");
+                assert_eq!(fs::read(&fresh).unwrap(), fs::read(source).unwrap());
+                fs::remove_file(&fresh).unwrap();
+            }
+            save().unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+            assert!(!fresh.exists());
+        }
+        assert_eq!(fs::read(old).unwrap(), b"previous");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_stale_pending_file_does_not_modify_its_open_handle() {
+        use std::io::Read;
+        let dir = crate::layout::tests::Scratch::new();
+        let fresh = dir.0.join("ticks.dat_new");
+        fs::write(&fresh, "partial").unwrap();
+        let mut previous = File::open(&fresh).unwrap();
+        write_atomically(&dir.0, TICKS, "new").unwrap();
+        let mut old = String::new();
+        previous.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "partial");
+        assert_eq!(fs::read(dir.0.join(TICKS)).unwrap(), b"new");
+    }
+
+    #[test]
+    fn saving_replaces_stale_regular_pending_files_without_trailing_bytes() {
+        let dir = crate::layout::tests::Scratch::new();
+        fs::write(dir.0.join(LEVEL_NEW), "previous partial save").unwrap();
+        fs::write(dir.0.join("ticks.dat_new"), "previous partial save").unwrap();
+        write_level(&dir.0, "ok").unwrap();
+        write_atomically(&dir.0, TICKS, "ok").unwrap();
+        assert_eq!(fs::read(dir.0.join(LEVEL)).unwrap(), b"ok");
+        assert_eq!(fs::read(dir.0.join(TICKS)).unwrap(), b"ok");
     }
 
     /// Испорченный level.dat не даёт миру новое семя: мир читается по

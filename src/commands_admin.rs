@@ -1072,7 +1072,26 @@ struct Allowed {
 const BANNED_PLAYERS: &str = "banned-players.json";
 const BANNED_IPS: &str = "banned-ips.json";
 const WHITELIST: &str = "whitelist.json";
-const PROPERTIES: &str = "config/server.properties";
+
+/// Как у чистого сервера, пустые списки доступны до первой команды.
+/// Существующие файлы даже не открываем для записи.
+pub(crate) fn prepare_lists(root: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    for name in [BANNED_PLAYERS, BANNED_IPS, WHITELIST, crate::ops::FILE, "usercache.json"] {
+        let path = root.join(name);
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => file.write_all(b"[]\n")?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let info = path.symlink_metadata()?;
+                if !info.is_file() || crate::world::startup::is_reparse_point(&info) {
+                    return Err(std::io::Error::other(format!("{name} должен быть обычным файлом")));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
 
 /// Причина по умолчанию — как у оригинала.
 const DEFAULT_REASON: &str = "Banned by an operator.";
@@ -1105,36 +1124,31 @@ fn write_list<T: serde::Serialize>(file: &str, list: &[T]) {
     }
 }
 
-/// Значение настройки из server.properties.
+/// Читаем ровно те же ключи, что и при запуске, включая пробелы вокруг '='.
 fn property(key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(PROPERTIES).ok()?;
-
-    text.lines().find_map(|line| line.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')).map(|value| value.trim().to_string()))
+    read_property(std::path::Path::new(crate::layout::properties()), key)
 }
 
-/// Записывает настройку в server.properties, остальное не трогая.
-fn set_property(key: &str, value: &str) {
-    let Ok(text) = std::fs::read_to_string(PROPERTIES) else {
-        return;
-    };
-    let mut done = false;
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|line| {
-            if line.strip_prefix(key).is_some_and(|rest| rest.starts_with('=')) {
-                done = true;
-                format!("{}={}", key, value)
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
+fn read_property(path: &std::path::Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    crate::config::server_properties::parse_properties(&text).remove(key)
+}
 
-    if !done {
-        lines.push(format!("{}={}", key, value));
-    }
+fn write_property(path: &std::path::Path, key: &str, value: &str) -> std::io::Result<()> {
+    let original = std::fs::read_to_string(path)?;
+    let updated = crate::config::server_properties::update_property(&original, key, value);
+    if updated == original { return Ok(()); }
+    crate::config::server_properties::replace_properties(path, &original, &updated)
+}
 
-    let _ = std::fs::write(PROPERTIES, lines.join("\n") + "\n");
+/// Запись и изменение Admin выполняем под одним замком. При отказе записи
+/// оставляем действующее значение, чтобы после перезапуска оно не изменилось.
+fn set_property(key: &str, value: &str) -> R<()> {
+    let path = crate::layout::properties();
+    write_property(std::path::Path::new(path), key, value).map_err(|error| {
+        log_warn!("Не удалось сохранить {} в {} ({})", key, path, error);
+        Fail::Run(s("Не удалось сохранить настройку сервера. Проверьте журнал."))
+    })
 }
 
 impl Admin {
@@ -1215,7 +1229,11 @@ pub(crate) fn idle_limit_ticks() -> Option<u64> {
 
 /// Время как в файлах оригинала: `2026-10-02 12:34:56 +0000` (всегда по UTC).
 fn stamp() -> String {
-    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as i64).unwrap_or(0);
+    utc_stamp(std::time::SystemTime::now())
+}
+
+pub(crate) fn utc_stamp(at: std::time::SystemTime) -> String {
+    let seconds = at.duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as i64).unwrap_or(0);
     let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
     // Гражданская дата по числу дней от 1970-01-01 (алгоритм Говарда Хиннанта).
     let z = days + 719_468;
@@ -1430,16 +1448,16 @@ fn report(ctx: &mut Ctx, fail: Fail) -> Answer {
 }
 
 /// Выполняет команду модуля; None — имя не из этого модуля.
-pub(crate) fn run(command: &str, source: &Source, shared: &Shared) -> Option<Answer> {
+pub(crate) fn run(command: &str, source: &Source, authority: &Source, shared: &Shared) -> Option<Answer> {
     let name = command.split(' ').next().unwrap_or("");
-    let needed = level(name)?;
+    level(name)?;
     let mut ctx = Ctx { source, shared, input: command, plain: Vec::new() };
 
     // Без нужных прав команды для игрока «нет»: ответ как на неизвестную.
-    if let Source::Player { uuid, .. } = source
-        && shared.ops.lock().expect("права захвачены другим потоком").level_of(uuid) < needed
-    {
-        return Some(report(&mut ctx, unknown_command(0)));
+    if !crate::commands::allowed(name, authority, shared) {
+        let mut answer = report(&mut ctx, unknown_command(0));
+        answer.result = None;
+        return Some(answer);
     }
 
     let mut rd = Rd::new(command);
@@ -2664,10 +2682,9 @@ fn whitelist(ctx: &mut Ctx, rd: &mut Rd) -> R<()> {
                     return Err(failed(if on { "commands.whitelist.alreadyOn" } else { "commands.whitelist.alreadyOff" }));
                 }
 
+                set_property("white-list", if on { "true" } else { "false" })?;
                 state.whitelist_on = on;
             }
-
-            set_property("white-list", if on { "true" } else { "false" });
             ctx.ok(translate(if on { "commands.whitelist.enabled" } else { "commands.whitelist.disabled" }, vec![]));
             enforce_whitelist(ctx.shared);
         }
@@ -2687,8 +2704,11 @@ fn setidletimeout(ctx: &mut Ctx, rd: &mut Rd) -> R<()> {
     let minutes = rd.int(0, i32::MAX)?;
 
     rd.finish()?;
-    admin().idle_minutes = minutes;
-    set_property("player-idle-timeout", &minutes.to_string());
+    {
+        let mut state = admin();
+        set_property("player-idle-timeout", &minutes.to_string())?;
+        state.idle_minutes = minutes;
+    }
 
     if minutes == 0 {
         ctx.ok(translate("commands.setidletimeout.success.disabled", vec![]));
@@ -2786,6 +2806,35 @@ fn save_switch(ctx: &mut Ctx, rd: &mut Rd, on: bool) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admin_reads_and_updates_first_key_with_bom_without_duplicating_it() {
+        use crate::layout::{Server, tests::Scratch};
+        let dir = Scratch::new();
+        let path = dir.0.join("server.properties");
+        let tail = "\r\n# панель\r\nlevel-name=Другой мир\r\nmotd=Текст без перевода строки";
+        std::fs::write(&path, format!("\u{feff}white-list = false{tail}")).unwrap();
+        assert_eq!(read_property(&path, "white-list").as_deref(), Some("false"));
+        write_property(&path, "white-list", "true").unwrap();
+        assert_eq!(read_property(&path, "white-list").as_deref(), Some("true"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("\u{feff}white-list=true{tail}"));
+        assert_eq!(Server::detect(&dir.0).unwrap().world, std::path::Path::new("Другой мир"));
+    }
+
+    #[test]
+    fn admin_property_changes_preserve_custom_world_and_other_lines() {
+        use crate::layout::{Server, tests::Scratch};
+        let dir = Scratch::new();
+        let path = dir.0.join("server.properties");
+        let head = "# Моя настройка\r\nlevel-name = Мир с пробелами\r\n";
+        std::fs::write(&path, format!("{head}white-list = false\r\nmotd=Мой сервер")).unwrap();
+        write_property(&path, "white-list", "true").unwrap();
+        write_property(&path, "player-idle-timeout", "17").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),
+            format!("{head}white-list=true\r\nmotd=Мой сервер\r\nplayer-idle-timeout=17\r\n"));
+        assert_eq!(Server::detect(&dir.0).unwrap().world, std::path::Path::new("Мир с пробелами"));
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
 
     /// Порядок полей, снятый с оригинала (чёрный ящик, cmd-title).
     #[test]

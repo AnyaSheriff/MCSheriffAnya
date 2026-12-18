@@ -1,0 +1,12 @@
+{
+  "api": "Java SE, Optional для FabricLoader.getModContainer",
+  "version": "25",
+  "sources": ["https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Optional.html"],
+  "methods": [
+    {"owner": "java/util/Optional", "name": "isPresent", "descriptor": "()Z", "static": false, "source": 0},
+    {"owner": "java/util/Optional", "name": "isEmpty", "descriptor": "()Z", "static": false, "source": 0},
+    {"owner": "java/util/Optional", "name": "get", "descriptor": "()Ljava/lang/Object;", "static": false, "source": 0},
+    {"owner": "java/util/Optional", "name": "orElseThrow", "descriptor": "()Ljava/lang/Object;", "static": false, "source": 0},
+    {"owner": "java/util/Optional", "name": "orElse", "descriptor": "(Ljava/lang/Object;)Ljava/lang/Object;", "static": false, "source": 0}
+  ]
+}

@@ -26,6 +26,9 @@ use super::{ChatOutcome, PlayerView, Verdict};
 use crate::shared::Shared;
 use crate::{log_debug, log_error, log_warn};
 
+pub(super) mod jar;
+pub(super) use jar::{MODS_DIR, Startup};
+
 /// Папка обычных плагинов (песочница) и доверенных модулей.
 pub const PLUGINS_DIR: &str = "plugins";
 pub const MODULES_DIR: &str = "modules";
@@ -197,14 +200,31 @@ impl Stats {
     }
 }
 
+// Некорректный отправитель не может пользоваться даже публичной командой.
+// У консоли и командного блока нет UUID игрока.
+fn sender_level(sender: &mcsa::api::types::Sender, player: impl FnOnce(&[u8; 16]) -> u8) -> Option<u8> {
+    use mcsa::api::types::SenderKind;
+    match (&sender.kind, sender.uuid.as_deref()) {
+        (SenderKind::Console, None) => Some(crate::ops::HIGHEST_LEVEL as u8),
+        (SenderKind::CommandBlock, None) => Some(2),
+        (SenderKind::Player, Some(text)) => Some(player(&super::api::parse_uuid(text)?)),
+        _ => None,
+    }
+}
+
 /// Хозяин.
 pub struct Host {
     engine: Engine,
     sandbox: Linker<PluginCtx>,
     trusted: Linker<PluginCtx>,
     pub loaded: Vec<Loaded>,
+    pub(super) jars: Vec<jar::LoadedJar>,
+    finishing: Vec<mcsa_jar::Plugin>,
+    pub(super) tick_listeners: bool,
     /// Меняется только при успешном запуске нового владельца меню рас.
     pub(super) race_generation: usize,
+    /// Дерево команд зависит и от прав, даже если список имён не изменился.
+    pub(super) command_generation: usize,
     shared: Arc<Shared>,
     /// Корень: где лежат `plugins/` и `modules/` (рабочая папка сервера).
     root: PathBuf,
@@ -290,7 +310,11 @@ impl Host {
             sandbox,
             trusted,
             loaded: Vec::new(),
+            jars: Vec::new(),
+            finishing: Vec::new(),
+            tick_listeners: false,
             race_generation: 0,
+            command_generation: 0,
             shared,
             root,
             registry: Arc::new(Mutex::new(HashMap::new())),
@@ -343,11 +367,14 @@ impl Host {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.loaded.is_empty()
+        self.loaded.is_empty() && self.jars.is_empty()
     }
 
-    fn publish_names(&self) {
-        *self.names.lock().expect("список плагинов захвачен другим потоком") = self.loaded.iter().map(|plugin| plugin.manifest.name.clone()).collect();
+    fn publish_names(&mut self) {
+        self.publish_mods();
+        self.command_generation = self.command_generation.wrapping_add(1);
+        *self.names.lock().expect("список плагинов захвачен другим потоком") = self.loaded.iter()
+            .map(|plugin| plugin.manifest.name.clone()).chain(self.jars.iter().map(|j| j.info().name.clone())).collect();
     }
 
     /// Где лежит плагин `name`: сперва модули, потом плагины.
@@ -364,8 +391,12 @@ impl Host {
         available_in(&self.root)
     }
 
-    pub fn is_loaded(&self, name: &str) -> bool {
+    fn wasm_loaded(&self, name: &str) -> bool {
         self.loaded.iter().any(|plugin| plugin.manifest.name == name)
+    }
+
+    pub fn is_loaded(&self, name: &str) -> bool {
+        self.wasm_loaded(name) || self.jar_index(name).is_some()
     }
 
     /// Загружает плагин по имени папки.
@@ -374,7 +405,9 @@ impl Host {
             return Err(format!("{name} уже загружен"));
         }
 
-        let (folder, trusted) = self.find_folder(name).ok_or_else(|| format!("нет такого плагина: {name} (ищу в {MODULES_DIR}/ и {PLUGINS_DIR}/)"))?;
+        let Some((folder, trusted)) = self.find_folder(name) else {
+            return self.load_jar_by_name(name);
+        };
 
         self.load_from(&folder, trusted)
     }
@@ -391,7 +424,9 @@ impl Host {
             return Err(format!("{} уже загружен", manifest.name));
         }
 
-        if let Some(missing) = manifest.dependencies.iter().find(|dependency| !self.is_loaded(dependency)) {
+        // Зависимость в plugin.toml требует компонент WASM. Совпадение
+        // имени с JAR не должно менять результат ручной загрузки.
+        if let Some(missing) = manifest.dependencies.iter().find(|dependency| !self.wasm_loaded(dependency)) {
             return Err(format!("{}: сперва нужен плагин {missing}", manifest.name));
         }
 
@@ -661,6 +696,7 @@ impl Host {
 
     /// Кто зависит от `name` (прямо или через других), в порядке загрузки.
     pub fn dependents(&self, name: &str) -> Vec<String> {
+        if self.jar_index(name).is_some() { return Vec::new(); }
         let mut found: Vec<String> = vec![name.to_string()];
 
         for plugin in &self.loaded {
@@ -691,6 +727,10 @@ impl Host {
 
     /// Убирает плагин. `polite` — позвать `disable` (после падения нельзя).
     fn remove(&mut self, name: &str, polite: bool) {
+        if let Some(index) = self.jar_index(name) {
+            self.remove_jar(index, polite);
+            return;
+        }
         let Some(index) = self.loaded.iter().position(|plugin| plugin.manifest.name == name) else { return };
         let mut plugin = self.loaded.remove(index);
 
@@ -706,6 +746,9 @@ impl Host {
 
     /// Перезагружает плагин и тех, кто от него зависит.
     pub fn reload(&mut self, name: &str) -> Outcome {
+        if let Some(index) = self.jar_index(name) {
+            return self.reload_jar(index);
+        }
         if !self.is_loaded(name) {
             return Err(format!("{name} не загружен"));
         }
@@ -723,7 +766,11 @@ impl Host {
         let mut done = Vec::new();
 
         for each in &order {
-            match self.load(each) {
+            // Если папка исчезла, не заменяем прежний WASM одноимённым JAR.
+            let Some((folder, trusted)) = self.find_folder(each) else {
+                return Err(format!("перезагрузка прервана на {each} — нет папки компонента WASM"));
+            };
+            match self.load_from(&folder, trusted) {
                 Ok(summary) => done.push(summary),
                 Err(error) => return Err(format!("перезагрузка прервана на {each}: {error}")),
             }
@@ -734,7 +781,12 @@ impl Host {
 
     /// Загружает всё, что лежит на диске, в порядке зависимостей. Отчёт —
     /// строки для лога.
+    #[cfg(test)]
     pub fn load_all(&mut self) -> Vec<Outcome> {
+        self.load_prepared(Startup::prepare(&self.root, self.shared.settings.jar_runtime))
+    }
+
+    pub(super) fn load_prepared(&mut self, jars: Startup) -> Vec<Outcome> {
         let mut waiting: Vec<(String, bool)> = self.available();
         let mut report = Vec::new();
 
@@ -744,7 +796,7 @@ impl Host {
 
             for (name, trusted) in waiting {
                 let ready = match Manifest::read(&self.root.join(if trusted { MODULES_DIR } else { PLUGINS_DIR }).join(&name)) {
-                    Ok(manifest) => manifest.dependencies.iter().all(|dependency| self.is_loaded(dependency)),
+                    Ok(manifest) => manifest.dependencies.iter().all(|dependency| self.wasm_loaded(dependency)),
                     // Плохой plugin.toml — пусть load сам скажет, что не так.
                     Err(_) => true,
                 };
@@ -772,16 +824,23 @@ impl Host {
             report.push(Err(format!("{name}: не хватает зависимостей или они не загрузились")));
         }
 
+        self.load_jars(jars, &mut report);
         report
     }
 
-    /// Выгружает всё (остановка сервера): с конца.
-    pub fn unload_all(&mut self) {
+    /// С конца выключаем задачи и плагины до сохранения мира.
+    pub fn before_save(&mut self) {
+        self.detach_jars();
         let names: Vec<String> = self.loaded.iter().map(|plugin| plugin.manifest.name.clone()).collect();
 
         for name in names.iter().rev() {
             self.remove(name, true);
         }
+    }
+
+    pub fn unload_all(&mut self) {
+        self.before_save();
+        self.finish_jars();
     }
 
     /// Убирает упавших и пишет об этом в лог.
@@ -1144,15 +1203,19 @@ impl Host {
     }
 
     pub fn player_join(&mut self, who: &PlayerView) {
+        let view = who;
         let who = who.to_wit();
 
         self.each(|instance, store| instance.mcsa_api_events().call_on_player_join(store, &who), |_, ()| true);
+        self.jar_connection(view, true);
     }
 
     pub fn player_quit(&mut self, who: &PlayerView) {
+        let view = who;
         let who = who.to_wit();
 
         self.each(|instance, store| instance.mcsa_api_events().call_on_player_quit(store, &who), |_, ()| true);
+        self.jar_connection(view, false);
     }
 
     /// Чат: плагины по очереди; первый отменивший останавливает цепочку, а
@@ -1160,6 +1223,7 @@ impl Host {
     pub fn chat(&mut self, who: &PlayerView, message: &str) -> ChatOutcome {
         use mcsa::api::types::ChatResult;
 
+        let view = who;
         let who = who.to_wit();
         let current = Mutex::new(message.to_string());
         let mut cancelled = false;
@@ -1188,7 +1252,8 @@ impl Host {
             return ChatOutcome::Cancel;
         }
 
-        let text = current.into_inner().expect("текст чата");
+        let mut text = current.into_inner().expect("текст чата");
+        if self.jar_chat(view, &mut text) { return ChatOutcome::Cancel; }
 
         if text == message { ChatOutcome::Pass } else { ChatOutcome::Replace(text) }
     }
@@ -1210,18 +1275,24 @@ impl Host {
     }
 
     pub fn block_break_mode(&self) -> &'static str {
-        if self.loaded.is_empty() {"нет участников"}
+        if self.jar_break_mode() {
+            if self.loaded.is_empty() { "JAR в порядке загрузки" } else { "сначала WASM, затем JAR" }
+        }
+        else if self.loaded.is_empty() {"нет участников"}
         else if self.loaded.iter().all(|p|p.priority.is_some()) {"по общим приоритетам (BlockBreak prototype)"}
         else {"прежний порядок компонентов (есть legacy)"}
     }
 
     pub fn block_break(&mut self, who: &PlayerView, pos: &mcsa::api::types::BlockPos, block: &str) -> Verdict {
-        let who = who.to_wit();
-
-        if !self.loaded.is_empty() && self.loaded.iter().all(|plugin| plugin.priority.is_some()) {
-            return self.staged_block_break(who, *pos, block);
-        }
-        self.verdict(|instance, store| instance.mcsa_api_events().call_on_block_break(store, &who, *pos, block))
+        let verdict = if self.loaded.is_empty() {
+            Verdict::Allow
+        } else if self.loaded.iter().all(|plugin| plugin.priority.is_some()) {
+            self.staged_block_break(who.to_wit(), *pos, block)
+        } else {
+            let player = who.to_wit();
+            self.verdict(|instance, store| instance.mcsa_api_events().call_on_block_break(store, &player, *pos, block))
+        };
+        self.jar_block_break(who, pos, block, verdict)
     }
 
     #[cfg(test)]
@@ -1392,45 +1463,81 @@ impl Host {
     /// Есть ли у плагинов команда с таким именем и какой нужен уровень.
     pub fn command_level(&self, name: &str) -> Option<i32> {
         self.loaded.iter().flat_map(|plugin| plugin.store.data().commands.iter()).find(|command| command.name == name).map(|command| i32::from(command.level))
+            .or_else(|| self.jars.iter().flat_map(|j| j.plugin.commands()).find(|c| c.name == name).map(|c| i32::from(c.level)))
+    }
+
+    #[cfg(test)]
+    pub fn run_command(&mut self, from: mcsa::api::types::Sender, name: &str, args: &[String]) -> Option<(bool, String)> {
+        self.run_command_as(from.clone(), &from, name, args)
+            .map(|(success, messages)| (success, messages.join("\n")))
     }
 
     /// Выполняет команду плагина. None — такой нет.
-    pub fn run_command(&mut self, from: mcsa::api::types::Sender, name: &str, args: &[String]) -> Option<(bool, String)> {
-        let owner = self.registry.lock().expect("список команд захвачен другим потоком").get(name).cloned()?;
+    pub(super) fn run_command_as(&mut self, from: mcsa::api::types::Sender,
+        authority: &mcsa::api::types::Sender, label: &str, args: &[String]) -> Option<(bool, Vec<String>)> {
+        // Реестр и WASM используют нормализованное имя. Bukkit получает
+        // исходное написание команды или её псевдонима в аргументе label.
+        let name = label.to_ascii_lowercase();
+        let owner = self.registry.lock().expect("список команд захвачен другим потоком").get(&name).cloned()?;
+        let denied = || Some((false, vec!["На это у тебя нет прав".to_string()]));
+        let Some(level) = sender_level(authority, |uuid| super::player_level(&self.shared, uuid)) else {
+            return denied();
+        };
+        if let Some(index) = self.jar_index(&owner) {
+            let command = self.jars[index].plugin.commands().iter().find(|c| c.name == name)?;
+            if !command.allows(level) { return denied(); }
+            return Some(self.jar_command(index, from, level, label, args));
+        }
         let now = self.shared_tick();
         let index = self.loaded.iter().position(|plugin| plugin.manifest.name == owner)?;
+        let command = self.loaded[index].store.data().commands.iter().find(|c| c.name == name)?;
+        if level < command.level { return denied(); }
         let args: Vec<String> = args.to_vec();
 
-        let result = self.loaded[index].call(now, |instance, store| instance.mcsa_api_events().call_on_command(store, &from, name, &args));
+        let result = self.loaded[index].call(now, |instance, store| instance.mcsa_api_events().call_on_command(store, &from, &name, &args));
 
         match result {
-            Ok(result) => Some((result.success, result.message.unwrap_or_default())),
+            Ok(result) => Some((result.success, result.message.into_iter().collect())),
             Err(reason) => {
                 self.bury(vec![Crash { plugin: owner, reason }]);
-                Some((false, "Команда плагина упала, плагин выгружен".to_string()))
+                Some((false, vec!["Команда плагина упала, плагин выгружен".to_string()]))
             }
         }
     }
 
     /// Список команд с учётом прав вызывающего, без обращения к гостю.
-    pub fn command_names(&self, level: u8) -> Vec<String> {
+    pub fn command_names(&self, uuid: &[u8; 16]) -> Vec<String> {
+        let level = super::player_level(&self.shared, uuid);
         let mut names: Vec<_> = self.loaded.iter().flat_map(|plugin| &plugin.store.data().commands)
             .filter(|command| command.level <= level).map(|command| command.name.clone()).collect();
+        names.extend(self.jars.iter().flat_map(|j| j.plugin.commands()).filter(|c| c.allows(level)).map(|c| c.name.clone()));
         names.sort(); names
     }
 
-    pub fn complete(&mut self, from: mcsa::api::types::Sender, level: u8, name: &str, args: Vec<String>) -> Option<Vec<String>> {
-        let needed = self.command_level(name)?;
+    pub fn complete(&mut self, from: mcsa::api::types::Sender, label: &str, args: Vec<String>) -> Option<Vec<String>> {
+        let name = label.to_ascii_lowercase();
+        let needed = self.command_level(&name)?;
+        // Пока запрос ждал в очереди, права могли измениться в любую сторону.
+        let Some(level) = sender_level(&from, |uuid| super::player_level(&self.shared, uuid)) else {
+            return Some(Vec::new());
+        };
         if i32::from(level) < needed { return Some(Vec::new()); }
+        if let Some(i) = self.jars.iter().position(|j| j.plugin.commands().iter().any(|c| c.name == name)) {
+            return Some(self.jar_complete(i, from, level, label, &args));
+        }
         let index = self.loaded.iter().position(|plugin| plugin.store.data().commands.iter().any(|command| command.name == name))?;
         let Some(function) = self.loaded[index].completion else { return Some(Vec::new()) };
+        // Для старого интерфейса WASM сохраняем фильтр, который раньше
+        // применялся уже при отправке пакета обоим протоколам.
+        let typed = args.last().cloned().unwrap_or_default();
         let now = self.shared_tick();
         let result = self.loaded[index].call(now, |_, store| {
-            let (values,) = function.call(&mut *store, (from, name.to_string(), args))?;
+            let (values,) = function.call(&mut *store, (from, name, args))?;
             Ok(values)
         });
         match result {
-            Ok(values) => Some(values.into_iter().filter(|value| value.len() <= 512 && !value.chars().any(char::is_control)).take(100).collect()),
+            Ok(values) => Some(values.into_iter().filter(|value| value.len() <= 512 && !value.chars().any(char::is_control))
+                .take(100).filter(|value| value.starts_with(&typed)).collect()),
             Err(reason) => { let plugin = self.loaded[index].manifest.name.clone(); self.bury(vec![Crash { plugin, reason }]); Some(Vec::new()) }
         }
     }
@@ -1459,6 +1566,7 @@ impl Host {
         }
 
         self.bury(crashes);
+        self.tick_jars(now, mcsa_jar::TickPart::Tasks);
         self.tick_stats.add(started.elapsed().as_nanos() as u64);
     }
 }
@@ -1569,6 +1677,41 @@ pub fn short(error: &wasmtime::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privileged_plugin_cannot_reach_auth_through_nested_commands() {
+        use crate::commands::{Source, run};
+        use crate::world::World;
+
+        let shared = Shared::new(World::in_memory(), World::in_memory(), PathBuf::new(), PathBuf::new(),
+            Default::default(), crate::ops::Ops::open(Path::new("")), crate::skins::Settings::default());
+        let _inside = InsideGuard::enter();
+        for line in ["auth list", "execute run auth list", "return run execute run auth list"] {
+            let answer = run(line, &Source::Console, &shared);
+            assert_eq!(answer.result, None, "{line}");
+            assert!(answer.reply.contains("нет прав"));
+        }
+        assert!(run("execute run list", &Source::Console, &shared).result.is_some());
+    }
+
+    #[test]
+    fn command_identity_uses_kind_and_uuid_instead_of_display_name() {
+        use mcsa::api::types::{Sender, SenderKind};
+        let uuid = [7; 16];
+        let name = "Console".to_string();
+        let mut sender = Sender { kind: SenderKind::Player, name, uuid: None };
+        assert_eq!(sender_level(&sender, |_| 4), None);
+        sender.uuid = Some("нет UUID".into());
+        assert_eq!(sender_level(&sender, |_| 4), None);
+        sender.uuid = Some(crate::network::login::format_uuid(&uuid));
+        assert_eq!(sender_level(&sender, |id| { assert_eq!(id, &uuid); 1 }), Some(1));
+        sender.kind = SenderKind::Console;
+        assert_eq!(sender_level(&sender, |_| 4), None);
+        sender.uuid = None;
+        assert_eq!(sender_level(&sender, |_| unreachable!()), Some(4));
+        sender.kind = SenderKind::CommandBlock;
+        assert_eq!(sender_level(&sender, |_| unreachable!()), Some(2));
+    }
 
     #[test]
     fn errors_are_shortened_to_the_point() {

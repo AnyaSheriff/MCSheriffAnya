@@ -14,6 +14,7 @@ pub(super) mod storage_receipt;
 /// Живёт до завершения runtime. Файл замка намеренно не удаляется при Drop:
 /// удаление занятого inode позволило бы другому процессу создать новый замок.
 pub(crate) struct StartupGuard {
+    pub(crate) directories: crate::layout::Directories,
     lock: Option<File>,
     #[cfg(target_os = "linux")]
     world: PathBuf,
@@ -49,22 +50,45 @@ impl Drop for StartupGuard {
     }
 }
 
-fn world_path(world: &Path) -> io::Result<PathBuf> {
+pub(crate) fn world_path(world: &Path) -> io::Result<PathBuf> {
     let name = world.file_name().ok_or_else(|| io::Error::new(
         io::ErrorKind::InvalidInput, "путь мира должен содержать имя каталога",
     ))?;
     let parent = world.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    Ok(parent.canonicalize()?.join(name))
+    let path = parent.canonicalize()?.join(name);
+    // У одного каталога Windows могут быть длинное имя и короткое 8.3.
+    // Проверяем сам каталог до раскрытия имени, чтобы не пройти по junction.
+    // У нового мира до создания есть только имя, переданное при запуске.
+    #[cfg(windows)]
+    if check_directory(&path)? {
+        let long = path.canonicalize()?;
+        if long.parent() != path.parent() || !check_directory(&path)? {
+            return Err(io::Error::other("путь мира изменился при проверке"));
+        }
+        return Ok(long);
+    }
+    Ok(path)
 }
 
-fn check_directory(world: &Path) -> io::Result<()> {
+fn check_directory(world: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(world) {
-        Ok(metadata) if metadata.file_type().is_dir() && !is_reparse_point(&metadata) => Ok(()),
+        Ok(metadata) if metadata.file_type().is_dir() && !is_reparse_point(&metadata) => Ok(true),
         Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput,
             format!("мир {} должен быть обычным каталогом, не ссылкой", world.display()))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn check_locked_directory(_requested: &Path, world: &Path) -> io::Result<()> {
+    check_directory(world)?;
+    // Пока брали замок или создавали мир, исходное имя могло стать
+    // коротким именем другого каталога или самого файла замка.
+    #[cfg(windows)]
+    if world_path(_requested)? != world {
+        return Err(io::Error::other("имя папки мира изменилось во время запуска"));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -95,7 +119,7 @@ fn lock_world(world: &Path) -> io::Result<Option<File>> {
 }
 
 // Windows junction и другие reparse points тоже не являются обычным путём мира.
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -160,15 +184,20 @@ pub(crate) fn prepare(world: &Path) -> io::Result<StartupGuard> {
 /// Новый профиль допускается только для пустого мира или совпавшего манифеста.
 /// Неопознанный мир и переходы не перемаркируются настройкой сервера.
 pub(crate) fn prepare_for_version(world: &Path, version: mcsa_protocol::JavaVersion) -> io::Result<StartupGuard> {
-    if version == mcsa_protocol::JavaVersion::V26_1_2 { return prepare(world); }
+    prepare_with_directories(world, version, crate::layout::Directories::Dimensions)
+}
+
+pub(crate) fn prepare_with_directories(requested: &Path, version: mcsa_protocol::JavaVersion,
+    preferred: crate::layout::Directories) -> io::Result<StartupGuard> {
+    if version == mcsa_protocol::JavaVersion::V26_1_2 { return prepare(requested); }
     if version != mcsa_protocol::JavaVersion::V26_3 {
         return Err(profile_error(profile::Error::UnsupportedProfile(version.name().into())));
     }
-    let world = world_path(world)?;
+    let world = world_path(requested)?;
     check_directory(&world)?;
     let lock = lock_world(&world)?;
     if lock.is_none() { return Err(io::Error::new(io::ErrorKind::Unsupported, "профиль26.3 требует исключительного замка мира")); }
-    check_directory(&world)?;
+    check_locked_directory(requested, &world)?;
     #[cfg(target_os = "linux")]
     super::migration::recover(&world)?;
     let target = profile::storage_profile(version.name()).map_err(profile_error)?;
@@ -186,7 +215,10 @@ pub(crate) fn prepare_for_version(world: &Path, version: mcsa_protocol::JavaVers
         None => {
             if nonempty_world(&world)? { return Err(profile_error(profile::Error::UnknownSource)); }
             fs::create_dir_all(&world)?;
+            #[cfg(windows)]
+            check_locked_directory(requested, &world)?;
             let manifest = profile::Manifest {
+                directories: preferred,
                 schema: profile::MANIFEST_SCHEMA, save_format: target.save_format,
                 registry_id: target.registry_id.clone(), gameplay_version: target.gameplay_version.clone(),
                 // Нули обозначают новый мир, исходного снимка для него нет.
@@ -206,12 +238,18 @@ pub(crate) fn prepare_for_version(world: &Path, version: mcsa_protocol::JavaVers
         let metadata = fs::metadata(&world)?;
         Some((metadata.dev(), metadata.ino()))
     };
-    let mut guard = StartupGuard { lock, #[cfg(target_os = "linux")] world: world.clone(),
+    let mut guard = StartupGuard { lock, directories: manifest.directories, #[cfg(target_os = "linux")] world: world.clone(),
         #[cfg(target_os = "linux")] identity,
         check: if pending {
             StartupCheck::StorageUpgradePending { snapshot_id: manifest.snapshot_id.clone() }
         } else { StartupCheck::ManifestMatches { snapshot_id: manifest.snapshot_id.clone() } } };
     if pending {
+        // Прежние версии сохраняли игроков только в playerdata. Не допускаем
+        // миграцию с противоречивым описанием мира или двумя наборами данных.
+        if !guard.directories.is_legacy() {
+            return Err(profile_error(profile::Error::InvalidField("directories")));
+        }
+        guard.directories.check(&world, &crate::dimension::Dimension::ALL)?;
         super::snapshot::create_storage_upgrade(&guard, &manifest).map_err(io::Error::other)?;
         let updated = profile::read_manifest(&world).map_err(profile_error)?.ok_or_else(|| profile_error(profile::Error::UnknownSource))?;
         let plan = profile::plan_transition(Some(&updated), version.name(), &[target]).map_err(profile_error)?;
@@ -221,15 +259,15 @@ pub(crate) fn prepare_for_version(world: &Path, version: mcsa_protocol::JavaVers
     Ok(guard)
 }
 
-fn prepare_with_upgrade(world: &Path,
+fn prepare_with_upgrade(requested: &Path,
     upgrade: impl FnOnce(&StartupGuard, &profile::Manifest) -> io::Result<()>,
 ) -> io::Result<StartupGuard> {
-    let world = world_path(world)?;
+    let world = world_path(requested)?;
     check_directory(&world)?;
     let lock = lock_world(&world)?;
     #[cfg(target_os = "linux")]
     super::migration::recover(&world)?;
-    check_directory(&world)?;
+    check_locked_directory(requested, &world)?;
     let manifest = profile::read_manifest(&world).map_err(profile_error)?;
     let receipt = storage_receipt::read(&world)?;
     let unidentified_backup = manifest.is_none() && receipt.is_none() && nonempty_world(&world)?;
@@ -256,7 +294,7 @@ fn prepare_with_upgrade(world: &Path,
             Err(error) => return Err(error),
         }
     };
-    let mut guard = StartupGuard { lock, #[cfg(target_os = "linux")] world: world.clone(), #[cfg(target_os = "linux")] identity, check };
+    let mut guard = StartupGuard { lock, directories: Default::default(), #[cfg(target_os = "linux")] world: world.clone(), #[cfg(target_os = "linux")] identity, check };
     if pending {
         upgrade(&guard, manifest.as_ref().expect("известный исходный профиль"))?;
         guard.check = profile::check_current_world(&world).map_err(profile_error)?;
@@ -294,5 +332,5 @@ pub(super) fn lock_for_upgrade(path: &Path) -> io::Result<StartupGuard> {
     if lock.is_none(){return Err(io::Error::other("нет исключительного замка"));}
     super::migration::recover(&world)?;
     let meta=fs::metadata(&world)?;
-    Ok(StartupGuard{lock,identity:Some((meta.dev(),meta.ino())),world,check:StartupCheck::LegacyUnidentified})
+    Ok(StartupGuard{lock,directories:Default::default(),identity:Some((meta.dev(),meta.ino())),world,check:StartupCheck::LegacyUnidentified})
 }

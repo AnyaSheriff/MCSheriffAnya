@@ -1,7 +1,8 @@
 # Вход без обязательной лицензии Java
 
-В `config/server.properties` задайте `online-mode=false`, а в
-`config/mcsa.properties` выберите один режим:
+Задайте `online-mode=false` в `server.properties`. Если уже есть
+`config/server.properties`, измените его. В `config/mcsa.properties`
+выберите один из режимов.
 
 - `offline-license-mode=cosmetics`: пробовать подтвердить лицензию, получать
   официальный профиль со скином/плащом. Если проверка входа не прошла, клиент

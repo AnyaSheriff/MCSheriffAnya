@@ -395,7 +395,7 @@ impl Shared {
             natural_regeneration: std::sync::atomic::AtomicBool::new(true),
             command_block_rules: crate::command_block::Rules::default(),
             scoreboard: Mutex::new(crate::scoreboard::Scoreboard::new()),
-            functions: Mutex::new(crate::functions::Functions::new(std::path::Path::new("world"))),
+            functions: Mutex::new(crate::functions::Functions::new(crate::layout::world())),
             advance_weather: std::sync::atomic::AtomicBool::new(true),
             sleeping_percentage: std::sync::atomic::AtomicI32::new(100),
             worlds: [Mutex::new(world), Mutex::new(nether), Mutex::new(end)],

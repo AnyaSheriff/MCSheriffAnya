@@ -94,8 +94,13 @@ impl api::Host for PluginCtx {
         let players = self.shared.players.lock().expect("игроки");
         let member = players.members().iter().find(|m| m.uuid == uuid)?;
         let info = players.ui.info.get(&uuid)?;
-        let world = match member.dimension { crate::dimension::Dimension::Overworld => "world", crate::dimension::Dimension::Nether => "world_nether", crate::dimension::Dimension::End => "world_the_end" };
-        Some(api::PlayerInfo { ping: info.ping, health: info.health, max_health: info.max_health, world: world.into(), display_name: players.ui.displays.get(&uuid).map_or_else(|| json!(member.name).to_string(), |(_, value)| value.to_string()), food: info.food, level: info.level, exp: info.exp, operator_level })
+        let mut world = crate::layout::world().to_string_lossy().into_owned();
+        match member.dimension {
+            crate::dimension::Dimension::Overworld => (),
+            crate::dimension::Dimension::Nether => world.push_str("_nether"),
+            crate::dimension::Dimension::End => world.push_str("_the_end"),
+        }
+        Some(api::PlayerInfo { ping: info.ping, health: info.health, max_health: info.max_health, world, display_name: players.ui.displays.get(&uuid).map_or_else(|| json!(member.name).to_string(), |(_, value)| value.to_string()), food: info.food, level: info.level, exp: info.exp, operator_level })
     }
     fn get_server_info(&mut self) -> api::ServerInfo {
         let (tps, mspt) = self.shared.world_cmd.ticking.lock().expect("такт").metrics();

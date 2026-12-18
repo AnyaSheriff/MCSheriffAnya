@@ -1,0 +1,6 @@
+name: conflict
+main: probe.WelcomePlugin
+version: '1.0'
+commands:
+  jarhi: {}
+  shouldrollback: {}

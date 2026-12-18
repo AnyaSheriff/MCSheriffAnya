@@ -38,6 +38,7 @@ fn explicit_preview_manifest_stops_startup_before_world_writers() {
     let world = fixture.0.join("world");
     fs::create_dir(&world).unwrap();
     let manifest = profile::Manifest {
+        directories: Default::default(),
         schema: profile::MANIFEST_SCHEMA,
         save_format: profile::current_profile().save_format,
         registry_id: Catalog::new(Profile::Preview26_3).registry_id().into_owned(),

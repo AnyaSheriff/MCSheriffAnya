@@ -1,0 +1,530 @@
+//! Исполнитель уже переведённых операций. У всех вложенных методов одного
+//! события общий счётчик работы и фиксированная граница глубины.
+use std::collections::BTreeMap;
+
+use crate::class::{Class, Member, Method, Type};
+use crate::runtime::{Callback, Initialization, MAX_DEPTH, MAX_STRING, Object, Run, Value};
+use crate::translate::{Call, Condition, Math, Mode, Op, Test};
+use crate::{Result, Text, api};
+
+fn pop(s: &mut Vec<Value>) -> Result<Value> {
+    s.pop().ok_or_else(|| "пустой стек".into())
+}
+
+// JVMS §6.5. dup, swap и pop разрешены только для однослотовых значений.
+fn pop_one(stack: &mut Vec<Value>) -> Result<Value> {
+    let v = pop(stack)?;
+    if matches!(v, Value::Long(_)) { return Err("ожидается однослотовое значение".into()); }
+    Ok(v)
+}
+
+fn pop_two(stack: &mut Vec<Value>) -> Result<()> {
+    if !matches!(pop(stack)?, Value::Long(_)) { pop_one(stack)?; }
+    Ok(())
+}
+
+// JVMS §2.6.1. Запись поверх старшей по индексу части long
+// делает предыдущее значение недоступным. Второе место нового long пусто.
+fn store_local(locals: &mut [Option<Value>], i: usize, v: Value) -> Result<()> {
+    let wide = matches!(v, Value::Long(_));
+    if i >= locals.len() || (wide && i + 1 >= locals.len()) { return Err("индекс за пределами кадра".into()); }
+    if i > 0 && matches!(locals[i - 1], Some(Value::Long(_))) { locals[i - 1] = None; }
+    if wide { locals[i + 1] = None; }
+    locals[i] = Some(v);
+    Ok(())
+}
+
+// JVMS §6.5. putfield, putstatic и ireturn сужают int до объявленного типа.
+fn narrow(v: Value, descriptor: &str) -> Value {
+    let Value::Int(i) = v else { return v };
+    Value::Int(match descriptor.as_bytes().last() {
+        Some(b'Z') => i & 1,
+        Some(b'B') => i32::from(i as i8),
+        Some(b'C') => i32::from(i as u16),
+        Some(b'S') => i32::from(i as i16),
+        _ => i,
+    })
+}
+
+fn last(s: &mut Vec<Value>, count: usize) -> Result<Vec<Value>> {
+    Ok(s.split_off(s.len().checked_sub(count).ok_or("слишком мало аргументов")?))
+}
+
+fn int_math(kind: Math, a: i32, b: i32) -> Result<i32> {
+    Ok(match kind {
+        Math::Add => a.wrapping_add(b),
+        Math::Sub => a.wrapping_sub(b),
+        Math::Mul => a.wrapping_mul(b),
+        Math::Div|Math::Rem if b == 0 => return Err("деление на нуль".into()),
+        Math::Div => a.wrapping_div(b),
+        Math::Rem => a.wrapping_rem(b),
+        Math::Shl => a.wrapping_shl(b as u32),
+        Math::Shr => a.wrapping_shr(b as u32),
+        Math::UnsignedShr => (a as u32).wrapping_shr(b as u32) as i32,
+        Math::And => a & b,
+        Math::Or => a | b,
+        Math::Xor => a ^ b,
+    })
+}
+
+fn test(condition: Test, a: i32, b: i32) -> bool {
+    match condition {
+        Test::Eq => a == b, Test::Ne => a != b,
+        Test::Lt => a < b, Test::Le => a <= b,
+        Test::Ge => a >= b, Test::Gt => a > b,
+    }
+}
+
+fn branch(test_kind: Condition, stack: &mut Vec<Value>) -> Result<bool> {
+    Ok(match test_kind {
+        Condition::Always => true,
+        Condition::Zero(t) => test(t,pop(stack)?.int()?,0),
+        Condition::Ints(t) => {
+            let b = pop(stack)?.int()?;
+            test(t,pop(stack)?.int()?,b)
+        }
+        Condition::Null(eq) => {
+            let v = pop(stack)?;
+            v.check(Type::Ref)?;
+            (v == Value::Null) == eq
+        }
+        Condition::Refs(eq) => {
+            let b = pop(stack)?;
+            let a = pop(stack)?;
+            a.check(Type::Ref)?;
+            b.check(Type::Ref)?;
+            // Сравнение идентичности строк нельзя подменять equals().
+            if matches!((&a,&b),(Value::Str(_),Value::Str(_))) { return Err("сравнивайте строки через equals".into()); }
+            (a == b) == eq
+        }
+    })
+}
+
+fn check_call(call: &Call, args: &[Value]) -> Result<()> {
+    if args.len() != call.inputs() { return Err(format!("неверная форма вызова {}",call.member)); }
+    let receiver = call.mode != Mode::Static;
+    if receiver {
+        args[0].check(Type::Ref)?;
+        if args[0] == Value::Null { return Err(format!("вызов {} на null",call.member)); }
+    }
+    for (v,ty) in args.iter().skip(usize::from(receiver)).zip(call.sig.args.iter()) { v.check(*ty)?; }
+    Ok(())
+}
+
+// JVMS §6.5, aastore. Приведение String[] к Object[] не меняет тип
+// созданного массива. Для записи проверяем сам объект, а не тип переменной.
+fn array_access(array: &mut Object, at: usize, write: Option<Value>) -> Result<Option<Value>> {
+    let strings = matches!(array, Object::StringArray(_));
+    let (Object::Array(values) | Object::StringArray(values)) = array else {
+        return Err("ожидается массив".into());
+    };
+    let slot = values.get_mut(at).ok_or("индекс за пределами массива")?;
+    let Some(value) = write else { return Ok(Some(slot.clone())); };
+    value.check(Type::Ref)?;
+    if strings && !matches!(value, Value::Str(_) | Value::Null) {
+        return Err("в String[] можно записать только строку или null".into());
+    }
+    *slot = value;
+    Ok(None)
+}
+
+fn initial(class: &Class, static_: bool) -> Result<BTreeMap<Member,Value>> {
+    let mut fields = BTreeMap::new();
+    for field in class.fields.iter().filter(|f| f.static_ == static_) {
+        let v = match &field.initial {
+            Some(literal) => Value::literal(literal)?,
+            None => match field.ty { Type::Int => Value::Int(0), Type::Long => Value::Long(0), _ => Value::Null },
+        };
+        v.check(field.ty)?;
+        fields.insert(field.key.clone(),narrow(v, &field.key.desc));
+    }
+    Ok(fields)
+}
+
+impl Run<'_> {
+    fn initialize(&mut self, class: &Class, depth: usize) -> Result<()> {
+        use Initialization::{Failed, Ready, Running};
+        match self.state.initialization.get(&class.name) {
+            // Внутри <clinit> допустимо обратиться к полям своего класса.
+            Some(Running | Ready) => return Ok(()),
+            Some(Failed) => return Err(format!("ранее не удалось инициализировать класс {}", class.name)),
+            None => (),
+        }
+        self.state.initialization.insert(class.name.clone(), Running);
+        let result = self.initialize_once(class, depth);
+        let status = if result.is_ok() { Ready } else {
+            // Частичные поля не должны удерживать ссылки на объекты гостя.
+            self.state.discard_statics(class);
+            Failed
+        };
+        self.state.initialization.insert(class.name.clone(), status);
+        result
+    }
+
+    fn initialize_once(&mut self, class: &Class, depth: usize) -> Result<()> {
+        self.charge(class.fields.iter().filter(|f| f.static_).count())?;
+        self.state.install_statics(initial(class,true)?)?;
+        if let Some(init) = class.methods.iter().find(|m| m.key.name.as_ref() == "<clinit>") {
+            if !init.static_ || init.key.desc.as_ref() != "()V" { return Err("неверный инициализатор класса".into()); }
+            self.method(init,vec![],depth+1)?;
+        }
+        Ok(())
+    }
+
+    pub fn new_object(&mut self, name: &Text, depth: usize) -> Result<Value> {
+        if name.as_ref() == "java/lang/StringBuilder" {
+            return self.state.allocate(Object::Buffer(String::new()));
+        }
+        if let Some(collection) = api::collections::Collection::new(name) {
+            return self.state.allocate(Object::Collection(collection));
+        }
+        let class = self.program.classes.get(name).ok_or("класс не найден")?;
+        self.initialize(class,depth)?;
+        let fields = initial(class,false)?;
+        self.charge(fields.len())?;
+        self.state.allocate(Object::Instance { class: name.clone(), fields })
+    }
+
+    pub fn named(&mut self, owner: &str, name: &str, desc: &str, args: Vec<Value>) -> Result<Option<Value>> {
+        let key = Member { owner: owner.into(), name: name.into(), desc: desc.into() };
+        let method = self.program.method(&key).ok_or_else(|| format!("нет метода {key}"))?;
+        self.method(method, args, 0)
+    }
+
+    pub fn callback(&mut self, cb: &Callback, args: Vec<Value>) -> Result<Option<Value>> {
+        if let Some(key) = &cb.method {
+            let mut values = vec![cb.receiver.clone()];
+            values.extend(args);
+            return self.named(&key.owner,&key.name,&key.desc,values);
+        }
+        let Object::Lambda { site, captured } = self.state.get(&cb.receiver)? else {
+            return Err("ожидается ссылка на обработчик".into());
+        };
+        if site.params != args.len() { return Err(format!("неверное число аргументов {}",site.name)); }
+        // Например, Consumer<String> может ссылаться на builder::append.
+        // Для void отбрасываем результат метода, но сохраняем его ошибки.
+        let discard = site.descriptor.ends_with(")V");
+        let target = site.target.clone();
+        let mut values = captured.clone();
+        values.extend(args);
+        let result = self.call(&target, values, 0)?;
+        if discard { Ok(None) } else { Ok(result) }
+    }
+
+    fn call(&mut self, call: &Call, mut args: Vec<Value>, depth: usize) -> Result<Option<Value>> {
+        if depth >= MAX_DEPTH { return Err("превышена глубина вызовов JAR".into()); }
+        check_call(call, &args)?;
+        let receiver = call.mode != Mode::Static;
+        let result = if let Some(method) = self.program.method(&call.member) {
+            self.method(method, args, depth)?
+        } else {
+            self.charge(4 + args.len())?;
+            let this = if receiver { Some(args.remove(0)) } else { None };
+            api::invoke(self, &call.member, this, &args).map_err(|e| format!("{} ({e})",call.member))?
+        };
+        match &result {
+            Some(v) => v.check(call.sig.result)?,
+            None if call.sig.result != Type::Void => return Err(format!("нет результата {}",call.member)),
+            _ => (),
+        }
+        Ok(result)
+    }
+
+    fn method(&mut self, method: &Method, args: Vec<Value>, depth: usize) -> Result<Option<Value>> {
+        if depth >= MAX_DEPTH { return Err("превышена глубина вызовов JAR".into()); }
+        let mut values = args.into_iter();
+        self.charge(1 + method.locals + method.stack)?;
+        let mut locals = vec![None;method.locals];
+        let mut index = 0;
+        if !method.static_ {
+            let this = values.next().ok_or("отсутствует получатель метода")?;
+            if !matches!(self.state.get(&this)?, Object::Instance { class,.. } if class == &method.key.owner) {
+                return Err(format!("неверный получатель {}",method.key));
+            }
+            locals[index] = Some(this);
+            index += 1;
+        } else {
+            let class = self.program.classes.get(&method.key.owner).ok_or("не найден класс")?;
+            self.initialize(class,depth)?;
+        }
+        for ty in method.signature.args.iter() {
+            let v = values.next().ok_or("недостаточно аргументов метода")?;
+            v.check(*ty)?;
+            locals[index] = Some(v);
+            index += ty.width();
+        }
+        if values.next().is_some() { return Err("лишний аргумент метода".into()); }
+        let mut stack = Vec::with_capacity(method.stack);
+        let mut pc = 0;
+        loop {
+            self.charge(1)?;
+            let op = method.ops.get(pc).ok_or("конец метода без возврата")?;
+            pc += 1;
+            match op {
+                Op::Null => stack.push(Value::Null),
+                Op::Const(lit) => stack.push(Value::literal(lit)?),
+                Op::Load(i,ty) => {
+                    let v = locals[*i].as_ref().ok_or("локальная переменная ещё не задана")?;
+                    v.check(*ty)?;
+                    stack.push(v.clone());
+                }
+                Op::Store(i,ty) => {
+                    let v = pop(&mut stack)?;
+                    v.check(*ty)?;
+                    store_local(&mut locals, *i, v)?;
+                }
+                Op::Increment(i,delta) => {
+                    let n = locals[*i].as_ref().ok_or("iinc без начального значения")?.int()?;
+                    locals[*i] = Some(Value::Int(n.wrapping_add(*delta)));
+                }
+                Op::Duplicate => {
+                    let v = pop_one(&mut stack)?;
+                    stack.extend([v.clone(), v]);
+                }
+                Op::Drop => { pop_one(&mut stack)?; }
+                Op::DropTwo => pop_two(&mut stack)?,
+                Op::Swap => {
+                    let a = pop_one(&mut stack)?;
+                    let b = pop_one(&mut stack)?;
+                    stack.extend([a,b]);
+                }
+                Op::Math(op) => {
+                    let b = pop(&mut stack)?.int()?;
+                    let a = pop(&mut stack)?.int()?;
+                    stack.push(Value::Int(int_math(*op,a,b)?));
+                }
+                Op::Negate => {
+                    let a = pop(&mut stack)?.int()?;
+                    stack.push(Value::Int(a.wrapping_neg()));
+                }
+                Op::IntToLong => {
+                    let a = pop(&mut stack)?.int()?;
+                    stack.push(Value::Long(i64::from(a)));
+                }
+                Op::LongToInt => {
+                    let a = pop(&mut stack)?.long()?;
+                    stack.push(Value::Int(a as i32));
+                }
+                Op::ArrayNew|Op::StringArrayNew => {
+                    let n = pop(&mut stack)?.int()?;
+                    if !(0..=256).contains(&n) { return Err("неверный размер массива".into()); }
+                    self.charge(n as usize)?;
+                    let values = vec![Value::Null; n as usize];
+                    let array = if matches!(op, Op::StringArrayNew) { Object::StringArray(values) }
+                        else { Object::Array(values) };
+                    stack.push(self.state.allocate(array)?);
+                }
+                Op::ArrayLength => {
+                    let array = pop(&mut stack)?;
+                    let (Object::Array(a) | Object::StringArray(a)) = self.state.get(&array)? else {
+                        return Err("ожидается массив".into());
+                    };
+                    stack.push(Value::Int(a.len() as i32));
+                }
+                Op::ArrayGet|Op::ArrayPut => {
+                    let value = if matches!(op,Op::ArrayPut) { Some(pop(&mut stack)?) } else { None };
+                    let at = pop(&mut stack)?.int()? as usize;
+                    let array = pop(&mut stack)?;
+                    if let Some(v) = array_access(self.state.get_mut(&array)?, at, value)? { stack.push(v); }
+                }
+                Op::New(name) => stack.push(self.new_object(name,depth)?),
+                Op::Cast(ty)|Op::InstanceOf(ty) => {
+                    let value = pop(&mut stack)?;
+                    value.check(Type::Ref)?;
+                    let valid = api::instance(self, &value, ty)?;
+                    if matches!(op,Op::Cast(_)) {
+                        if !valid && value != Value::Null { return Err(format!("объект не имеет тип {ty}")); }
+                        stack.push(value);
+                    } else { stack.push(Value::Int(i32::from(valid))); }
+                }
+                Op::Field { key, write, static_ } => {
+                    if *static_ && let Some(handle) = api::constant(key) {
+                        stack.push(Value::Host(handle));
+                        continue;
+                    }
+                    let to_write = if *write { Some(pop(&mut stack)?) } else { None };
+                    let slot = if *static_ {
+                        let class = self.program.classes.get(&key.owner).ok_or("нет класса статического поля")?;
+                        self.initialize(class, depth)?;
+                        self.state.static_field(key)
+                    } else {
+                        let owner = pop(&mut stack)?;
+                        let Object::Instance { fields,.. } = self.state.get_mut(&owner)? else { return Err("нет полей объекта".into()) };
+                        fields.get_mut(key)
+                    }.ok_or_else(|| format!("нет поля {key}"))?;
+                    if let Some(v) = to_write {
+                        v.check(class_type(slot))?;
+                        *slot = narrow(v, &key.desc);
+                    } else { stack.push(slot.clone()); }
+                }
+                Op::Branch(cond,dst) => if branch(*cond,&mut stack)? { pc = *dst; },
+                Op::Switch(cases,default) => {
+                    let n = pop(&mut stack)?.int()?;
+                    pc = cases.binary_search_by_key(&n, |(key,_)| *key).map(|i| cases[i].1).unwrap_or(*default);
+                }
+                Op::Call(call) => {
+                    let args = last(&mut stack,call.inputs())?;
+                    if let Some(v) = self.call(call,args,depth+1)? { stack.push(v); }
+                }
+                Op::Lambda(site) => {
+                    let captured = last(&mut stack, site.captures.len())?;
+                    for (v, ty) in captured.iter().zip(site.captures.iter()) { v.check(*ty)?; }
+                    stack.push(self.state.allocate(Object::Lambda { site: (**site).clone(), captured })?);
+                }
+                Op::Concat(site) => {
+                    let values = last(&mut stack,site.sig.args.len())?;
+                    let mut args = values.iter().zip(site.sig.args.iter()).zip(&site.tags);
+                    let mut constants = site.constants.iter();
+                    let mut text = String::new();
+                    for c in site.recipe.chars() {
+                        match c {
+                            '\u{1}' => {
+                                let ((v,t),tag) = args.next().ok_or("нет аргумента конкатенации")?;
+                                v.check(*t)?;
+                                text.push_str(&api::stringify(v,*tag)?);
+                            }
+                            '\u{2}' => text.push_str(constants.next().ok_or("нет константы строки")?),
+                            _ => text.push(c),
+                        }
+                        if text.len() > MAX_STRING { return Err("слишком длинная строка".into()); }
+                    }
+                    self.charge(text.len() / 8)?;
+                    stack.push(Value::text(text)?);
+                }
+                Op::Return(ty) => {
+                    if *ty == Type::Void { return Ok(None); }
+                    let v = pop(&mut stack)?;
+                    v.check(*ty)?;
+                    return Ok(Some(narrow(v, &method.key.desc)));
+                }
+            }
+        }
+    }
+}
+
+fn class_type(v: &Value) -> Type {
+    match v { Value::Int(_) => Type::Int, Value::Long(_) => Type::Long, _ => Type::Ref }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_constructor_and_bound_references_distinguish_null_and_void() {
+        use crate::runtime::{Program, State};
+        use crate::translate::Lambda;
+
+        let owner: Text = "java/lang/StringBuilder".into();
+        let method = |name: &str, desc: &str, mode| {
+            Call::new(Member { owner: owner.clone(), name: name.into(), desc: desc.into() }, mode).unwrap()
+        };
+        let init = method("<init>", "(Ljava/lang/String;)V", Mode::Special);
+        let append = method("append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", Mode::Virtual);
+        let program = Program {
+            descriptor: crate::descriptor::Descriptor {
+                info: crate::Info { name: "probe".into(), version: "1".into(), kind: crate::Kind::Fabric },
+                display_name: "Probe".into(), description: None, permissions: Default::default(),
+                entries: vec![], commands: vec![],
+            },
+            classes: BTreeMap::new(),
+            bindings: [&init, &append].into_iter().map(|call| {
+                (call.member.clone(), api::resolve(&call.member, false, call.mode).unwrap())
+            }).collect(),
+        };
+        let mut state = State::default();
+        let mut run = Run {
+            program: &program, state: &mut state, input: Default::default(), output: Default::default(),
+            fuel: 50_000, enabling: false, completing: false,
+        };
+        let bad = run.new_object(&owner, 0).unwrap();
+        assert!(run.call(&init, vec![bad, Value::Null], 0).is_err());
+        let builder = run.new_object(&owner, 0).unwrap();
+        assert_eq!(run.call(&init, vec![builder.clone(), Value::text("x").unwrap()], 0), Ok(None));
+
+        // Одна ссылка на метод в двух контекстах. В обоих случаях append
+        // должен добавить текст "null", но только Function вернёт сам объект.
+        for (interface, name, descriptor, expected) in [
+            ("java/util/function/Consumer", "accept", "(Ljava/lang/Object;)V", None),
+            ("java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", Some(builder.clone())),
+        ] {
+            let site = Lambda {
+                target: append.clone(), interface: interface.into(), name: name.into(),
+                descriptor: descriptor.into(), captures: vec![Type::Ref].into(), params: 1,
+            };
+            let receiver = run.state.allocate(Object::Lambda { site, captured: vec![builder.clone()] }).unwrap();
+            let cb = Callback::function(&receiver);
+            assert_eq!(run.callback(&cb, vec![Value::Null]), Ok(expected));
+            let full = Value::text("a".repeat(MAX_STRING)).unwrap();
+            assert!(run.callback(&cb, vec![full]).is_err());
+        }
+        assert!(matches!(run.state.get(&builder).unwrap(), Object::Buffer(s) if s == "xnullnull"));
+    }
+
+    #[test]
+    fn array_writes_use_the_allocated_component_type() {
+        let mut strings = Object::StringArray(vec![Value::Null]);
+        let text = Value::text("пример").unwrap();
+        assert_eq!(array_access(&mut strings, 0, Some(text.clone())), Ok(None));
+        assert!(array_access(&mut strings, 0, Some(Value::Ref(0))).is_err());
+        assert_eq!(array_access(&mut strings, 0, None), Ok(Some(text)));
+        assert_eq!(array_access(&mut strings, 0, Some(Value::Null)), Ok(None));
+        assert_eq!(array_access(&mut strings, 0, None), Ok(Some(Value::Null)));
+        let mut objects = Object::Array(vec![Value::Null]);
+        assert_eq!(array_access(&mut objects, 0, Some(Value::Ref(1))), Ok(None));
+        assert!(array_access(&mut objects, 0, Some(Value::Int(1))).is_err());
+        assert!(array_access(&mut objects, usize::MAX, None).is_err());
+        assert_eq!(array_access(&mut objects, 0, None), Ok(Some(Value::Ref(1))));
+    }
+
+    #[test]
+    fn long_locals_invalidate_both_overlapping_positions() {
+        let mut locals = vec![Some(Value::Int(7)); 4];
+        store_local(&mut locals, 1, Value::Long(-1)).unwrap();
+        assert_eq!(locals, [Some(Value::Int(7)), Some(Value::Long(-1)), None, Some(Value::Int(7))]);
+        store_local(&mut locals, 2, Value::Long(9)).unwrap();
+        assert_eq!(locals, [Some(Value::Int(7)), None, Some(Value::Long(9)), None]);
+        store_local(&mut locals, 3, Value::Null).unwrap();
+        assert_eq!(locals[2], None);
+        assert!(store_local(&mut locals, 3, Value::Long(7)).is_err());
+    }
+
+    #[test]
+    fn slot_categories_and_reference_checks_are_strict() {
+        let mut stack = vec![Value::Int(1), Value::Null, Value::Long(7)];
+        pop_two(&mut stack).unwrap();
+        assert_eq!(stack.len(), 2);
+        pop_two(&mut stack).unwrap();
+        assert!(stack.is_empty());
+        assert!(pop_two(&mut vec![Value::Long(7), Value::Null]).is_err());
+        assert!(pop_one(&mut vec![Value::Long(42)]).is_err());
+        let key = Member { owner: "java/lang/String".into(), name: "length".into(), desc: "()I".into() };
+        let call = Call::new(key, Mode::Virtual).unwrap();
+        for v in [Value::Int(1), Value::Long(1)] {
+            assert!(check_call(&call, std::slice::from_ref(&v)).is_err());
+            assert!(branch(Condition::Null(true), &mut vec![v.clone()]).is_err());
+            assert!(branch(Condition::Refs(false), &mut vec![Value::Null, v]).is_err());
+        }
+        assert!(check_call(&call, &[Value::Null]).is_err());
+        assert!(check_call(&call, &[Value::text("я").unwrap()]).is_ok());
+        assert!(branch(Condition::Null(true), &mut vec![Value::Null]).unwrap());
+    }
+
+    #[test]
+    fn narrow_integer_fields_and_returns_use_the_descriptor() {
+        assert_eq!(narrow(Value::Int(2), "()Z"), Value::Int(0));
+        assert_eq!(narrow(Value::Int(-1), "Z"), Value::Int(1));
+        assert_eq!(narrow(Value::Int(255), "B"), Value::Int(-1));
+        assert_eq!(narrow(Value::Int(-1), "()C"), Value::Int(65535));
+        assert_eq!(narrow(Value::Int(32768), "S"), Value::Int(-32768));
+        assert_eq!(narrow(Value::Int(32768), "I"), Value::Int(32768));
+    }
+
+    #[test]
+    fn arithmetic_matches_java_overflow_and_shift_width() {
+        assert_eq!(int_math(Math::Add,i32::MAX,1).unwrap(),i32::MIN);
+        assert_eq!(int_math(Math::Div,i32::MIN,-1).unwrap(),i32::MIN);
+        assert_eq!(int_math(Math::UnsignedShr,-1,33).unwrap(),i32::MAX);
+        assert!(int_math(Math::Rem,2,0).is_err());
+    }
+}

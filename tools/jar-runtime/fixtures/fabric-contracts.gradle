@@ -1,0 +1,94 @@
+// Компилируем только свои пробы. Публичные сигнатуры Fabric взяты из contracts/fabric.json.
+// Каждому событию явно сопоставлен тип слушателя, стёртый в дескрипторе поля Event.
+def inventory = new groovy.json.JsonSlurper().parse(project.file('../contracts/fabric.json'), 'UTF-8')
+def declarations = project.ext.signatures
+def eventType = 'net.fabricmc.fabric.api.event.Event'
+def callback = { String owner ->
+    def matches = inventory.methods.findAll { it.owner == owner && !it['static'] }
+    if (matches.size() != 1) throw new GradleException("Неоднозначный обработчик Fabric " + owner)
+    def method = matches.first()
+    String descriptor = method.descriptor
+    // В выбранных событиях все параметры ссылочные, результат void или boolean.
+    if (!descriptor.matches('\\((?:L[a-zA-Z0-9_/$]+;)*\\)[VZ]')) {
+        throw new GradleException("Неизвестный дескриптор Fabric " + descriptor)
+    }
+    def args = []
+    descriptor.substring(1, descriptor.indexOf(')')).tokenize(';').eachWithIndex { type, i ->
+        String name = type.substring(1).replace('/', '.').replace('$', '.')
+        if (name == 'com.mojang.brigadier.CommandDispatcher') {
+            name += '<net.minecraft.commands.CommandSourceStack>'
+        }
+        args << (name + ' arg' + i)
+    }
+    def result = descriptor.endsWith('V') ? 'void' : 'boolean'
+    return result + ' ' + method.name + '(' + args.join(', ') + ');'
+}
+def eventField = { String owner, String field, String listener ->
+    if (!inventory.fields.any { it.owner == owner && it.name == field && it['static'] &&
+            it.descriptor == 'Lnet/fabricmc/fabric/api/event/Event;' }) {
+        throw new GradleException("Нет поля Fabric " + owner + '.' + field)
+    }
+    return "public static final ${eventType}<${listener}> ${field} = null;"
+}
+
+['ModInitializer', 'DedicatedServerModInitializer'].each { name ->
+    declarations['net.fabricmc.api.' + name] =
+        "public interface ${name} { " + callback('net/fabricmc/api/' + name) + ' }'
+}
+declarations['net.fabricmc.api.EnvType'] = 'public enum EnvType { CLIENT, SERVER }'
+declarations['net.fabricmc.loader.api.FabricLoader'] = '''public interface FabricLoader {
+    static FabricLoader getInstance() { throw new AssertionError(); }
+    net.fabricmc.api.EnvType getEnvironmentType();
+    boolean isDevelopmentEnvironment();
+    boolean isModLoaded(String id);
+    java.util.Optional<ModContainer> getModContainer(String id);
+    java.util.Collection<ModContainer> getAllMods();
+}'''
+declarations['net.fabricmc.loader.api.ModContainer'] = '''public interface ModContainer {
+    net.fabricmc.loader.api.metadata.ModMetadata getMetadata();
+}'''
+declarations['net.fabricmc.loader.api.metadata.ModMetadata'] = '''public interface ModMetadata {
+    String getId();
+    String getName();
+    String getDescription();
+    net.fabricmc.loader.api.Version getVersion();
+}'''
+declarations['net.fabricmc.loader.api.Version'] = 'public interface Version { String getFriendlyString(); }'
+declarations[eventType] = 'public abstract class Event<T> { public abstract void register(T handler); }'
+declarations['net.fabricmc.fabric.api.networking.v1.PacketSender'] = 'public interface PacketSender {}'
+
+def hooks = new groovy.json.JsonSlurper().parse(project.file('../contracts/fabric-events.json'), 'UTF-8')
+def events = [:]
+hooks.each { spec ->
+    def (owner, field, listener) = spec
+    if (listener) {
+        if (!events.containsKey(owner)) events[owner] = [:]
+        events[owner][field] = listener
+    }
+}
+events.each { suffix, fields ->
+    String full = 'net.fabricmc.fabric.api.' + suffix
+    String owner = full.replace('.', '/')
+    String name = full.substring(full.lastIndexOf('.') + 1)
+    def body = fields.collect { field, listener ->
+        def method = callback(owner + '$' + listener)
+        "public interface ${listener} { ${method} }\n    " + eventField(owner, field, listener)
+    }
+    declarations[full] = "public final class ${name} {\n    " + body.join('\n    ') + '\n}'
+}
+def command = 'net/fabricmc/fabric/api/command/v2/CommandRegistrationCallback'
+declarations[command.replace('/', '.')] = 'public interface CommandRegistrationCallback {\n    ' +
+    eventField(command, 'EVENT', 'CommandRegistrationCallback') + '\n    ' + callback(command) + '\n}'
+
+// Для аргументов достаточно объявить типы. Методы игры здесь не нужны.
+[
+    'server.MinecraftServer', 'server.level.ServerPlayer', 'server.network.ServerGamePacketListenerImpl',
+    'world.level.Level', 'world.entity.player.Player', 'world.level.block.state.BlockState',
+    'world.level.block.entity.BlockEntity', 'core.BlockPos', 'commands.CommandSourceStack'
+].each { name ->
+    declarations.putIfAbsent('net.minecraft.' + name,
+        'public abstract class ' + name.substring(name.lastIndexOf('.') + 1) + ' {}')
+}
+declarations.putIfAbsent('net.minecraft.commands.CommandBuildContext', 'public interface CommandBuildContext {}')
+declarations.putIfAbsent('net.minecraft.commands.Commands',
+    'public final class Commands { public enum CommandSelection {} }')

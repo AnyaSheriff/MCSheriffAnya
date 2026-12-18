@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "modinfo",
+  "version": "2.3.4-test",
+  "name": "Mod Info",
+  "description": "Пример мода",
+  "environment": "server",
+  "entrypoints": {"main": ["probe.ModInfo"]},
+  "depends": {"minecraft": "1.21.11", "fabricloader": "*", "fabric-entity-events-v1": "*"}
+}

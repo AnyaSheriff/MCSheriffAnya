@@ -172,7 +172,7 @@ verification. Earlier tick-by-tick 26.1.2 results do not establish full 26.3 par
 | Commands | ✅ | Vanilla commands, command blocks, datapack functions, scoreboards |
 | Weather | ✅ | |
 | Known differences | 🟡 | Enderman stare, shulker bullets, riptide side effects, mace wind burst particles |
-| Plugins | 🟡 | WebAssembly plugins and modules, hot `/plugman`, API `mcsa:api` (WIT) — [docs/plugins.md](docs/plugins.md). Java plugin translation via TeaVM/Jar2WASM is available for a supported API subset; new 26.3 Material coverage is partial, with no full Paper/Bukkit compatibility |
+| Plugins | 🟡 | [WebAssembly plugins, modules and TeaVM](docs/plugins.md). [Experimental direct JAR loading](tools/jar-runtime/README.md) for a limited set of Bukkit plugins in `plugins/` and Fabric server mods in `mods/`. No JVM required. Mixins and general modpack support remain open. |
 | Client mods | 🟡 | Selected 1.21.11 features for AppleSkin, PatPat and the FourLegacy demo. [Installation and limits](docs/mods.md). Server mod JARs cannot run directly. |
 | Multiple protocol versions | 🟡 | Java 26.3 and 1.21.11 clients can share a 26.3 world. [Tested interactions and remaining gaps](tools/protocol-bridge/observations-shared-survival.md). |
 | Ender chests, shulker boxes | ❌ | |
@@ -274,17 +274,17 @@ docker attach "$(docker compose ps -q mcsa)"
 docker compose stop
 ```
 
-The named volume at `/data` keeps `world/` (including `world/playerdata/`),
-`config/`, `ops.json`, `auth.db`, `logs/`, `skins/`, `plugins/`, and `modules/`.
+The named volume at `/data` keeps the world, player data, server settings,
+access lists, `auth.db`, `logs/`, `skins/`, `plugins/`, `mods/`, and `modules/`.
 Compose creates its own project-prefixed volume; `docker compose down` preserves
 it, while `docker compose down -v` deletes it.
 
-The first start creates `/data/config/server.properties` and
+The first start on an empty volume creates `/data/server.properties` and
 `/data/config/mcsa.properties`. Stop the server before editing them in the volume,
 then use `docker start mcsa` or `docker compose up -d`. For convenient host editing,
 replace `mcsa-data:/data` with `./mcsa-data:/data` (an absolute host path with
 `docker run`), create that directory first, and make it writable by UID/GID
-`10001:10001`. Edit `mcsa-data/config/server.properties` for Java settings and
+`10001:10001`. Edit `mcsa-data/server.properties` for Java settings and
 `mcsa-data/config/mcsa.properties` for MCSA settings, including `bedrock-port`.
 Java uses **25565/TCP**; Bedrock needs **19132/UDP** published and allowed through
 the firewall. If you change an internal port, update the mapping too.
@@ -304,8 +304,11 @@ changing the backend address. Keep `viaproxy=false` and connect directly. Native
 compatibility covers selected older client versions; full 1.12.2 play is not
 claimed. See [version compatibility](docs/java-multiversion.md).
 
-- `config/server.properties` — the same keys and format as the original
-  server. Nothing from it is hard-coded.
+- Fresh installs use `server.properties`. Existing installs and panels with
+  `config/server.properties` keep using it, even when both files exist.
+  New worlds store player data under `world/players/data/` and terrain under
+  `world/dimensions/minecraft/<dimension>/region/`. Existing worlds keep
+  their original paths. See the [folder layout](docs/server-layout.md).
 - `config/mcsa.properties` (MCSheriffAnya.properties, same `key=value` format as `server.properties`) — MCSheriffAnya's own settings: `debug`; `prefetch-chunks` / `prefetch-at-once` — how far[...]
 - `config/skins.toml` — which skin sources to use (Mojang, Ely.by) and whether to upload Bedrock player skins to Mojang via MineSkin so Java players can see them.
 - `ops.json` — operators, the original format.

@@ -156,6 +156,10 @@ pub struct Outcome {
 
 /// Выполнить функцию от имени `source`. None — функции нет.
 pub fn run_function(id: &str, source: &Source, shared: &Shared) -> Option<Outcome> {
+    run_function_as(id, source, source, shared)
+}
+
+fn run_function_as(id: &str, source: &Source, authority: &Source, shared: &Shared) -> Option<Outcome> {
     let file = shared.functions.lock().expect("функции захвачены другим потоком").function_file(id)?;
     let lines = lines_of(&file);
 
@@ -180,7 +184,7 @@ pub fn run_function(id: &str, source: &Source, shared: &Shared) -> Option<Outcom
                 break;
             }
             ["return", "run", rest @ ..] => {
-                let answer = crate::commands::run(&rest.join(" "), source, shared);
+                let answer = crate::commands::run_as(&rest.join(" "), source, authority, shared);
                 match answer.result {
                     Some(value) => outcome.returned = Some(value),
                     None => outcome.failed = true,
@@ -195,7 +199,7 @@ pub fn run_function(id: &str, source: &Source, shared: &Shared) -> Option<Outcom
             _ => {
                 // Ответы команд функции никому не показываются (у оригинала
                 // функции молчат: sendCommandFeedback только у вызова).
-                crate::commands::run(line, source, shared);
+                crate::commands::run_as(line, source, authority, shared);
             }
         }
     }
@@ -219,7 +223,7 @@ fn fail(key: &str, with: Vec<Value>) -> Answer {
 }
 
 /// `function <имя>` и `function #<метка>`.
-pub fn function_command(words: &[&str], source: &Source, shared: &Shared) -> Answer {
+pub fn function_command(words: &[&str], source: &Source, authority: &Source, shared: &Shared) -> Answer {
     let Some(&target) = words.first() else {
         return fail("command.unknown.argument", vec![literal("function")]);
     };
@@ -239,7 +243,7 @@ pub fn function_command(words: &[&str], source: &Source, shared: &Shared) -> Ans
     let mut returned = None;
 
     for id in &ids {
-        match run_function(id, source, shared) {
+        match run_function_as(id, source, authority, shared) {
             Some(outcome) => {
                 ran += 1;
                 total += outcome.commands;
@@ -374,10 +378,10 @@ pub fn datapack_command(words: &[&str], shared: &Shared) -> Answer {
 }
 
 /// `return <число>|fail|run …` вне функции: итог команды (вики, return).
-pub fn return_command(words: &[&str], source: &Source, shared: &Shared) -> Answer {
+pub fn return_command(words: &[&str], source: &Source, authority: &Source, shared: &Shared) -> Answer {
     match words {
         ["fail"] => Answer { reply: String::new(), effect: Effect::None, component: None, rich: Vec::new(), result: None },
-        ["run", rest @ ..] => crate::commands::run(&rest.join(" "), source, shared),
+        ["run", rest @ ..] => crate::commands::run_as(&rest.join(" "), source, authority, shared),
         [value] => match value.parse::<i32>() {
             Ok(value) => Answer { reply: String::new(), effect: Effect::None, component: None, rich: Vec::new(), result: Some(value) },
             Err(_) => fail("command.unknown.argument", vec![literal(value)]),

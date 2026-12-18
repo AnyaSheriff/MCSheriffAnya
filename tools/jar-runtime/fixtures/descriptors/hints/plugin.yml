@@ -1,0 +1,22 @@
+name: HintsProbe
+version: '1.0'
+main: probe.HintsPlugin
+api-version: '1.21'
+commands:
+  hints:
+    aliases: [hx]
+    description: Подсказки цветов
+  hintop:
+    aliases: [hxo]
+    permission: hints.operator
+  hintreset:
+    description: Снятие обработчика
+  hintlambda:
+    description: Подсказки лямбды
+  hintexec:
+    description: Подсказки исполнителя
+  hintplain:
+    description: Исполнитель без собственных подсказок
+permissions:
+  hints.operator:
+    default: op

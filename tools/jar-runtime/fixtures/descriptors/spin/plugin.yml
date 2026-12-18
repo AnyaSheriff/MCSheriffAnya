@@ -1,0 +1,5 @@
+name: spin
+main: probe.SpinPlugin
+version: 1
+commands:
+  jarspin: {}

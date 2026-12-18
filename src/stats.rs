@@ -13,12 +13,12 @@
 // чёрному ящику (jump 23, drop 24, damage_taken 28, deaths 32 и др.).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::network::varint::encode_varint;
 
 /// Каталог файлов статистики.
-pub const DIRECTORY: &str = "world/players/stats";
+const DIRECTORY: &str = "players/stats";
 
 /// Версия данных, как её пишет оригинал 26.1.2 в файлы игроков.
 pub const DATA_VERSION: i32 = 4790;
@@ -268,7 +268,7 @@ impl Stats {
     }
 
     pub fn path_for(uuid: &[u8; 16]) -> PathBuf {
-        Path::new(DIRECTORY).join(format!("{}.json", crate::network::login::format_uuid(uuid)))
+        crate::layout::world().join(DIRECTORY).join(format!("{}.json", crate::network::login::format_uuid(uuid)))
     }
 
     pub fn load(uuid: &[u8; 16]) -> Stats {

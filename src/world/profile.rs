@@ -32,6 +32,10 @@ pub struct SaveFormat {
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub schema: u32,
+    /// Расположение папок не меняет байты региона и файла игрока.
+    /// Прежнее ядро отклонит неизвестное поле и не начнёт пустой мир поверх нового.
+    #[serde(default, skip_serializing_if = "crate::layout::Directories::is_legacy")]
+    pub directories: crate::layout::Directories,
     pub save_format: SaveFormat,
     pub registry_id: String,
     pub gameplay_version: String,
@@ -101,6 +105,9 @@ fn identifier(value: &str) -> bool {
 
 fn validate(manifest: &Manifest) -> Result<(), Error> {
     if manifest.schema != MANIFEST_SCHEMA { return Err(Error::UnknownSchema(manifest.schema)); }
+    if !manifest.directories.is_legacy() && manifest.gameplay_version != "26.3" {
+        return Err(Error::InvalidField("directories"));
+    }
     if !identifier(&manifest.gameplay_version) { return Err(Error::InvalidField("gameplay_version")); }
     if !identifier(&manifest.registry_id) { return Err(Error::InvalidField("registry_id")); }
     if manifest.snapshot_id.len() != 32
@@ -334,6 +341,7 @@ mod tests {
 
     fn manifest(profile: &ProfileDescriptor) -> Manifest {
         Manifest {
+            directories: Default::default(),
             schema: MANIFEST_SCHEMA, save_format: profile.save_format,
             registry_id: profile.registry_id.clone(), gameplay_version: profile.gameplay_version.clone(),
             snapshot_id: "0123456789abcdef0123456789abcdef".into(),

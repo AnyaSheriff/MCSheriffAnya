@@ -68,7 +68,8 @@ jobs:
           PY
           python3 -B - <<'PY'
           import hashlib, sys
-          expected = '6508363c084753b8b60f779a7b7fae6f4222fa6b6c900ddbaa6575ea36fbe1f8'
+          from pathlib import Path
+          expected = Path('.github/release-lock.sha256').read_text(encoding='ascii').strip()
           digest = hashlib.sha256(open('Cargo.lock','rb').read()).hexdigest()
           if digest != expected: sys.exit(f'unexpected dependency lock digest: {digest}')
           print('dependency lock digest verified')

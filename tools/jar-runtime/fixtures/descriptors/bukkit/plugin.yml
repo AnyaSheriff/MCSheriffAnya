@@ -1,0 +1,15 @@
+name: JarWelcome
+version: '1.0'
+main: probe.WelcomePlugin
+api-version: '1.21'
+commands:
+  jarhi:
+    permission: jarwelcome.hi
+    description: Проверка входа игрока
+    usage: /<command> <слово>
+    aliases: [jhi, ja]
+  jaradmin:
+    permission: jarwelcome.admin
+permissions:
+  jarwelcome.hi:
+    default: true

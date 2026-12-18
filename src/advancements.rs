@@ -12,14 +12,14 @@
 // Advancements: видимые достижения, их условия и время выполнения.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use serde_json::{Value, json};
 
 use crate::network::varint::{encode_string, encode_varint};
 
-pub const DIRECTORY: &str = "world/players/advancements";
+const DIRECTORY: &str = "players/advancements";
 
 /// Update Advancements (minecraft-data 26.1: advancements).
 pub const UPDATE_ADVANCEMENTS: i32 = 0x82;
@@ -650,7 +650,7 @@ impl AdvState {
     }
 
     pub fn path_for(uuid: &[u8; 16]) -> PathBuf {
-        Path::new(DIRECTORY).join(format!("{}.json", crate::network::login::format_uuid(uuid)))
+        crate::layout::world().join(DIRECTORY).join(format!("{}.json", crate::network::login::format_uuid(uuid)))
     }
 
     pub fn load(uuid: &[u8; 16]) -> AdvState {

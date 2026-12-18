@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "aa_late",
+  "version": "1.0",
+  "environment": "server",
+  "entrypoints": {
+    "mcsa": [
+      "probe.StartupLate"
+    ]
+  }
+}

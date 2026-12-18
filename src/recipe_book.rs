@@ -419,7 +419,7 @@ impl Book {
     }
 
     fn path(uuid: &[u8; 16]) -> std::path::PathBuf {
-        std::path::Path::new("world/players/recipes").join(format!("{}.json", crate::network::login::format_uuid(uuid)))
+        crate::layout::world().join("players/recipes").join(format!("{}.json", crate::network::login::format_uuid(uuid)))
     }
     pub fn load(uuid: &[u8; 16]) -> Self {
         std::fs::read_to_string(Self::path(uuid)).ok().and_then(|text| Self::from_json(&text)).unwrap_or_default()

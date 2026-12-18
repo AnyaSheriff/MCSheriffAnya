@@ -471,7 +471,7 @@ fn component_arg(words: &[&str], from: usize) -> Result<Value, Out> {
 // ---- вход ----
 
 /// Выполнить команду этой группы. `line` — команда целиком без косой черты.
-pub fn run(line: &str, source: &Source, shared: &Shared) -> Answer {
+pub fn run(line: &str, source: &Source, authority: &Source, shared: &Shared) -> Answer {
     let words: Vec<&str> = line.split_whitespace().collect();
     let Some(&name) = words.first() else {
         return silent(0);
@@ -484,11 +484,11 @@ pub fn run(line: &str, source: &Source, shared: &Shared) -> Answer {
         "bossbar" => bossbar_command(&words[1..], source, shared),
         "trigger" => trigger_command(&words[1..], source, shared),
         "teammsg" | "tm" => return teammsg(&words[1..], source, shared),
-        "function" => return crate::functions::function_command(&words[1..], source, shared),
+        "function" => return crate::functions::function_command(&words[1..], source, authority, shared),
         "schedule" => return crate::functions::schedule_command(&words[1..], shared),
         "datapack" => return crate::functions::datapack_command(&words[1..], shared),
-        "return" => return crate::functions::return_command(&words[1..], source, shared),
-        "execute" => return execute(&words[1..], source, shared),
+        "return" => return crate::functions::return_command(&words[1..], source, authority, shared),
+        "execute" => return execute(&words[1..], source, authority, shared),
         _ => Err(bad(name)),
     };
 
@@ -1297,7 +1297,7 @@ fn teammsg(words: &[&str], source: &Source, shared: &Shared) -> Answer {
 
 /// `execute …`: as, if/unless score|entity|block, store result|success
 /// score|bossbar, run. Остальные подкоманды — в src/commands.rs (`in`).
-fn execute(words: &[&str], source: &Source, shared: &Shared) -> Answer {
+fn execute(words: &[&str], source: &Source, authority: &Source, shared: &Shared) -> Answer {
     let mut sources = vec![clone_source(source)];
     let mut stores: Vec<(bool, Store)> = Vec::new();
     let mut at = 0;
@@ -1413,7 +1413,7 @@ fn execute(words: &[&str], source: &Source, shared: &Shared) -> Answer {
                 let mut successes = 0;
 
                 for source in &sources {
-                    let answer = crate::commands::run(&command, source, shared);
+                    let answer = crate::commands::run_as(&command, source, authority, shared);
                     let ok = answer.result.is_some();
                     successes += i32::from(ok);
                     for (success_only, store) in &stores {

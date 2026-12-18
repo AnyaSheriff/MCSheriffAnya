@@ -21,6 +21,7 @@ impl Drop for Fixture {
 fn current_manifest() -> profile::Manifest {
     let current = profile::current_profile();
     profile::Manifest {
+        directories: Default::default(),
         schema: profile::MANIFEST_SCHEMA,
         save_format: current.save_format,
         registry_id: current.registry_id,
@@ -529,6 +530,65 @@ fn windows_lock_excludes_process_preserves_file_and_releases_after_drop() {
     drop(inherited);
     assert_eq!(fs::read(&lock).unwrap(), b"persistent-lock-marker");
     assert!(!fixture.world().exists());
+}
+
+#[cfg(windows)]
+fn windows_alias(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    // У некоторых томов нет коротких имён, тогда Windows вернёт исходное.
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: входная строка заканчивается нулём, выходной буфер указан в UTF-16.
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    assert!(len > 0 && len < buffer.len(), "{}", io::Error::last_os_error());
+    let short = PathBuf::from(OsString::from_wide(&buffer[..len]));
+    path.with_file_name(short.file_name().unwrap())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_short_world_name_uses_the_same_storage_and_lock() {
+    let fixture = Fixture::new();
+    let world = fixture.0.join("Shared Survival World");
+    let version = mcsa_protocol::JavaVersion::V26_3;
+    let guard = prepare_for_version(&world, version).unwrap();
+    let alias = windows_alias(&world);
+    let short = alias.file_name().unwrap();
+    let config = format!("level-name={}\n", short.to_str().unwrap());
+    let properties = fixture.0.join(crate::layout::PROPERTIES);
+    fs::write(&properties, &config).unwrap();
+    let server = crate::layout::Server::detect(&fixture.0).unwrap();
+    assert_eq!(fixture.0.join(server.world), world);
+    assert_eq!(fs::read_to_string(properties).unwrap(), config);
+    assert_eq!(prepare_for_version(&alias, version).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+    if alias != world {
+        // Пока брали замок для ещё отсутствующей папки, имя занял другой мир.
+        let before = fixture.0.canonicalize().unwrap().join(short);
+        assert!(check_locked_directory(&alias, &before).is_err());
+        assert!(!fixture.0.join(format!(".mcsa-{}.lock", short.to_str().unwrap())).exists());
+    }
+    let lock = fixture.0.join(".mcsa-Shared Survival World.lock");
+    let lock_alias = windows_alias(&lock);
+    assert_eq!(prepare(&lock_alias).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    drop(guard);
+    let _guard = prepare_for_version(&alias, version).unwrap();
+    assert_eq!(prepare_for_version(&world, version).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_short_name_cannot_select_a_reserved_directory() {
+    let fixture = Fixture::new();
+    let reserved = fixture.0.join("crash-reports");
+    fs::create_dir(&reserved).unwrap();
+    let alias = windows_alias(&reserved);
+    let name = alias.file_name().unwrap().to_str().unwrap();
+    fs::write(fixture.0.join(crate::layout::PROPERTIES), format!("level-name={name}\n")).unwrap();
+    assert!(crate::layout::Server::detect(&fixture.0).is_err());
+    assert_eq!(fs::read_dir(reserved).unwrap().count(), 0);
 }
 
 #[cfg(windows)]

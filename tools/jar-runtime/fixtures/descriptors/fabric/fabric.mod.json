@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "tunnels",
+  "version": "1.0",
+  "environment": "server",
+  "entrypoints": {
+    "main": ["probe.TunnelMod"],
+    "server": [{"adapter": "default", "value": "probe.TunnelMod"}],
+    "client": ["probe.ClientOnly"]
+  },
+  "depends": {"minecraft": "1.21.11", "fabric-api": "*", "fabricloader": "*"}
+}

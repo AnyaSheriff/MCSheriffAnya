@@ -522,6 +522,7 @@ impl BedrockWorld {
         }
 
         shared.chat.lock().expect("чат захвачен другим потоком").push(format!("{} зашёл на сервер", identity.name));
+        crate::usercache::remember(&identity.name, &identity.uuid);
         crate::plugins::player_join(&shared, &identity.name);
         let seed = 0u64;
 
@@ -2216,16 +2217,21 @@ impl BedrockWorld {
             // Сломал. В выживании из блока выпадает предмет — как у Java.
             BREAK => {
                 // Те же отменяемые события, что у Java. Плагин вызывается без замка мира.
+                let mut after = None;
                 if crate::plugins::active() {
-                    let block = format!("minecraft:{}", crate::blocks::block_at_state(world.get_block(x, y, z)).unwrap_or("air"));
+                    let state = world.get_block(x, y, z);
+                    let block = format!("minecraft:{}", crate::blocks::block_at_state(state).unwrap_or("air"));
                     drop(world);
-                    let denied = crate::plugins::PlayerView::find(&self.shared, &self.identity.name)
-                        .is_some_and(|view| crate::plugins::block_break(&view, (x, y, z), &block) == crate::plugins::Verdict::Deny);
+                    let (verdict, notify) = crate::plugins::PlayerView::find(&self.shared, &self.identity.name)
+                        .map_or((crate::plugins::Verdict::Allow, None), |view|
+                            crate::plugins::block_break(&view, (x, y, z), &block));
                     world = self.shared.world_in(self.dimension).lock().expect("мир захвачен другим потоком");
-                    if denied || self.refusal(&world, kind, action.position, target).is_some() {
+                    if verdict == crate::plugins::Verdict::Deny || world.get_block(x, y, z) != state
+                        || self.refusal(&world, kind, action.position, target).is_some() {
                         connection.send(&self.restore(&world, &[action.position, target]));
                         return;
                     }
+                    after = notify;
                 }
                 // Особый динамит помнит свой вид до слома: выпадет он же.
                 let pot = world.pot((x,y,z));
@@ -2239,8 +2245,9 @@ impl BedrockWorld {
                 if crate::blocks::block_at_state(original) == Some("turtle_egg") {
                     // Как у Java: ломается одно яйцо кладки; Silk сохраняет
                     // ровно его, в creative исчезает вся кладка без добычи.
-                    if creative { world.set_block(x, y, z, crate::world::AIR); }
-                    else { crate::mob::water::eggs::break_one(&mut world, (x, y, z)); }
+                    let changed = if creative { world.set_block(x, y, z, crate::world::AIR) }
+                        else { crate::mob::water::eggs::break_one(&mut world, (x, y, z)) };
+                    if !changed { return; }
                     crate::redstone::settle(&mut world);
                     drop(world);
                     if !creative && silk && tile_drops && let Some(item) = crate::blocks::item_named("turtle_egg") {
@@ -2248,6 +2255,7 @@ impl BedrockWorld {
                             self.shared.next_entity_id(), crate::inventory::Stack::new(item, 1),
                             (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5), (0.0, 0.2, 0.0), crate::items::MINED_DELAY);
                     }
+                    if let Some(event) = after { event.fire(); }
                     return;
                 }
                 if crate::mob::arthropod::releases(original, !creative, silk, tile_drops) {
@@ -2290,11 +2298,13 @@ impl BedrockWorld {
                 }
 
                 if let Some(sides) = pot {
+                    drop(world);
                     if !self.creative() && self.shared.block_drops.load(std::sync::atomic::Ordering::Relaxed) {
                         for stack in crate::pottery::drops_with_data(sides,pot_data,tool) {
                             self.shared.items_in(self.dimension).lock().expect("предметы").drop_item(self.shared.next_entity_id(),stack,(x as f64+0.5,y as f64+0.25,z as f64+0.5),(0.0,0.2,0.0),crate::items::MINED_DELAY);
                         }
                     }
+                    if let Some(event) = after { event.fire(); }
                     return;
                 }
                 if !self.creative() && self.shared.block_drops.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2323,7 +2333,8 @@ impl BedrockWorld {
                             crate::items::MINED_DELAY,
                         );
                     }
-                }
+                } else { drop(world); }
+                if let Some(event) = after { event.fire(); }
             }
             // Щёлкнул по блоку предметом — если предмет ставит блок, ставим.
             _ => {
@@ -4478,6 +4489,8 @@ impl BedrockWorld {
             self.throw_out(left);
         }
 
+        // Событие выхода как у Java идёт до сохранения данных игрока.
+        crate::network::play::player_leaving(&self.shared, &self.identity.name, &self.identity.uuid);
         // При выходе — в любом случае, даже если ничего не изменилось.
         self.saved = None;
         self.save_if_changed();

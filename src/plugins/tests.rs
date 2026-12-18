@@ -433,6 +433,32 @@ fn plugman_and_plugin_commands_go_through_the_command_runner() {
     shared.ops.lock().unwrap().give(&[1; 16], "Первый", crate::ops::HIGHEST_LEVEL);
     assert!(crate::commands::run("plugman list", &player, &shared).reply.contains("hello"));
 
+    // Регистрация после enable должна обновить дерево у уже вошедших игроков.
+    let manager = super::plugman::Manager::Player([1; 16]);
+    let register = |host: &mut Host| {
+        use super::api::mcsa::api::command::{CommandSpec, Host as _};
+        host.loaded[0].store.data_mut().register(CommandSpec {
+            name: "late".into(), description: String::new(), usage: String::new(), level: 4, permission: None,
+        })
+    };
+    let before = super::command_generation();
+    super::enabled::with_host_always(manager, register).unwrap().unwrap().unwrap();
+    let after = super::command_generation();
+    assert_ne!(before, after);
+    assert!(super::command_names(&shared, &[1;16]).iter().any(|name| name == "late"));
+    assert!(super::enabled::with_host_always(manager, register).unwrap().unwrap().is_err());
+    assert_eq!(super::command_generation(), after);
+
+    // Запрос уже прошёл начальную проверку, но к моменту выполнения
+    // полномочия отозваны. Обработчик на потоке плагинов не должен вызываться.
+    assert!(manager.allowed(&shared));
+    shared.ops.lock().unwrap().take_away(None, "Первый");
+    let result = super::enabled::with_host_always(manager, |_| true);
+    assert!(matches!(result, Some(Err(message)) if message.contains("нет прав")));
+    assert!(!super::command_names(&shared, &[1;16]).iter().any(|name| name == "late"));
+    assert_eq!(super::tab_complete(&shared, &[1;16], "late "), Some(Vec::new()));
+    assert_eq!(crate::commands::run("late", &player, &shared).result, None);
+
     super::shutdown();
     assert!(!super::active());
     println!("{DONE}");
@@ -665,7 +691,7 @@ fn translated_bukkit_jars() {
     assert!(host.is_loaded("java-command"), "отсутствие готового игрока не должно выгружать компонент");
     java_info(&shared);
     assert!(host.run_command(sender.clone(), "javahello", &[]).unwrap().0);
-    assert_eq!(host.complete(sender.clone(), 4, "javahello", vec!["java-tab".into()]).unwrap(), vec!["java-tab-ok", "java-tab-two"]);
+    assert_eq!(host.complete(sender.clone(), "javahello", vec!["java-tab".into()]).unwrap(), vec!["java-tab-ok", "java-tab-two"]);
     host.player_join(&view());
     assert_eq!(host.damage(&view(), "CUSTOM", 4.0), Some(1.0));
     assert_eq!(host.damage(&view(), "FALL", 5.0), None);
@@ -744,6 +770,11 @@ fn bukkit_host_operations_remain_typed_and_bounded() {
     let ctx = host.loaded[0].store.data_mut();
     let uuid = crate::network::login::format_uuid(&[1;16]);
     assert_eq!(ctx.operator_level(uuid.clone()), Some(0));
+    for (raw, expected) in [(-1, 0), (256, 4)] {
+        shared.ops.lock().unwrap().give(&[1; 16], "Первый", raw);
+        assert_eq!(ctx.operator_level(uuid.clone()), Some(expected));
+    }
+    shared.ops.lock().unwrap().take_away(None, "Первый");
     assert_eq!(ctx.operator_level("ошибка".into()), None);
     shared.players.lock().unwrap().ui.info.insert([1;16], crate::presentation::Info { health: 20.0, max_health: 20.0, ..Default::default() });
     for value in [f64::NAN, f64::INFINITY, -1.0, 20.1] { assert!(ctx.set_health(uuid.clone(), value).is_err()); }

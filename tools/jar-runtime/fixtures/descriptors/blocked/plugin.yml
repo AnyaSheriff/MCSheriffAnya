@@ -1,0 +1,3 @@
+name: blocked
+main: probe.BlockedPlugin
+version: 1

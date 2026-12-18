@@ -61,6 +61,8 @@ fn headless_default_263_reaches_world_guard_without_saving_config() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("запуск мира остановлен"), "{stdout}\n{error}");
     assert!(error.contains("java-version=26.3"), "{error}");
+    assert!(error.contains("неверный JSON манифеста мира"), "{error}");
+    assert!(!error.contains("--upgrade-world-26.3"), "{error}");
     assert!(!stdout.contains("Запуск остановлен до выбора"));
     assert!(!stdout.contains("Сервер запущен"));
     assert_eq!(tree(&root.0.join("world")), before);

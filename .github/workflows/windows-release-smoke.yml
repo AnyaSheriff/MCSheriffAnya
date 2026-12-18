@@ -26,7 +26,7 @@ jobs:
           python tools/fetch-release-lock.py
           if ($LASTEXITCODE -ne 0) { throw "Release lock preparation failed: $LASTEXITCODE" }
           $sha = (Get-FileHash Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($sha -ne '6508363c084753b8b60f779a7b7fae6f4222fa6b6c900ddbaa6575ea36fbe1f8') { throw 'Pinned Cargo.lock mismatch' }
+          if ($sha -cne (Get-Content -Raw -LiteralPath .github/release-lock.sha256).Trim()) { throw 'Pinned Cargo.lock mismatch' }
           Copy-Item Cargo.lock $out
           @{ source = (git rev-parse HEAD); lockSha256 = $sha; runnerOs = [Environment]::OSVersion.VersionString; scope = 'Hosted Windows with preinstalled VC runtime; clean physical Win10 not proven' } | ConvertTo-Json | Set-Content "$out/source.json"
       - name: Install NASM
@@ -144,7 +144,8 @@ jobs:
               } finally { $client.Dispose() }
             }
             if (-not $ready) { throw 'No protocol 777 status within 60 seconds' }
-            if (-not (Test-Path -LiteralPath (Join-Path $work 'config/server.properties'))) { throw 'Fresh config/server.properties was not created' }
+            if (-not (Test-Path -LiteralPath (Join-Path $work 'server.properties'))) { throw 'Fresh server.properties was not created' }
+            if (Test-Path -LiteralPath (Join-Path $work 'config/server.properties')) { throw 'Duplicate server.properties on fresh start' }
             $report.ready = $true
             $process.StandardInput.WriteLine('stop')
             $process.StandardInput.Flush()
@@ -180,10 +181,10 @@ jobs:
         shell: pwsh
         run: |
           & "$env:RUNNER_TEMP/mcsa-smoke.ps1" -ExePath "$env:RUNNER_TEMP/released.exe" -Label baseline -Baseline -WorkPath "$env:RUNNER_TEMP/MCSA baseline папка"
-      - name: Test Windows world locks including rival child process
+      - name: Test Windows world locks, new and existing directories, and settings
         shell: pwsh
         run: |
-          cargo test --release --locked --bin mcsheriffanya world::startup::tests -- --nocapture 2>&1 | Tee-Object "$env:RUNNER_TEMP/windows-release-smoke-evidence/cargo-test.log"
+          cargo test --release --locked --bin mcsheriffanya -- --nocapture world::startup::tests layout::tests:: config::server_properties::tests:: log::file::tests:: usercache::tests:: 2>&1 | Tee-Object "$env:RUNNER_TEMP/windows-release-smoke-evidence/cargo-test.log"
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed: $LASTEXITCODE" }
       - name: Build actual candidate
         shell: pwsh

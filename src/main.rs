@@ -1,7 +1,7 @@
 // Точка входа сервера.
 //
 // Шаг 3: сервер теперь умеет:
-// - загружать (и при необходимости создавать) config/server.properties;
+// - загружать (и при необходимости создавать) server.properties;
 // - разбирать пакет Handshake;
 // - при next_state=1 (Status) отвечать на Status Request корректным
 //   JSON-описанием сервера (Server List Ping) и отвечать Pong на Ping;
@@ -19,6 +19,8 @@ mod http;
 mod colors;
 mod bedrock;
 mod config;
+mod layout;
+mod usercache;
 mod world;
 mod blocks;
 mod blocks_table;
@@ -154,26 +156,32 @@ use network::status::handle_status;
 use shared::Shared;
 use world::World;
 
-/// Путь к файлу настроек сервера относительно рабочей директории процесса.
-const SERVER_PROPERTIES_PATH: &str = "config/server.properties";
-
-/// Путь к файлу мира. Мир лежит рядом с настройками, в директории world.
-const WORLD_PATH: &str = "world";
-
 fn main() -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let args: Vec<_> = std::env::args_os().collect();
-        if args.get(1).is_some_and(|v| v == "--upgrade-world-26.3") {
-            return match args.as_slice() {
-                [_, _, world] => world::migration::upgrade(Path::new(world)),
-                [_, _, source, world] if source == "--from-main-26.1.2" =>
-                    world::migration::upgrade_from_main_26_1_2(Path::new(world)),
-                _ => Err(io::Error::new(io::ErrorKind::InvalidInput,
-                    "usage: --upgrade-world-26.3 [--from-main-26.1.2] WORLD")),
-            };
-        }
+    let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|v| v == "--check-jars") {
+        #[cfg(feature = "plugins")]
+        return match args.as_slice() {
+            [_, _] => plugins::check_jars(Path::new(".")),
+            [_, _, root] => plugins::check_jars(Path::new(root)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "использование: --check-jars [папка сервера]")),
+        };
+        #[cfg(not(feature = "plugins"))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "в этой сборке нет поддержки JAR"));
     }
+    if args.get(1).is_some_and(|v| v == "--upgrade-world-26.3") {
+        #[cfg(target_os = "linux")]
+        return match args.as_slice() {
+            [_, _, world] => world::migration::upgrade(Path::new(world)),
+            [_, _, source, world] if source == "--from-main-26.1.2" =>
+                world::migration::upgrade_from_main_26_1_2(Path::new(world)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "использование: --upgrade-world-26.3 [--from-main-26.1.2] WORLD")),
+        };
+        #[cfg(not(target_os = "linux"))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "перенос мира через --upgrade-world-26.3 доступен в сборке для Linux"));
+    }
+    let paths = layout::install()?;
     let prepared = config::first_start::prepare(Path::new("."))?;
     let first_start = prepared.first_start;
     // Проверяем настройки до загрузки мира; stdin для первоначальной настройки не нужен.
@@ -181,8 +189,17 @@ fn main() -> io::Result<()> {
     settings.validate()?;
     // Проверяем мир до создания каталогов, слушателей и фоновых писателей.
     // Замок живёт дольше runtime; session.lock измерений остаются отдельными.
-    let world_guard = world::startup::prepare_for_version(Path::new(WORLD_PATH), settings.java_version.expect("проверенная версия"))
-        .map_err(|error| io::Error::new(error.kind(), format!("{error}. Для переноса старого мира сохраните резервную копию и выполните mcsheriffanya --upgrade-world-26.3 world; затем укажите java-version=26.3")))?;
+    let version = settings.java_version.expect("проверенная версия");
+    let world_guard = if paths.preferred.is_legacy() {
+        world::startup::prepare_with_directories(&paths.world, version, paths.preferred)
+    } else {
+        world::startup::prepare_for_version(&paths.world, version)
+    }.map_err(|error| io::Error::new(error.kind(), format!(
+        "{error} (java-version={}, папка «{}»)", version.name(), paths.world.display())))?;
+    let mut dimensions = vec![Dimension::Overworld];
+    if settings.enable_nether { dimensions.push(Dimension::Nether); }
+    if settings.enable_end { dimensions.push(Dimension::End); }
+    world_guard.directories.check(&paths.world, &dimensions)?;
     prepared.save()?;
     log_debug!("Проверка заявленного профиля мира: {:?}", world_guard.check);
     if !world_guard.has_exclusive_lock() {
@@ -210,14 +227,21 @@ fn main() -> io::Result<()> {
         })
         .build()?;
 
-    runtime.block_on(server(settings, first_start))
+    runtime.block_on(server(settings, first_start, world_guard.directories))
 }
 
-async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool) -> io::Result<()> {
+async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool, directories: layout::Directories) -> io::Result<()> {
     let started = Instant::now();
+    let root = layout::world();
+    if let Err(e) = log::start_file(Path::new("logs")) {
+        log_warn!("Не удалось открыть logs/latest.log ({})", e);
+    }
 
     // Первые строки — как у обычного сервера: что за сервер, что грузим.
     log_info!("Запуск сервера MCSheriffAnya");
+    if layout::properties() == layout::LEGACY_PROPERTIES && Path::new(layout::PROPERTIES).exists() {
+        log_warn!("Найдены два файла настроек. Использую config/server.properties и папку world. Корневой server.properties, включая level-name, пропущен.");
+    }
 
     match tick::tick_core().filter(|_| !settings.parallel_dimension_ticks && !settings.experimental_parallel_mobs) {
         Some(core) => log_info!(
@@ -232,7 +256,8 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
     log_info!("Загрузка настроек");
 
     // Создаём необходимые рабочие директории, если их ещё нет.
-    ensure_directories(&["config", "world", "logs", playerdata::DIRECTORY, skins::DIRECTORY])?;
+    ensure_directories(&["config", "logs", skins::DIRECTORY])?;
+    directories.create_common(root)?;
 
     // Свои настройки — отдельно от server.properties: тот должен выглядеть
     // как у обычного сервера.
@@ -258,7 +283,9 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
     skins::prepare(Path::new(skins::DIRECTORY));
 
     // Загружаем настройки сервера (файл создаётся с дефолтами, если его нет).
-    let mut properties = load_server_properties(SERVER_PROPERTIES_PATH)?;
+    let mut properties = load_server_properties(layout::properties())?;
+    commands_admin::prepare_lists(Path::new("."))?;
+    usercache::start();
     commands_admin::configure_startup_game_mode(properties.game_mode);
     log_debug!(
         "Конфигурация загружена: motd=\"{}\", max-players={}, server-port={}, \
@@ -285,15 +312,23 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
     // задачами tokio::spawn, обрабатывающими разные подключения.
     let properties = Arc::new(properties);
 
+    // SERVER_STARTING уже получен модами до открытия файлов измерений.
+    // Обработчики ещё не могут обращаться к миру.
+    let prepared_plugins = plugins::prepare_start(settings.jar_runtime);
+
     // Всё, что подключения делят между собой: мир, список игроков и чат.
     // Обычный мир и Незер: у Незера своя папка внутри папки мира, как у
     // оригинала, и то же семя.
     let catalog = gameplay_catalog::Catalog::for_version(primary);
-    let open_world = |path: &Path, seed, kind| {
+    let open_world = |dimension: Dimension, seed, kind| {
+        if !directories.is_legacy() {
+            return World::open_files(layout::Storage::dimension(root, dimension), seed, kind, catalog);
+        }
+        let path = dimension.folder(root);
         if primary == network::NATIVE_VERSION { World::open(path, seed, kind) }
         else { World::open_with_catalog(path, seed, kind, catalog) }
     };
-    let overworld = open_world(Path::new(WORLD_PATH), properties.level_seed, properties.world_kind)?;
+    let overworld = open_world(Dimension::Overworld, properties.level_seed, properties.world_kind)?;
     // Структуры для достижений используют ленивый неизменяемый кэш.
     // Прогреваем его в своём потоке: расчёт стартов занимает секунды, и
     // запуск сервера его не ждёт.
@@ -304,12 +339,12 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
         eprintln!("NET_TIMING stage=startup_progression us={}", warming.elapsed().as_micros());
     }
     let nether = if settings.enable_nether { open_world(
-        &Dimension::Nether.folder(Path::new(WORLD_PATH)),
+        Dimension::Nether,
         Some(overworld.seed()),
         WorldKind::Nether,
     )? } else { World::in_memory_with_catalog(catalog) };
     let end = if settings.enable_end { open_world(
-        &Dimension::End.folder(Path::new(WORLD_PATH)),
+        Dimension::End,
         Some(overworld.seed()),
         WorldKind::End,
     )? } else { World::in_memory_with_catalog(catalog) };
@@ -320,13 +355,13 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
         overworld,
         nether,
         end,
-        PathBuf::from(playerdata::DIRECTORY),
+        directories.players(root),
         PathBuf::from(skins::DIRECTORY),
         (*properties).clone(),
         ops::Ops::open(std::path::Path::new(ops::FILE)),
         skin_settings,
     );
-    *shared.maps.lock().expect("карты") = maps::Maps::open(Path::new(WORLD_PATH))?;
+    *shared.maps.lock().expect("карты") = maps::Maps::open(&directories.maps(root))?;
     shared.settings = settings.clone();
     for dimension in shared.enabled_dimensions() {
         let mut world = shared.world_in(dimension).lock().expect("мир");
@@ -336,8 +371,11 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
     if settings.auth_enabled && !properties.online_mode {
         shared.auth = Some(Arc::new(auth::Service::open(Path::new("auth.db"))?));
     }
-    shared.scoreboard = std::sync::Mutex::new(scoreboard::Scoreboard::open(Path::new(WORLD_PATH)));
-    shared.functions = std::sync::Mutex::new(functions::Functions::new(Path::new(WORLD_PATH)));
+    shared.scoreboard = std::sync::Mutex::new(if directories.is_legacy() {
+        scoreboard::Scoreboard::open(root)
+    } else {
+        scoreboard::Scoreboard::open_data(&directories.scoreboard(root))
+    });
     let shared = Arc::new(shared);
     // Предметы восстанавливаются до функций, плагинов, такта и первого входа.
     shared.load_ground_items()?;
@@ -357,8 +395,8 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
     // Функции метки `#minecraft:load` — при запуске.
     functions::load(&shared);
 
-    // Плагины и модули (plugins/, modules/): грузятся до первого игрока.
-    plugins::start(Arc::clone(&shared));
+    // Плагины и модули из plugins/, mods/ и modules/ грузятся до первого игрока.
+    plugins::start(Arc::clone(&shared), prepared_plugins);
 
     // Остановка сервера: консоль сообщает о ней, а ждёт её вот этот приёмник.
     let (shutdown_sender, mut shutdown) = watch::channel(false);
@@ -439,12 +477,14 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
     // Последовательность как у обычного сервера: остановка, игроки, мир.
     // Игроки пишутся каждый своим подключением при выходе — поэтому всех
     // выгоняем и ждём, пока подключения их запишут и уйдут из списка.
-    if let Some(via) = &mut via { via.stop().await; }
     log_info!("Остановка сервера");
+    plugins::begin_stopping();
+    if let Some(via) = &mut via { via.stop().await; }
     log_info!("Сохранение игроков");
     kick_everyone(&shared).await;
+    usercache::save();
     // Плагины выгружаются до записи мира: им есть что дописать.
-    plugins::shutdown();
+    plugins::before_save();
     log_info!("Сохранение мира");
     for dimension in shared.enabled_dimensions() {
         let mut world = shared.world_in(dimension).lock().expect("мир захвачен другим потоком");
@@ -458,6 +498,7 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
     let ground_saved = shared.save_ground_items().is_ok();
     save_scoreboard(&shared);
     if ground_saved { log_info!("Мир сохранён"); }
+    plugins::shutdown();
 
     // Терминал был переключён на посимвольный ввод — возвращаем как было,
     // иначе в нём потом не видно, что набираешь.
@@ -481,20 +522,17 @@ fn adopt_old_identity(shared: &Shared, name: &str, sent: &[u8; 16], uuid: &[u8; 
         return;
     }
 
-    let directory = Path::new(playerdata::DIRECTORY);
+    let directory = &shared.playerdata;
     let old = playerdata::path_for(directory, sent);
     let new = playerdata::path_for(directory, uuid);
 
-    if !new.exists() && old.exists() {
-        match std::fs::copy(&old, &new) {
-            Ok(_) => log_info!(
-                "Файл игрока {} перенесён на опознаватель {} (был {})",
-                name,
-                format_uuid(uuid),
-                format_uuid(sent)
-            ),
-            Err(error) => log_warn!("Не удалось перенести файл игрока {}: {}", name, error),
-        }
+    match playerdata::adopt_file(&old, &new) {
+        Ok(true) => log_info!(
+            "Файл игрока {} перенесён на опознаватель {} (был {})",
+            name, format_uuid(uuid), format_uuid(sent)
+        ),
+        Ok(false) => {}
+        Err(error) => log_warn!("Не удалось перенести файл игрока {}: {}", name, error),
     }
 
     shared

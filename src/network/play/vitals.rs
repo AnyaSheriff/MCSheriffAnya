@@ -217,7 +217,7 @@ struct Meta {
 pub(super) struct Net {
     /// Протокол дерева команд и последний действительно отправленный допуск.
     pub command_protocol: i32,
-    pub command_access: Option<(i32, bool)>,
+    pub command_access: Option<(i32, bool, usize)>,
     pub completion_budget: super::command_completion::CompletionBudget,
     pub hits: Vec<Pending>,
     /// Урон, что сейчас применяется, уже разослан остальным (см. `Pending::announced`).

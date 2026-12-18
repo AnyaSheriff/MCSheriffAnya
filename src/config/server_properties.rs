@@ -1,4 +1,4 @@
-// Загрузка и парсинг файла config/server.properties.
+// Загрузка server.properties, в старых установках — config/server.properties.
 //
 // Формат файла — key=value, по одной паре на строку.
 // Строки, начинающиеся с '#', и пустые строки считаются комментариями
@@ -130,7 +130,7 @@ impl Default for ServerProperties {
 pub fn load_server_properties(path: &str) -> io::Result<ServerProperties> {
     let file_path = Path::new(path);
 
-    if !file_path.exists() {
+    if !file_path.try_exists()? {
         create_default_properties(file_path)?;
     }
 
@@ -280,12 +280,58 @@ fn distance(values: &HashMap<String, String>, key: &str, default: i32) -> i32 {
         .unwrap_or(default)
 }
 
+// Метка UTF-8 относится ко всему файлу, а не к первому ключу.
+// При записи оставляем её на месте, даже если перед ключом добавится комментарий.
+fn split_bom(text: &str) -> (&str, &str) {
+    match text.strip_prefix('\u{feff}') {
+        Some(body) => ("\u{feff}", body),
+        None => ("", text),
+    }
+}
+
+pub(super) fn line_ending(text: &str) -> &'static str {
+    match text.split_once('\n') {
+        Some((head, _)) if head.ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
+}
+
+fn split_ending(line: &str) -> (&str, &str) {
+    if let Some(body) = line.strip_suffix("\r\n") { (body, "\r\n") }
+    else if let Some(body) = line.strip_suffix('\n') { (body, "\n") }
+    else { (line, "") }
+}
+
+/// Правим только выбранное свойство. У существующих строк сохраняем даже
+/// разные окончания, для новых берём первое окончание в файле.
+pub(crate) fn update_property(original: &str, key: &str, value: &str) -> String {
+    let (bom, body) = split_bom(original);
+    let mut updated = String::from(bom);
+    let mut done = false;
+    for line in body.split_inclusive('\n') {
+        if line.split_once('=').is_some_and(|(name, _)| name.trim() == key) {
+            let (_, end) = split_ending(line);
+            updated.push_str(&format!("{key}={value}{end}"));
+            done = true;
+        } else {
+            updated.push_str(line);
+        }
+    }
+    if !done {
+        let end = line_ending(body);
+        if !body.is_empty() && !body.ends_with('\n') { updated.push_str(end); }
+        updated.push_str(&format!("{key}={value}{end}"));
+    }
+    updated
+}
+
 /// Разбирает содержимое файла в формате key=value в HashMap.
 /// Пустые строки и строки, начинающиеся с '#', пропускаются.
 pub(crate) fn parse_properties(content: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
 
-    for line in content.lines() {
+    let (_, body) = split_bom(content);
+    for line in body.lines() {
         let trimmed = line.trim();
 
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -378,6 +424,7 @@ const DEFAULT_PROPERTIES: &[(&str, &str)] = &[
 /// Всё остальное в файле лежит для вида: имена и значения по умолчанию
 /// настоящие, но поведение за ними пока не стоит.
 const HONOURED: &[&str] = &[
+    "level-name",
     "motd",
     "gamemode",
     "max-players",
@@ -416,8 +463,10 @@ fn create_default_properties(path: &Path) -> io::Result<()> {
         content.push_str(&format!("{}={}\n", key, value));
     }
 
-    let mut file = fs::File::create(path)?;
+    // Между проверкой и созданием файл уже могла записать панель.
+    let mut file = fs::File::create_new(path)?;
     file.write_all(content.as_bytes())?;
+    file.sync_all()?;
 
     log_info!("Создан файл настроек по умолчанию: {}", path.display());
 
@@ -432,42 +481,132 @@ const HONOURED_NOTE: &str = "#Сервер пока слушается этих 
 
 /// Строка-пояснение целиком — с нынешним списком.
 fn honoured_note() -> String {
-    format!("{}{}.", HONOURED_NOTE, HONOURED.join(", "))
+    let keys = HONOURED.iter().copied().filter(|key|
+        *key != "level-name" || crate::layout::properties() != crate::layout::LEGACY_PROPERTIES);
+    format!("{}{}.", HONOURED_NOTE, keys.collect::<Vec<_>>().join(", "))
 }
 
 /// Строка-пояснение: где лежат настройки, которых у оригинала нет.
-const OWN_SETTINGS_NOTE: &str = "#Дополнительные настройки MCSheriffAnya (которых нет у оригинала) — в mcsa.properties рядом.";
+const OWN_SETTINGS_NOTE: &str = "#Дополнительные настройки MCSheriffAnya находятся в config/mcsa.properties.";
 
 /// Освежает пояснения в файле, созданном прежней версией сервера: старое
 /// название в первой строке, устаревший список настроек, которых сервер
 /// слушается, нет строки про mcsa.properties. Сами настройки не меняются.
 /// Не записалось — не беда, файл читается и так.
 fn refresh_notes(path: &Path, content: &str) {
-    let head = content.lines().take_while(|line| line.starts_with('#')).count();
-    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
-
-    for line in lines.iter_mut().take(head) {
-        if line.starts_with("#RustCraft server properties") {
-            *line = TITLE.to_string();
-        } else if line.starts_with(HONOURED_NOTE) {
-            *line = honoured_note();
+    let (bom, body) = split_bom(content);
+    let mut text = String::from(bom);
+    let mut head = 0;
+    for line in body.split_inclusive('\n').take_while(|line| line.starts_with('#')) {
+        let (comment, ending) = split_ending(line);
+        if comment.starts_with("#RustCraft server properties") {
+            text.push_str(TITLE);
+        } else if comment.starts_with(HONOURED_NOTE) {
+            text.push_str(&honoured_note());
+        } else if comment.starts_with("#Дополнительные настройки MCSheriffAnya (которых нет у оригинала)") {
+            text.push_str(OWN_SETTINGS_NOTE);
+        } else {
+            text.push_str(comment);
         }
+        text.push_str(ending);
+        head += line.len();
     }
-
     if !content.contains("mcsa.properties") {
-        lines.insert(head, OWN_SETTINGS_NOTE.to_string());
+        let ending = line_ending(body);
+        if head != 0 && !text.ends_with('\n') { text.push_str(ending); }
+        text.push_str(OWN_SETTINGS_NOTE);
+        if body.is_empty() || head != body.len() || body.ends_with('\n') { text.push_str(ending); }
     }
-
-    let mut text = lines.join("\n");
-    text.push('\n');
+    text.push_str(&body[head..]);
 
     if text == content {
         return;
     }
 
-    if let Err(error) = fs::write(path, text) {
+    if let Err(error) = replace_properties(path, content, &text) {
         log_warn!("{}: пояснения не обновлены: {}", path.display(), error);
     }
+}
+
+/// От level-name зависит выбор мира при следующем запуске. До публикации
+/// нового файла исходный должен пережить и обрыв записи, и нехватку места.
+pub(crate) fn replace_properties(path: &Path, original: &str, text: &str) -> io::Result<()> {
+    replace_with(path, original, |file| file.write_all(text.as_bytes()))
+}
+
+fn replace_with(path: &Path, original: &str, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    // При символьной ссылке заменяем сам файл в его каталоге, сохраняя
+    // выбранную администратором ссылку, в том числе относительную.
+    let target = path.canonicalize()?;
+    let meta = target.symlink_metadata()?;
+    crate::layout::check_world_file(&target, &meta, true)?;
+    if meta.permissions().readonly() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "файл настроек доступен только для чтения"));
+    }
+    // Одного права на запись в каталог недостаточно для правки настроек.
+    let mut access = fs::OpenOptions::new();
+    access.write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        access.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    drop(access.open(&target)?);
+
+    let mut nonce = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut nonce).map_err(|_| io::Error::other("не удалось выбрать имя временного файла"))?;
+    let temp = target.with_file_name(format!(".mcsa-properties-{:032x}.tmp", u128::from_le_bytes(nonce)));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let result = (|| {
+        write(&mut file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, fchown};
+            let fresh = file.metadata()?;
+            if (fresh.uid(), fresh.gid()) != (meta.uid(), meta.gid()) {
+                fchown(&file, Some(meta.uid()), Some(meta.gid()))?;
+            }
+        }
+        file.set_permissions(meta.permissions())?;
+        file.sync_all()?;
+        drop(file);
+
+        // Панель могла переключить ссылку или поменять файл вручную.
+        let current = target.symlink_metadata()?;
+        crate::layout::check_world_file(&target, &current, true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |m: &fs::Metadata| (m.dev(), m.ino(), m.uid(), m.gid());
+            if identity(&current) != identity(&meta) {
+                return Err(io::Error::other("файл настроек заменён во время записи"));
+            }
+        }
+        if path.canonicalize()? != target || current.permissions() != meta.permissions()
+            || fs::read(&target)? != original.as_bytes() {
+            return Err(io::Error::other("файл настроек изменился во время записи"));
+        }
+        fs::rename(&temp, &target)
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    // После rename новый файл уже виден. В случае ошибки синхронизации
+    // предупреждаем о риске при сбое питания, не откатываем настройку в памяти.
+    #[cfg(unix)]
+    if let Some(parent) = target.parent()
+        && let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+        log_warn!("{}: настройки записаны, каталог не синхронизирован ({})", path.display(), error);
+    }
+    Ok(())
 }
 
 /// Время создания файла — в том же виде, в каком его пишет оригинальный
@@ -557,6 +696,105 @@ fn boolean(values: &HashMap<String, String>, key: &str, default: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{Server, tests::Scratch};
+
+    #[test]
+    fn bom_on_first_world_key_survives_comment_refresh_and_restart() {
+        let dir = Scratch::new();
+        let path = dir.0.join("server.properties");
+        let body = "level-name = Мой мир\r\nmotd=Проверка\r\n# последняя строка";
+        fs::create_dir(dir.0.join("Мой мир")).unwrap();
+        fs::write(&path, format!("\u{feff}{body}")).unwrap();
+        let expected = format!("\u{feff}{OWN_SETTINGS_NOTE}\r\n{body}");
+        for _ in 0..2 {
+            assert_eq!(Server::detect(&dir.0).unwrap().world, Path::new("Мой мир"));
+            assert_eq!(load_server_properties(path.to_str().unwrap()).unwrap().motd, "Проверка");
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+            assert!(!dir.0.join("world").exists());
+        }
+    }
+
+    #[test]
+    fn header_updates_keep_bom_and_each_line_ending() {
+        let dir = Scratch::new();
+        let path = dir.0.join("server.properties");
+        let tail = "# заметка\nlevel-name=Север\r\nmotd=Остров";
+        let original = format!("\u{feff}#RustCraft server properties\r\n{tail}");
+        fs::write(&path, &original).unwrap();
+        refresh_notes(&path, &original);
+        assert_eq!(fs::read_to_string(path).unwrap(),
+            format!("\u{feff}{TITLE}\r\n# заметка\n{OWN_SETTINGS_NOTE}\r\nlevel-name=Север\r\nmotd=Остров"));
+    }
+
+    #[test]
+    fn interrupted_settings_write_preserves_the_world_on_restart() {
+        let dir = Scratch::new();
+        let path = dir.0.join("server.properties");
+        let original = "motd=Наш сервер\nlevel-name=Мой мир\n";
+        fs::write(&path, original).unwrap();
+        let result = replace_with(&path, original, |file| {
+            file.write_all(b"motd=partial")?;
+            Err(io::Error::other("обрыв записи"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(Server::detect(&dir.0).unwrap().world, Path::new("Мой мир"));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn concurrent_panel_changes_win_over_pending_settings() {
+        let dir = Scratch::new();
+        let path = dir.0.join("server.properties");
+        let original = "level-name=первый\n";
+        fs::write(&path, original).unwrap();
+        let result = replace_with(&path, original, |file| {
+            file.write_all(original.as_bytes())?;
+            fs::write(&path, "level-name=второй\n")
+        });
+        assert!(result.is_err());
+        assert_eq!(Server::detect(&dir.0).unwrap().world, Path::new("второй"));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn comment_refresh_preserves_relative_symlink_and_target_permissions() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let dir = Scratch::new();
+        let path = dir.0.join("server.properties");
+        let relative = Path::new("panel/settings");
+        let target = dir.0.join(relative);
+        fs::create_dir(dir.0.join("panel")).unwrap();
+        fs::write(&target, "level-name=Север\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(relative, &path).unwrap();
+        let before = target.metadata().unwrap();
+        load_server_properties(path.to_str().unwrap()).unwrap();
+        let after = target.metadata().unwrap();
+        assert_eq!(fs::read_link(&path).unwrap(), relative);
+        assert_eq!((after.uid(), after.gid(), after.mode()), (before.uid(), before.gid(), before.mode()));
+        assert!(fs::read_to_string(&target).unwrap().contains(OWN_SETTINGS_NOTE));
+        assert_eq!(Server::detect(&dir.0).unwrap().world, Path::new("Север"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_with_another_hardlink_or_read_only_mode_are_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new();
+        let path = dir.0.join("server.properties");
+        let other = dir.0.join("panel.properties");
+        let original = "level-name=Север\n";
+        fs::write(&path, original).unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        assert!(replace_properties(&path, original, "level-name=Юг\n").is_err());
+        assert_eq!(fs::read_to_string(&other).unwrap(), original);
+        fs::remove_file(other).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        load_server_properties(path.to_str().unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
 
     #[test]
     fn startup_game_mode_loader_applies_property_without_rewriting_it() {

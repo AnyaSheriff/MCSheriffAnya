@@ -4,7 +4,8 @@
 следующего входа. Считаются и Java, и Bedrock. После выхода последнего игрока
 ожидание начинается заново. Даже короткий вход и выход сбрасывает этот срок.
 
-Настройка находится в `config/server.properties`:
+Настройка находится в `server.properties`. Если уже есть
+`config/server.properties`, используйте его.
 
 ```properties
 pause-when-empty-seconds=300

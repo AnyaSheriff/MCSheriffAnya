@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "named_events",
+  "version": "1.0",
+  "environment": "server",
+  "entrypoints": {
+    "main": [
+      "probe.NamedEvents"
+    ],
+    "server": [
+      "probe.NamedEvents"
+    ]
+  },
+  "depends": {
+    "minecraft": "1.21.11",
+    "fabric-api": "*",
+    "fabric-entity-events-v1": "*",
+    "fabricloader": "*"
+  }
+}
