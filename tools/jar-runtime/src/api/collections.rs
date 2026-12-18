@@ -47,7 +47,7 @@ fn factory_kind(k: &Member) -> Option<Factory> {
 fn array_items<'a>(state: &'a State, args: &[Value]) -> Result<&'a [Value]> {
     let [array] = args else { return Err(INVALID.into()) };
     match state.get(array)? {
-        Object::Array(data) | Object::StringArray(data) => Ok(data),
+        Object::Array(data) | Object::StringArray(data) | Object::GuestArray { items:data, .. } => Ok(data),
         _ => Err("List.of ожидает массив ссылок".into()),
     }
 }
@@ -116,9 +116,9 @@ pub(crate) struct Collection {
 
 fn scalar(value: &Value) -> Result<()> {
     match value {
-        Value::Null | Value::Str(_) | Value::Host(Handle::Uuid(_) | Handle::BoxedInt(_)
+        Value::Null | Value::Str(_) | Value::Host(Handle::Uuid(_) | Handle::Class(_) | Handle::BoxedInt(_)
             | Handle::BoxedLong(_) | Handle::BoxedBool(_)) => Ok(()),
-        _ => Err("для сравнения нужны строка, UUID, Integer, Long, Boolean или null".into()),
+        _ => Err("для сравнения нужны строка, Class, UUID, Integer, Long, Boolean или null".into()),
     }
 }
 
@@ -272,7 +272,7 @@ impl Collection {
             return 1;
         }
         let bytes = |v: &Value| match v {
-            Value::Str(s) | Value::Host(Handle::Uuid(s)) => s.len(),
+            Value::Str(s) | Value::Host(Handle::Class(s) | Handle::Uuid(s)) => s.len(),
             _ => 0,
         };
         let scan = !self.is_list() || matches!(name, "contains" | "indexOf" | "lastIndexOf")

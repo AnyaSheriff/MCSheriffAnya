@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "decimal_consumer",
+  "version": "1.0",
+  "environment": "server",
+  "entrypoints": {"server": ["probe.consumer.DecimalConsumer"]}
+}

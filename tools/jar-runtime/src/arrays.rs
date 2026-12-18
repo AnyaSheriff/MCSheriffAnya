@@ -1,6 +1,6 @@
-//! Одномерные целочисленные массивы. JVMS §6.5 (newarray, baload/bastore).
-//! Элементы не содержат ссылок на объекты кучи. Слоты всегда хранят уже
-//! суженное значение, а не произвольное число, переданное на запись.
+//! Одномерные массивы. JVMS §6.5 (newarray, anewarray, baload/bastore).
+//! Слоты примитивов хранят уже суженное значение. В ссылочных массивах
+//! тип компонента сохраняется при приведении к типу родителя.
 use crate::Result;
 use crate::runtime::{Object, Value};
 
@@ -42,11 +42,16 @@ impl Primitive {
     }
 }
 
+/// У массива ссылок в имени класса записан дескриптор элемента.
+pub(crate) fn component(ty: &str) -> Option<&str> {
+    ty.strip_prefix("[L")?.strip_suffix(';')
+}
+
 impl Object {
     pub fn array_len(&self) -> Result<usize> {
         match self {
             Self::PrimitiveArray(a) => Ok(a.data.len()),
-            Self::Array(a) | Self::StringArray(a) => Ok(a.len()),
+            Self::Array(a) | Self::StringArray(a) | Self::GuestArray { items: a, .. } => Ok(a.len()),
             _ => Err("ожидается массив".into()),
         }
     }

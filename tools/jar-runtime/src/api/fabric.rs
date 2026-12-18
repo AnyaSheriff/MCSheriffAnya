@@ -107,7 +107,7 @@ mod tests {
 
     fn listener(event: &Event) -> Class {
         Class {
-            name: "probe/Named".into(), marker: false, parent: "java/lang/Object".into(), public: false,
+            name: "probe/Named".into(), form: crate::class::Form::Concrete, ancestors: vec![], dispatch: Default::default(), parent: "java/lang/Object".into(), public: false,
             interfaces: vec![event.interface.into()], fields: vec![], methods: vec![Method {
                 key: Member { owner: "probe/Named".into(), name: event.name.into(), desc: event.descriptor.into() },
                 signature: Signature::parse(event.descriptor).unwrap(), public: true, static_: false, event: None,

@@ -395,6 +395,7 @@ mod tests {
             let args: Vec<_> = sig.args.iter().map(|arg| match arg {
                 Type::Int => Int(2),
                 Type::Long => Long(2),
+                Type::Float | Type::Double => panic!("нужна отдельная проба вещественного формата"),
                 Type::Ref => text("11"),
                 Type::Void => unreachable!(),
             }).collect();

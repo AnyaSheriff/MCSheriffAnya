@@ -3,13 +3,17 @@
 mod bind;
 mod arrays;
 mod boxing;
+mod class_token;
 pub(crate) mod collections;
 pub(crate) mod fabric;
 pub(crate) mod fabric_metadata;
 mod math;
+mod floating;
 mod strings;
 pub(crate) mod style;
 pub(crate) use bind::{Builtin, constant, resolve};
+pub(crate) use arrays::{array_access, guest_clone};
+pub(crate) use class_token::known as known_class;
 
 use crate::class::Member;
 use crate::runtime::{Action, Callback, Handle, Hook, JAVA_PLUGIN, MAX_ACTIONS, MAX_STRING, ON_COMMAND, Object, Run, Value};
@@ -62,12 +66,27 @@ fn string_array_type(ty: &str) -> bool {
         || ty.strip_prefix("[L").and_then(|s| s.strip_suffix(';')).is_some_and(string_type)
 }
 
+pub(crate) fn guest_component(program: &crate::runtime::Program, name: &str) -> bool {
+    program.classes.contains_key(name) || name == crate::class::record::PARENT
+}
+
+// JLS §4.10.3. Для T[] действуют те же отношения между классами
+// и интерфейсами, что для экземпляра T, даже если массив пуст.
+fn guest_type(run: &Run<'_>, class: &str, ty: &str) -> bool {
+    if class == ty || ty == "java/lang/Object" { return true; }
+    let Some(c) = run.program.classes.get(class) else { return false };
+    let interfaces = if c.ancestors.is_empty() { &c.interfaces } else { &c.ancestors };
+    c.parent.as_ref() == ty || interfaces.iter().any(|i| implements(i, ty))
+        || (c.parent.as_ref() == JAVA_PLUGIN && (implements("org/bukkit/command/TabExecutor", ty)
+            || matches!(ty, "org/bukkit/plugin/Plugin" | "org/bukkit/plugin/PluginBase")))
+}
+
 pub(crate) fn instance(run: &Run<'_>, v: &Value, ty: &str) -> Result<bool> {
     if *v == Value::Null { return Ok(false); }
     if ty == "java/lang/Object" { return Ok(true); }
     // У объектов ядра нет типа массива. Прежде чем вернуть false,
     // проверяем, что снимок относится к текущему вызову.
-    if let Value::Host(handle) = v && arrays::supported_type(ty) {
+    if let Value::Host(handle) = v && ty.starts_with('[') && known_class(run.program,ty) {
         match handle {
             Handle::Actor(_) | Handle::Event(_) | Handle::Connection(_) | Handle::Source(_) => current(run, v)?,
             Handle::World(id) | Handle::Block(id) | Handle::BlockState(id) | Handle::BlockEntity(id)
@@ -80,6 +99,7 @@ pub(crate) fn instance(run: &Run<'_>, v: &Value, ty: &str) -> Result<bool> {
     Ok(match v {
         Value::Str(_) => string_type(ty),
         Value::Host(Handle::Logger | Handle::ServerLogger | Handle::NamedLogger(_)) => ty == "java/util/logging/Logger",
+        Value::Host(Handle::Class(_)) => class_token::instance(ty),
         Value::Host(Handle::Slf4jLogger(_)) => ty == "org/slf4j/Logger",
         Value::Host(Handle::Uuid(_)) => matches!(ty, "java/util/UUID"|"java/lang/Comparable"|"java/io/Serializable"),
         Value::Host(Handle::Loader) => ty == "net/fabricmc/loader/api/FabricLoader",
@@ -111,12 +131,8 @@ pub(crate) fn instance(run: &Run<'_>, v: &Value, ty: &str) -> Result<bool> {
         Value::Host(h) if run.program.descriptor.info.kind == crate::Kind::Fabric =>
             fabric::instance(run, h, ty)?,
         Value::Ref(_) => match run.state.get(v)? {
-            Object::Instance { class, .. } => {
-                let c = &run.program.classes[class];
-                class.as_ref() == ty || c.parent.as_ref() == ty || c.interfaces.iter().any(|i| implements(i, ty))
-                    || (c.parent.as_ref() == JAVA_PLUGIN && (implements("org/bukkit/command/TabExecutor", ty)
-                        || matches!(ty, "org/bukkit/plugin/Plugin" | "org/bukkit/plugin/PluginBase")))
-            }
+            Object::PendingRecord { .. } => return Err("незавершённый конструктор Record".into()),
+            Object::Instance { class, .. } => guest_type(run, class, ty),
             Object::Lambda { site, .. } => implements(&site.interface, ty),
             Object::Buffer(_) => matches!(ty, "java/lang/StringBuilder"|"java/lang/Appendable"|"java/lang/CharSequence"|
                 "java/lang/Comparable"|"java/io/Serializable"),
@@ -127,6 +143,8 @@ pub(crate) fn instance(run: &Run<'_>, v: &Value, ty: &str) -> Result<bool> {
             Object::Literal { .. } => matches!(ty, "com/mojang/brigadier/builder/LiteralArgumentBuilder"|"com/mojang/brigadier/builder/ArgumentBuilder"),
             Object::Array(_) => matches!(ty, "[Ljava/lang/Object;"|"java/lang/Cloneable"|"java/io/Serializable"),
             Object::StringArray(_) => string_array_type(ty),
+            Object::GuestArray { element, .. } => matches!(ty, "java/lang/Cloneable"|"java/io/Serializable")
+                || crate::arrays::component(ty).is_some_and(|target| guest_type(run, element, target)),
             Object::PrimitiveArray(a) => a.instance(ty),
             Object::Collection(c) => c.instance(ty),
             Object::Iterator { .. } => ty == "java/util/Iterator",
@@ -282,9 +300,11 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
             run.charge(value.len() / 8)?;
             text(&value)
         }
+        ClassToken => class_token::apply(run,k,&this,a).map(Some),
         Boxing => Ok(Some(boxing::apply(k, &this, a)?)),
         Arrays(op) => arrays::invoke(run, k, op, &this, a),
         Math => math::apply(k, a).map(Some),
+        Floating => floating::apply(k, a).map(Some),
         FabricInfo => fabric_metadata::apply(run, k, &this, a),
         Collection if this == Value::Null => Ok(Some(collections::factory(run, k, a)?)),
         Collection if matches!(k.name.as_ref(), "iterator" | "hasNext" | "next") =>

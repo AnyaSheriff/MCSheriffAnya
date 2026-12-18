@@ -59,7 +59,7 @@ mcsheriffanya --check-jars ./server
 | Bukkit | Жизненный цикл плагина, описание, команды и псевдонимы, подсказки, синхронные задачи и их отмена, сообщения игроку и всем, вход, выход, чат, запрет добычи блока |
 | Права | Локальные правила `plugin.yml`, `true`, `false`, `op`, `notop`, наследование, проверка при показе подсказок и выполнении команды |
 | Fabric | Точки входа `main` и `server`, сведения о загруженных модах, запуск и остановка, начало и конец такта, вход и выход, регистрация простых команд, `BEFORE`, `CANCELED` и `AFTER` при добыче |
-| Java | Арифметика, побитовые операции и сравнения `int` и `long`, преобразования в `byte`, `char` и `short`, строки, `StringBuilder`, массивы, целочисленные методы `Math`, объекты, поля, лямбды, выбранные операции списков, множеств и словарей |
+| Java | Арифметика и сравнения `int`, `long`, `float` и `double`, побитовые операции с целыми, преобразования в `byte`, `char` и `short`, строки, `StringBuilder`, массивы, целочисленные методы `Math`, объекты, поля, лямбды, выбранные операции списков, множеств и словарей |
 
 В методах с `CharSequence` можно передавать строки и `StringBuilder`.
 Индексы считаются в единицах UTF-16. Если срез оставляет половину
@@ -69,13 +69,27 @@ mcsheriffanya --check-jars ./server
 в конкретной JVM.
 
 Доступны одномерные массивы `boolean`, `byte`, `short`, `char`, `int` и
-`long`, а также массивы `String` и `Object`. При копировании через `clone`
-и `System.arraycopy` учитывается тип элементов. Для примитивных массивов
+`long`, а также массивы `String`, `Object`, `Record` и доступных модулю
+классов и интерфейсов. При присваивании и копировании через `clone`
+и `System.arraycopy` учитывается фактический тип массива. Если при
+копировании ссылок встретился несовместимый объект, уже скопированная
+часть сохраняется. Для перечисленных примитивных массивов
 работают `Arrays.fill`, `equals`, `hashCode`, `copyOf` и `copyOfRange`.
 Строки можно преобразовывать в `char[]` и обратно через `toCharArray`,
-`getChars`, `valueOf` и `copyValueOf`. Многомерные массивы, `float` и
-`double` пока не поддерживаются. При делении на ноль и переполнении
-в методах `Math` с суффиксом `Exact` вызов завершается ошибкой.
+`getChars`, `valueOf` и `copyValueOf`. Многомерные массивы, `float[]` и
+`double[]` пока не поддерживаются. Целочисленное деление на ноль и
+переполнение в методах `Math` с суффиксом `Exact` завершают вызов ошибкой.
+
+Для `float` и `double` работают числовые преобразования, проверки `isNaN`,
+`isInfinite`, `isFinite` и преобразование битов через `Float.floatToIntBits`,
+`Double.doubleToLongBits` и обратные операции. Значения NaN при чтении
+этих битов приводятся к каноническому виду. Упаковка в объекты `Float` и
+`Double` и десятичное форматирование пока недоступны.
+
+Для литералов вида `Foo.class` реализованы `getName`, `isArray`, `isRecord`,
+`isInstance` и `cast` в пределах известных типов. Литерал не запускает
+статический инициализатор. Загрузки класса по имени и вызова методов
+через рефлексию нет.
 
 Подсказки Bukkit учитывают явный обработчик и исполнителя команды.
 Пустой список запрещает дальнейшие подсказки. При возврате `null`
@@ -171,10 +185,25 @@ Java и API загрузчика. Если запись в `mixins` явно п�
 метод с неизвестным вызовом не мешает загрузке. Слушатель внешней
 библиотеки проверяется при переводе кода, создающего его экземпляр.
 
-Можно реализовать пустой интерфейс-маркер из своего JAR или объявленной
-библиотеки. Ядро проверяет его доступность и учитывает при `instanceof`.
-Интерфейсы с полями, методами и наследованием вне встроенного API
-пока не поддерживаются.
+В своём JAR можно объявлять пустые интерфейсы-маркеры. Для интерфейсов
+внешней библиотеки также поддерживаются наследование, статические методы,
+абстрактные методы и методы по умолчанию. При вызове учитываются класс
+получателя, переопределения и явный выбор через `I.super`. Неоднозначные
+реализации отклоняются. На одного потребителя допускается до 256 разных
+виртуальных методов интерфейсов и до 256 разных унаследованных вызовов
+через `super`. Таблица выбора реализации ограничена 4096 парами метода
+и получателя. В цепочке интерфейсов класса допускается до 128 предков.
+Из абстрактных классов доступны только статические члены. Наследование
+между обычными классами мода или его библиотек пока не поддерживается.
+
+Во внешних библиотеках Java 16–25 поддерживаются отдельные [записи `record`](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10).
+Выполняется тело канонического конструктора и методов чтения компонентов.
+Дополнительный конструктор может вызвать канонический через `this(...)`.
+Чтение компонента в конструкторе допустимо после его присваивания.
+Каждый компонент присваивается ровно один раз. Автоматически созданные
+через `ObjectMethods` методы `equals`, `hashCode` и `toString` пока
+недоступны. Достижимый вызов такого метода отклоняется при переводе.
+В основном JAR мода и во вложенных JAR записи пока не поддерживаются.
 
 Каждый потребитель получает собственное состояние классов. Состояние
 между модами не разделяется. `/plugman list` показывает библиотеки отдельной
@@ -251,6 +280,10 @@ Java и API загрузчика. Если запись в `mixins` явно п�
 
 Используются публичные описания [формата классов](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html),
 [инструкций JVM](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html),
+[выбора методов и инициализации](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html),
+[типов](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html),
+[Float](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Float.html),
+[Double](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Double.html),
 [массивов](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Arrays.html),
 [целочисленных вычислений](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Math.html),
 [plugin.yml](https://docs.papermc.io/paper/dev/plugin-yml/),
@@ -290,15 +323,24 @@ bash android/gradlew --no-daemon --offline --max-workers=2 \
   -PprobeOutput="$out/build" -PjavaLevel=17 probes libraryProbes
 cargo test --release -p mcsa-jar
 MCSA_PROBE_JARS="$out/build/jars" MCSA_LIBRARY_PROBES="$out/build/library-probes" \
-  cargo test --release -p mcsa-jar --test probes --test libraries -- --ignored
+  cargo test --release -p mcsa-jar --test probes --test libraries --test records --test numbers -- --ignored
 cargo build --release
 python3 -B tools/jar-runtime/check_server.py --binary target/release/mcsheriffanya \
   --jars "$out/build/jars" --output "$out/live" --port 26868
 python3 -B tools/jar-runtime/check_libraries.py --binary target/release/mcsheriffanya \
   --jars "$out/build/library-probes" --output "$out/libraries" --port 26954
+python3 -B tools/jar-runtime/check_extensions.py --binary target/release/mcsheriffanya \
+  --fixtures "$out/build" --output "$out/extensions" --port 26960
 ```
 
-Для байткода 8 или 17 меняется `-PjavaLevel`. Для 21 и 25 нужен также
+`check_extensions.py` сверяет с Java точный вывод тестовых модов при
+запуске, поочерёдной перезагрузке и повторном открытии одного мира.
+Дополнительно он проверяет отказы при попытке отформатировать дробное
+число или вызвать недоступный автоматически созданный метод записи.
+
+Для 8, 16, 17, 21 и 25 задайте одинаковые `-PjavaLevel` в Gradle и
+`--java-level` в `check_extensions.py`. По умолчанию оба используют 17.
+Для 8 уберите `--test records` из команды Cargo. Для 21 и 25 нужен также
 `-PprobeJavac=/путь/к/jdk-25/bin/javac`. Для сетевого теста с двумя
 клиентами добавьте `--schema774` и `--schema777` с путями к таблицам
 `protocol.json` соответствующих версий. `--first 777` меняет порядок

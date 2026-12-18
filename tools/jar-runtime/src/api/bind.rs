@@ -36,7 +36,7 @@ pub(crate) fn constant(k: &Member) -> Option<Handle> {
 #[derive(Clone,Copy,Debug)]
 pub(crate) enum Builtin {
     Arrays(super::arrays::Method),
-    Constructor, Require, Text, StringOp, Boxing, Math, Collection, Buffer, Print, Logger, Log,
+    Constructor, Require, Text, StringOp, Boxing, ClassToken, Math, Floating, Collection, Buffer, Print, Logger, Log,
     PluginName, Server, Manager, Scheduler, Events, GetCommand, CommandName,
     Description, DescriptionField, Enabled, CommandField, CommandAllowed, PluginOwner, PlayerServer,
     TaskInfo, TaskQueue, CancelTaskId, CancelTasks, TabCompleter, FabricInfo,
@@ -52,7 +52,9 @@ pub(crate) fn resolve(key: &Member, subclass: bool, mode: Mode) -> Option<Builti
     if !subclass && let Some(op) = super::arrays::resolve(key, mode) { return Some(Arrays(op)); }
     if !subclass && super::strings::resolve(key, mode) { return Some(StringOp); }
     if !subclass && super::boxing::resolve(key, mode) { return Some(Boxing); }
+    if !subclass && super::class_token::resolve(key, mode) { return Some(ClassToken); }
     if !subclass && super::math::resolve(key, mode) { return Some(Math); }
+    if !subclass && super::floating::resolve(key, mode) { return Some(Floating); }
     if !subclass && super::fabric_metadata::resolve(key, mode) { return Some(FabricInfo); }
     if !subclass && super::collections::resolve(key, mode) { return Some(Collection); }
     let (owner,n,d) = (key.owner.as_ref(),key.name.as_ref(),key.desc.as_ref());

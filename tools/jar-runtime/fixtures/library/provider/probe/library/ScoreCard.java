@@ -2,7 +2,7 @@ package probe.library;
 
 public final class ScoreCard implements ScoreMarker {
     // Вызов метода при загрузке не даёт компилятору встроить начальное число.
-    private static final int SEED = Weight.fold("salt", 17);
+    private static final int SEED = Weight.fold("salt", ScoreMath.seed());
     private final int base;
 
     public ScoreCard(int base) {

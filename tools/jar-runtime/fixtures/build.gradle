@@ -40,16 +40,17 @@ tasks.withType(JavaCompile).configureEach {
     }
 }
 
+def bin = providers.gradleProperty('probeJavac').isPresent()
+    ? file(providers.gradleProperty('probeJavac').get()).parentFile
+    : new File(System.getProperty('java.home'), 'bin')
+def javaExe = new File(bin, 'java.exe').isFile() ? new File(bin, 'java.exe') : new File(bin, 'java')
+
 // Эталон получается из того же класса, который попадёт в плагин.
 // Нужна только среда Java выбранного компилятора, без классов сервера и API.
 def reference = tasks.register('valueReference', Exec) {
     dependsOn tasks.named('compileJava')
     def classes = sourceSets.main.output.classesDirs
     def output = layout.buildDirectory.file('jars/values.tsv')
-    def bin = providers.gradleProperty('probeJavac').isPresent()
-        ? file(providers.gradleProperty('probeJavac').get()).parentFile
-        : new File(System.getProperty('java.home'), 'bin')
-    def javaExe = new File(bin, 'java.exe').isFile() ? new File(bin, 'java.exe') : new File(bin, 'java')
     inputs.files(classes)
     inputs.file(javaExe)
     outputs.file(output)
@@ -123,7 +124,34 @@ def consumerSources = sourceSets.create('scoreConsumers') {
     compileClasspath += sourceSets.contracts.output + providerSources.output
 }
 def libraryProbes = tasks.register('libraryProbes')
+def libraryReference = { String taskName, String folder, String mainClass ->
+    def check = tasks.register(taskName, Exec) {
+        dependsOn tasks.named(consumerSources.compileJavaTaskName)
+        def classes = files(consumerSources.output.classesDirs, providerSources.output.classesDirs,
+                            sourceSets.contracts.output.classesDirs)
+        def output = layout.buildDirectory.file(folder + '/expected.txt')
+        inputs.files(classes)
+        inputs.property('referenceClass', mainClass)
+        inputs.file(javaExe)
+        outputs.file(output)
+        commandLine javaExe, '-Dfile.encoding=UTF-8', '-Dstdout.encoding=UTF-8',
+                    '-cp', classes.asPath, mainClass
+        standardOutput = new ByteArrayOutputStream()
+        doLast {
+            output.get().asFile.setText(standardOutput.toString('UTF-8').trim() + '\n', 'UTF-8')
+        }
+    }
+    libraryProbes.configure { dependsOn check }
+}
+libraryReference('numberReference', 'number-probes', 'probe.consumer.NumberConsumer')
+libraryReference('interfaceReference', 'interface-probes', 'probe.consumer.InterfaceConsumer')
 def libraryCases = [
+    [task: 'interfaceConsumerProbe', sources: consumerSources, descriptor: 'interfaces',
+     classes: 'probe/consumer/InterfaceConsumer.class', folder: 'interface-probes', file: 'consumer.jar'],
+    [task: 'decimalConsumerProbe', sources: consumerSources, descriptor: 'decimal',
+     classes: 'probe/consumer/DecimalConsumer.class', folder: 'number-probes', file: 'decimal.jar'],
+    [task: 'numberConsumerProbe', sources: consumerSources, descriptor: 'numbers',
+     classes: 'probe/consumer/NumberConsumer.class', folder: 'number-probes', file: 'consumer.jar'],
     [task: 'libraryProviderProbe', sources: providerSources, descriptor: 'library',
      classes: 'probe/library/*.class', folder: 'library-probes', file: 'library.jar'],
     [task: 'libraryConsumerProbe', sources: consumerSources, descriptor: 'consumer',
@@ -131,6 +159,18 @@ def libraryCases = [
     [task: 'libraryNegativeProbe', sources: consumerSources, descriptor: 'negative',
      classes: 'probe/consumer/UnsupportedConsumer.class', folder: 'library-probes/negative', file: 'consumer.jar']
 ]
+// В Java 8–15 записей без preview нет. Базовые пробы остаются доступны.
+if (probeLevel >= 16) {
+    providerSources.java.srcDir('library/records')
+    consumerSources.java.srcDir('library/record-consumers')
+    libraryCases += [
+        [task: 'recordConsumerProbe', sources: consumerSources, descriptor: 'record',
+         classes: 'probe/consumer/RecordConsumer.class', folder: 'record-probes', file: 'consumer.jar'],
+        [task: 'recordGeneratedProbe', sources: consumerSources, descriptor: 'record-generated',
+         classes: 'probe/consumer/GeneratedConsumer.class', folder: 'record-probes', file: 'generated.jar']
+    ]
+    libraryReference('recordReference', 'record-probes', 'probe.consumer.RecordConsumer')
+}
 libraryCases.each { item ->
     def output = tasks.register(item.task, Jar) {
         dependsOn tasks.named(item.sources.compileJavaTaskName)

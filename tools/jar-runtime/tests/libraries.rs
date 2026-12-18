@@ -11,6 +11,25 @@ fn bytes(name: &str) -> Vec<u8> {
     std::fs::read(PathBuf::from(dir).join(format!("{name}.jar"))).unwrap()
 }
 
+#[test]
+#[ignore = "Gradle libraryProbes"]
+fn dispatch_and_initialization_match_java_across_an_interface_diamond() {
+    let dir = PathBuf::from(std::env::var_os("MCSA_LIBRARY_PROBES").expect("задайте MCSA_LIBRARY_PROBES"))
+        .with_file_name("interface-probes");
+    let libs = catalog();
+    let jar = std::fs::read(dir.join("consumer.jar")).unwrap();
+    let expected = std::fs::read_to_string(dir.join("expected.txt")).unwrap();
+    // Корень инициализируется один раз перед потомками. Интерфейс без
+    // реализации метода содержит недоступный вызов и остаётся нетронутым.
+    assert_eq!(expected.trim_end(), "interfaces/1/1234/12/3/12/12/32/32/32/7/7/32/13/13/54");
+    assert!(FabricStartup::translate(&jar).is_err());
+    for _ in 0..2 {
+        let (mut plugin, out) = Plugin::load_with_libraries(Kind::Fabric, &jar, 0, 0, &[], &libs).unwrap();
+        assert_eq!(out.actions, [Action::Log(expected.trim_end().into())]);
+        plugin.stop().unwrap();
+    }
+}
+
 fn catalog() -> Libraries {
     let mut libs = Libraries::default();
     let item = libs.register(bytes("library")).unwrap().unwrap();

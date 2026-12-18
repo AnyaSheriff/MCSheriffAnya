@@ -32,12 +32,14 @@ jobs:
           JAVA_HOME="$JAVA_HOME_17_X64" bash android/gradlew --no-daemon --offline --max-workers=2 \
             --project-cache-dir "$out/gradle" -p tools/jar-runtime/fixtures -PprobeOutput="$out/build" probes libraryProbes
           MCSA_PROBE_JARS="$out/build/jars" MCSA_LIBRARY_PROBES="$out/build/library-probes" \
-            cargo test --release --locked -p mcsa-jar --test probes --test libraries -- --ignored
+            cargo test --release --locked -p mcsa-jar --test probes --test libraries --test records --test numbers -- --ignored
           cargo build --release --locked
           python3 -B tools/jar-runtime/check_server.py --binary target/release/mcsheriffanya \
             --jars "$out/build/jars" --output "$out/live" --port 26868
           python3 -B tools/jar-runtime/check_libraries.py --binary target/release/mcsheriffanya \
             --jars "$out/build/library-probes" --output "$out/libraries" --port 26954
+          python3 -B tools/jar-runtime/check_extensions.py --binary target/release/mcsheriffanya \
+            --fixtures "$out/build" --output "$out/extensions" --port 26960
           python3 -B tools/check_server_layout.py --binary target/release/mcsheriffanya --port 26902
       - run: cargo test --release --locked --no-default-features
 

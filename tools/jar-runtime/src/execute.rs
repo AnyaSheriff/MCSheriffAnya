@@ -1,7 +1,8 @@
 //! Исполнитель уже переведённых операций. У всех вложенных методов одного
 //! события общий счётчик работы и фиксированная граница глубины.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::api::array_access;
 use crate::arrays::{MAX_LENGTH, PrimitiveArray};
 use crate::class::{Class, Member, Method, Type};
 use crate::runtime::{Callback, Initialization, MAX_DEPTH, MAX_STRING, Object, Run, Value};
@@ -15,24 +16,24 @@ fn pop(s: &mut Vec<Value>) -> Result<Value> {
 // JVMS §6.5. dup, swap и pop разрешены только для однослотовых значений.
 fn pop_one(stack: &mut Vec<Value>) -> Result<Value> {
     let v = pop(stack)?;
-    if matches!(v, Value::Long(_)) { return Err("ожидается однослотовое значение".into()); }
+    if v.wide() { return Err("ожидается однослотовое значение".into()); }
     Ok(v)
 }
 
 fn pop_two(stack: &mut Vec<Value>) -> Result<()> {
-    if !matches!(pop(stack)?, Value::Long(_)) { pop_one(stack)?; }
+    if !pop(stack)?.wide() { pop_one(stack)?; }
     Ok(())
 }
 
 // JVMS §6.5. dup2_x2 допускает четыре формы. Каждая из двух групп
-// может содержать один long или два обычных значения. Разрезать long нельзя.
+// может содержать один long или double либо два обычных значения. Разрезать long нельзя.
 fn duplicate(stack: &mut Vec<Value>, slots: usize, under: usize) -> Result<()> {
     fn start(values: &[Value], mut slots: usize) -> Result<usize> {
         let mut i = values.len();
         while slots != 0 {
             i = i.checked_sub(1).ok_or("слишком мало значений для dup")?;
-            let width = if matches!(values[i], Value::Long(_)) { 2 } else { 1 };
-            slots = slots.checked_sub(width).ok_or("dup не может разделить long")?;
+            let width = if values[i].wide() { 2 } else { 1 };
+            slots = slots.checked_sub(width).ok_or("dup не может разделить long или double")?;
         }
         Ok(i)
     }
@@ -44,12 +45,12 @@ fn duplicate(stack: &mut Vec<Value>, slots: usize, under: usize) -> Result<()> {
     Ok(())
 }
 
-// JVMS §2.6.1. Запись поверх старшей по индексу части long
-// делает предыдущее значение недоступным. Второе место нового long пусто.
+// JVMS §2.6.1. Запись во второй слот long или double делает предыдущее
+// значение недоступным. Второй слот нового значения остаётся пустым.
 fn store_local(locals: &mut [Option<Value>], i: usize, v: Value) -> Result<()> {
-    let wide = matches!(v, Value::Long(_));
+    let wide = v.wide();
     if i >= locals.len() || (wide && i + 1 >= locals.len()) { return Err("индекс за пределами кадра".into()); }
-    if i > 0 && matches!(locals[i - 1], Some(Value::Long(_))) { locals[i - 1] = None; }
+    if i > 0 && locals[i - 1].as_ref().is_some_and(Value::wide) { locals[i - 1] = None; }
     if wide { locals[i + 1] = None; }
     locals[i] = Some(v);
     Ok(())
@@ -161,29 +162,16 @@ fn check_call(call: &Call, args: &[Value]) -> Result<()> {
     Ok(())
 }
 
-// JVMS §6.5, aastore. Приведение String[] к Object[] не меняет тип
-// созданного массива. Для записи проверяем сам объект, а не тип переменной.
-fn array_access(array: &mut Object, at: usize, write: Option<Value>) -> Result<Option<Value>> {
-    let strings = matches!(array, Object::StringArray(_));
-    let (Object::Array(values) | Object::StringArray(values)) = array else {
-        return Err("ожидается массив".into());
-    };
-    let slot = values.get_mut(at).ok_or("индекс за пределами массива")?;
-    let Some(value) = write else { return Ok(Some(slot.clone())); };
-    value.check(Type::Ref)?;
-    if strings && !matches!(value, Value::Str(_) | Value::Null) {
-        return Err("в String[] можно записать только строку или null".into());
-    }
-    *slot = value;
-    Ok(None)
-}
-
 fn initial(class: &Class, static_: bool) -> Result<BTreeMap<Member,Value>> {
     let mut fields = BTreeMap::new();
     for field in class.fields.iter().filter(|f| f.static_ == static_) {
         let v = match &field.initial {
             Some(literal) => Value::literal(literal)?,
-            None => match field.ty { Type::Int => Value::Int(0), Type::Long => Value::Long(0), _ => Value::Null },
+            None => match field.ty {
+                Type::Int => Value::Int(0), Type::Long => Value::Long(0),
+                Type::Float => Value::Float(0), Type::Double => Value::Double(0),
+                _ => Value::Null,
+            },
         };
         v.check(field.ty)?;
         fields.insert(field.key.clone(),narrow(v, &field.key.desc));
@@ -214,6 +202,16 @@ impl Run<'_> {
     fn initialize_once(&mut self, class: &Class, depth: usize) -> Result<()> {
         self.charge(class.fields.iter().filter(|f| f.static_).count())?;
         self.state.install_statics(initial(class,true)?)?;
+        // JVMS §5.5. До тела <clinit> класса запускаются только интерфейсы
+        // с реализациями методов. Порядок задаётся списком implements.
+        if !matches!(class.form,crate::class::Form::Interface { .. }) {
+            for name in &class.ancestors {
+                if let Some(parent) = self.program.classes.get(name)
+                    && parent.form == (crate::class::Form::Interface { has_default:true }) {
+                    self.initialize(parent, depth + 1)?;
+                }
+            }
+        }
         if let Some(init) = class.methods.iter().find(|m| m.key.name.as_ref() == "<clinit>") {
             if !init.static_ || init.key.desc.as_ref() != "()V" { return Err("неверный инициализатор класса".into()); }
             self.method(init,vec![],depth+1)?;
@@ -229,9 +227,15 @@ impl Run<'_> {
             return self.state.allocate(Object::Collection(collection));
         }
         let class = self.program.classes.get(name).ok_or("класс не найден")?;
+        if class.form != crate::class::Form::Concrete {
+            return Err(format!("нельзя создать экземпляр интерфейса или абстрактного класса {name}"));
+        }
         self.initialize(class,depth)?;
         let fields = initial(class,false)?;
         self.charge(fields.len())?;
+        if class.parent.as_ref() == crate::class::record::PARENT {
+            return self.state.allocate(Object::PendingRecord { class: name.clone(), fields, started: false });
+        }
         self.state.allocate(Object::Instance { class: name.clone(), fields })
     }
 
@@ -265,7 +269,21 @@ impl Run<'_> {
         if depth >= MAX_DEPTH { return Err("превышена глубина вызовов JAR".into()); }
         check_call(call, &args)?;
         let receiver = call.mode != Mode::Static;
-        let result = if let Some(method) = self.program.method(&call.member) {
+        // invokespecial (например I.super.foo()) всегда вызывает
+        // указанное тело, даже если получатель переопределил этот метод.
+        let result = if call.mode == Mode::Virtual
+            && let Some(dispatch) = self.program.classes.get(&call.member.owner)
+                .and_then(|c| c.dispatch.get(&call.member)) {
+            let Object::Instance { class, .. } = self.state.get(&args[0])? else {
+                return Err(format!("неверный получатель {}",call.member));
+            };
+            let target = dispatch.get(class).and_then(|key| self.program.method(key))
+                .ok_or_else(|| format!("нет реализации {} для {class}",call.member))?;
+            self.method(target, args, depth)?
+        } else if let Some(method) = self.program.method(call.target()) {
+            if call.special.is_some() && !api::instance(self, &args[0], &call.member.owner)? {
+                return Err(format!("неверный получатель {}",call.member));
+            }
             self.method(method, args, depth)?
         } else {
             self.charge(4 + args.len())?;
@@ -281,15 +299,36 @@ impl Run<'_> {
     }
 
     fn method(&mut self, method: &Method, args: Vec<Value>, depth: usize) -> Result<Option<Value>> {
+        self.execute_method(method,args,depth,false)
+    }
+
+    fn execute_method(&mut self, method: &Method, args: Vec<Value>, depth: usize, delegated: bool) -> Result<Option<Value>> {
         if depth >= MAX_DEPTH { return Err("превышена глубина вызовов JAR".into()); }
         let mut values = args.into_iter();
         self.charge(1 + method.locals + method.stack)?;
         let mut locals = vec![None;method.locals];
+        // Не доверяем локальной переменной 0: код может перезаписать её.
+        // Сохраняем исходную ссылку, в том числе при вложенных вызовах.
+        let mut record = None;
         let mut index = 0;
         if !method.static_ {
             let this = values.next().ok_or("отсутствует получатель метода")?;
-            if !matches!(self.state.get(&this)?, Object::Instance { class,.. } if class == &method.key.owner) {
-                return Err(format!("неверный получатель {}",method.key));
+            match self.state.get_mut(&this)? {
+                Object::PendingRecord { class, started, .. } if *started == delegated
+                    && class == &method.key.owner && method.key.name.as_ref() == "<init>" => {
+                    *started = true;
+                    record = Some((this.clone(), BTreeSet::new()));
+                }
+                Object::Instance { class, .. } if class == &method.key.owner
+                    || (self.program.classes.get(&method.key.owner)
+                        .is_some_and(|c| matches!(c.form,crate::class::Form::Interface { .. }))
+                        && self.program.classes.get(class).is_some_and(|c| c.ancestors.contains(&method.key.owner))) => {
+                    if method.key.name.as_ref() == "<init>"
+                        && self.program.classes[class].parent.as_ref() == crate::class::record::PARENT {
+                        return Err("повторный вызов конструктора Record".into());
+                    }
+                }
+                _ => return Err(format!("неверный получатель {}",method.key)),
             }
             locals[index] = Some(this);
             index += 1;
@@ -363,15 +402,8 @@ impl Run<'_> {
                     let a = pop(&mut stack)?.int()?;
                     stack.push(Value::Int(narrow_int(a, *tag)));
                 }
-                Op::IntToLong => {
-                    let a = pop(&mut stack)?.int()?;
-                    stack.push(Value::Long(i64::from(a)));
-                }
-                Op::LongToInt => {
-                    let a = pop(&mut stack)?.long()?;
-                    stack.push(Value::Int(a as i32));
-                }
-                Op::ArrayNew|Op::StringArrayNew|Op::PrimitiveNew(_) => {
+                Op::Number(op) => op.apply(&mut stack)?,
+                Op::ArrayNew|Op::StringArrayNew|Op::GuestArrayNew(_)|Op::PrimitiveNew(_) => {
                     let n = pop(&mut stack)?.int()? as usize;
                     if n > MAX_LENGTH { return Err("неверный размер массива".into()); }
                     self.charge(n)?;
@@ -379,6 +411,9 @@ impl Run<'_> {
                     let array = match op {
                         Op::PrimitiveNew(kind) => Object::PrimitiveArray(PrimitiveArray::new(*kind, n)?),
                         Op::StringArrayNew => Object::StringArray(vec![Value::Null; n]),
+                        Op::GuestArrayNew(element) => Object::GuestArray {
+                            element: element.clone(), items: vec![Value::Null; n],
+                        },
                         _ => Object::Array(vec![Value::Null; n]),
                     };
                     stack.push(self.state.allocate(array)?);
@@ -401,7 +436,7 @@ impl Run<'_> {
                     let value = if matches!(op,Op::ArrayPut) { Some(pop(&mut stack)?) } else { None };
                     let at = pop(&mut stack)?.int()? as usize;
                     let array = pop(&mut stack)?;
-                    if let Some(v) = array_access(self.state.get_mut(&array)?, at, value)? { stack.push(v); }
+                    if let Some(v) = array_access(self, &array, at, value)? { stack.push(v); }
                 }
                 Op::New(name) => stack.push(self.new_object(name,depth)?),
                 Op::Cast(ty)|Op::InstanceOf(ty) => {
@@ -425,8 +460,24 @@ impl Run<'_> {
                         self.state.static_field(key)
                     } else {
                         let owner = pop(&mut stack)?;
-                        let Object::Instance { fields,.. } = self.state.get_mut(&owner)? else { return Err("нет полей объекта".into()) };
-                        fields.get_mut(key)
+                        match self.state.get_mut(&owner)? {
+                            Object::PendingRecord { fields, .. } => {
+                                let Some((id, written)) = &mut record else { return Err("Record ещё не готов".into()); };
+                                // В явном конструкторе допустимо прочитать this.x
+                                // после присваивания, например для вычисления this.y.
+                                if id != &owner || !(if *write { written.insert(key.clone()) } else { written.contains(key) }) {
+                                    return Err(format!("недопустимый доступ к компоненту Record {key}"));
+                                }
+                                fields.get_mut(key)
+                            }
+                            Object::Instance { class, fields } => {
+                                if *write && self.program.classes[class].parent.as_ref() == crate::class::record::PARENT {
+                                    return Err(format!("компонент Record уже записан ({key})"));
+                                }
+                                fields.get_mut(key)
+                            }
+                            _ => return Err("нет полей объекта".into()),
+                        }
                     }.ok_or_else(|| format!("нет поля {key}"))?;
                     if let Some(v) = to_write {
                         v.check(class_type(slot))?;
@@ -437,6 +488,16 @@ impl Run<'_> {
                 Op::Switch(cases,default) => {
                     let n = pop(&mut stack)?.int()?;
                     pc = cases.binary_search_by_key(&n, |(key,_)| *key).map(|i| cases[i].1).unwrap_or(*default);
+                }
+                Op::DelegateRecord(call) => {
+                    let args = last(&mut stack,call.inputs())?;
+                    check_call(call,&args)?;
+                    let (id, written) = record.take().ok_or("делегирование вне конструктора Record")?;
+                    if !written.is_empty() || args.first() != Some(&id) || call.member.owner != method.key.owner {
+                        return Err("неверный получатель канонического конструктора Record".into());
+                    }
+                    let target = self.program.method(&call.member).ok_or("нет конструктора Record")?;
+                    self.execute_method(target,args,depth+1,true)?;
                 }
                 Op::Call(call) => {
                     let args = last(&mut stack,call.inputs())?;
@@ -472,6 +533,16 @@ impl Run<'_> {
                     stack.push(Value::text(text)?);
                 }
                 Op::Return(ty) => {
+                    if let Some((id, written)) = record {
+                        let obj = self.state.get_mut(&id)?;
+                        let Object::PendingRecord { class, fields, .. } = obj else {
+                            return Err("неверное состояние Record".into());
+                        };
+                        if *ty != Type::Void || written.len() != fields.len() {
+                            return Err("конструктор заполнил не все компоненты Record".into());
+                        }
+                        *obj = Object::Instance { class: class.clone(), fields: std::mem::take(fields) };
+                    }
                     if *ty == Type::Void { return Ok(None); }
                     let v = pop(&mut stack)?;
                     v.check(*ty)?;
@@ -483,11 +554,15 @@ impl Run<'_> {
 }
 
 fn class_type(v: &Value) -> Type {
-    match v { Value::Int(_) => Type::Int, Value::Long(_) => Type::Long, _ => Type::Ref }
+    match v {
+        Value::Int(_) => Type::Int, Value::Long(_) => Type::Long,
+        Value::Float(_) => Type::Float, Value::Double(_) => Type::Double, _ => Type::Ref,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    mod records;
     use super::*;
 
     use crate::runtime::{Action, Handle, Program, State};
@@ -621,6 +696,11 @@ mod tests {
         for kind in [crate::Kind::Bukkit, crate::Kind::Fabric] {
             let mut program = program_with(&[]);
             program.descriptor.info.kind = kind;
+            program.classes.insert("probe/Marker".into(), Class {
+                name: "probe/Marker".into(), public: true, form: crate::class::Form::Interface { has_default:false },
+                ancestors: vec![], dispatch: Default::default(), parent: "java/lang/Object".into(),
+                interfaces: vec![], fields: vec![], methods: vec![],
+            });
             let mut state = State::default();
             let mut run = test_run(&program, &mut state);
             let id = run.state.serial;
@@ -636,7 +716,7 @@ mod tests {
             run.input.actor = Some(crate::Actor { name: "Проба".into(), kind: crate::ActorKind::Player("id".into()), level: 0 });
             run.input.command = "probe".into();
             run.input.block = Some(crate::Block { pos: [1, 2, 3], material: "CHEST".into(), has_entity: true });
-            for ty in ["[I", "[Z", "[Ljava/lang/Object;", "[Ljava/lang/CharSequence;"] {
+            for ty in ["[I", "[Z", "[Ljava/lang/Object;", "[Ljava/lang/CharSequence;", "[Lprobe/Marker;"] {
                 for value in &snapshots {
                     assert_eq!(api::instance(&run, value, ty), Ok(false));
                 }
@@ -645,6 +725,7 @@ mod tests {
             run.state.serial += 1;
             for value in &snapshots {
                 assert!(api::instance(&run, value, "[Ljava/lang/String;").is_err());
+                assert!(api::instance(&run, value, "[Lprobe/Marker;").is_err());
             }
         }
     }
@@ -667,10 +748,10 @@ mod tests {
             let copy = run.call(&call, vec![original.clone()], 0)?.unwrap();
             assert_ne!(copy, original);
             assert!(api::instance(&run, &copy, "[Ljava/lang/String;")?);
-            assert_eq!(array_access(run.state.get_mut(&copy)?, 0, None)?, Some(item.clone()));
-            assert!(array_access(run.state.get_mut(&copy)?, 0, Some(original.clone())).is_err());
-            assert_eq!(array_access(run.state.get_mut(&copy)?, 0, Some(Value::Null))?, None);
-            assert_eq!(array_access(run.state.get_mut(&original)?, 0, None)?, Some(item));
+            assert_eq!(array_access(&mut run, &copy, 0, None)?, Some(item.clone()));
+            assert!(array_access(&mut run, &copy, 0, Some(original.clone())).is_err());
+            assert_eq!(array_access(&mut run, &copy, 0, Some(Value::Null))?, None);
+            assert_eq!(array_access(&mut run, &original, 0, None)?, Some(item));
             if ty != "java/lang/Object" {
                 let wrong = run.state.allocate(Object::Array(vec![]))?;
                 assert!(run.call(&call, vec![wrong], 0).is_err());
@@ -865,18 +946,21 @@ mod tests {
 
     #[test]
     fn array_writes_use_the_allocated_component_type() {
-        let mut strings = Object::StringArray(vec![Value::Null]);
+        let program = program_with(&[]);
+        let mut state = State::default();
+        let mut run = test_run(&program, &mut state);
+        let strings = run.state.allocate(Object::StringArray(vec![Value::Null])).unwrap();
         let text = Value::text("пример").unwrap();
-        assert_eq!(array_access(&mut strings, 0, Some(text.clone())), Ok(None));
-        assert!(array_access(&mut strings, 0, Some(Value::Ref(0))).is_err());
-        assert_eq!(array_access(&mut strings, 0, None), Ok(Some(text)));
-        assert_eq!(array_access(&mut strings, 0, Some(Value::Null)), Ok(None));
-        assert_eq!(array_access(&mut strings, 0, None), Ok(Some(Value::Null)));
-        let mut objects = Object::Array(vec![Value::Null]);
-        assert_eq!(array_access(&mut objects, 0, Some(Value::Ref(1))), Ok(None));
-        assert!(array_access(&mut objects, 0, Some(Value::Int(1))).is_err());
-        assert!(array_access(&mut objects, usize::MAX, None).is_err());
-        assert_eq!(array_access(&mut objects, 0, None), Ok(Some(Value::Ref(1))));
+        assert_eq!(array_access(&mut run, &strings, 0, Some(text.clone())), Ok(None));
+        assert!(array_access(&mut run, &strings, 0, Some(Value::Ref(0))).is_err());
+        assert_eq!(array_access(&mut run, &strings, 0, None), Ok(Some(text)));
+        assert_eq!(array_access(&mut run, &strings, 0, Some(Value::Null)), Ok(None));
+        assert_eq!(array_access(&mut run, &strings, 0, None), Ok(Some(Value::Null)));
+        let objects = run.state.allocate(Object::Array(vec![Value::Null])).unwrap();
+        assert_eq!(array_access(&mut run, &objects, 0, Some(Value::Ref(1))), Ok(None));
+        assert!(array_access(&mut run, &objects, 0, Some(Value::Int(1))).is_err());
+        assert!(array_access(&mut run, &objects, usize::MAX, None).is_err());
+        assert_eq!(array_access(&mut run, &objects, 0, None), Ok(Some(Value::Ref(1))));
     }
 
     #[test]

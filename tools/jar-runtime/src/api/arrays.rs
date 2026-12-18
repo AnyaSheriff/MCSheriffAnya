@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::Result;
 use crate::arrays::{MAX_LENGTH, OUT_OF_BOUNDS, Primitive, PrimitiveArray, WRONG_COMPONENT};
 use crate::class::Member;
-use crate::runtime::{Object, Run, State, Value};
+use crate::runtime::{Object, Program, Run, State, Value};
 use crate::translate::Mode;
 
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +77,39 @@ fn elements_mut<'a>(state: &'a mut State, array: &Value, kind: Primitive) -> Res
     }
 }
 
+// Здесь известен полный набор классов мода и его библиотек. Чужое имя
+// в дескрипторе не должно само по себе разрешать вызов clone.
+pub(crate) fn guest_clone(program: &Program, key: &Member, mode: Mode) -> Option<super::Builtin> {
+    let element = crate::arrays::component(&key.owner)?;
+    (mode == Mode::Virtual && key.name.as_ref() == "clone" && key.desc.as_ref() == "()Ljava/lang/Object;"
+        && super::guest_component(program,element))
+        .then_some(super::Builtin::Arrays(Method::Clone))
+}
+
+// JVMS §6.5, aastore. Один и тот же контроль присваивания для прямой
+// записи и System.arraycopy. Тип переменной не меняет тип массива.
+pub(crate) fn array_access(run: &mut Run<'_>, id: &Value, at: usize, write: Option<Value>) -> Result<Option<Value>> {
+    let array = run.state.get(id)?;
+    let (Object::Array(items) | Object::StringArray(items) | Object::GuestArray { items, .. }) = array else {
+        return Err(WRONG_COMPONENT.into());
+    };
+    let slot = items.get(at).ok_or(OUT_OF_BOUNDS)?;
+    let Some(value) = write else { return Ok(Some(slot.clone())); };
+    value.check(crate::class::Type::Ref)?;
+    match array {
+        Object::StringArray(_) if !matches!(value, Value::Str(_) | Value::Null) =>
+            return Err(WRONG_COMPONENT.into()),
+        Object::GuestArray { element, .. } if value != Value::Null
+            && (!matches!(value, Value::Ref(_)) || !super::instance(run, &value, element)?) =>
+                return Err(WRONG_COMPONENT.into()),
+        _ => (),
+    }
+    let (Object::Array(items) | Object::StringArray(items) | Object::GuestArray { items, .. }) =
+        run.state.get_mut(id)? else { return Err(WRONG_COMPONENT.into()); };
+    items[at] = value;
+    Ok(None)
+}
+
 fn clone_array(run: &mut Run<'_>, this: &Value, class: &str) -> Result<Value> {
     if !super::instance(run, this, class)? { return Err(WRONG_COMPONENT.into()); }
     let len = run.state.get(this)?.array_len()?;
@@ -86,6 +119,8 @@ fn clone_array(run: &mut Run<'_>, this: &Value, class: &str) -> Result<Value> {
         Object::PrimitiveArray(a) => Object::PrimitiveArray(a.clone()),
         Object::Array(a) => Object::Array(a.clone()),
         Object::StringArray(a) => Object::StringArray(a.clone()),
+        Object::GuestArray { element, items } =>
+            Object::GuestArray { element: element.clone(), items: items.clone() },
         _ => return Err(WRONG_COMPONENT.into()),
     };
     run.state.allocate(copy)
@@ -110,14 +145,13 @@ fn arraycopy(run: &mut Run<'_>, args: &[Value]) -> Result<()> {
                 elements_mut(run.state, dest, kind)?[dst].copy_from_slice(&snapshot);
             }
         }
-        Object::Array(a) | Object::StringArray(a) => {
+        Object::Array(a) | Object::StringArray(a) | Object::GuestArray { items: a, .. } => {
             let snapshot = a[src].to_vec();
             match run.state.get_mut(dest)? {
                 Object::Array(items) => items[dst].clone_from_slice(&snapshot),
-                Object::StringArray(items) => {
-                    for (to, value) in items[dst].iter_mut().zip(snapshot) {
-                        if !matches!(value, Value::Str(_) | Value::Null) { return Err(WRONG_COMPONENT.into()); }
-                        *to = value;
+                Object::StringArray(_) | Object::GuestArray { .. } => {
+                    for (at, value) in dst.zip(snapshot) {
+                        array_access(run, dest, at, Some(value))?;
                     }
                 }
                 _ => return Err(WRONG_COMPONENT.into()),

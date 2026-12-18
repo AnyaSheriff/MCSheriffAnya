@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{Result, Text};
 use crate::translate::{self, Op};
 
+pub(crate) mod record;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Member {
     pub owner: Text,
@@ -19,14 +21,14 @@ impl std::fmt::Display for Member {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum Literal { Integer(i32), Long(i64), String(Text) }
+pub(crate) enum Literal { Integer(i32), Long(i64), Float(u32), Double(u64), String(Text), Class(Text) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Type { Int, Long, Ref, Void }
+pub(crate) enum Type { Int, Long, Float, Double, Ref, Void }
 
 impl Type {
     pub fn width(self) -> usize {
-        match self { Type::Void => 0, Type::Long => 2, _ => 1 }
+        match self { Type::Void => 0, Type::Long | Type::Double => 2, _ => 1 }
     }
 }
 
@@ -92,11 +94,15 @@ fn argument_slots(desc: &str) -> Result<usize> {
 fn next_type(bytes: &mut &[u8]) -> Result<Type> {
     let (tag, dimensions) = descriptor_type(bytes)?;
     if dimensions > 1 { return Err("многомерные массивы не поддерживаются".into()); }
-    if matches!(tag, b'F' | b'D') { return Err("float и double не поддерживаются".into()); }
+    if dimensions != 0 && matches!(tag, b'F' | b'D') {
+        return Err("массивы float и double не поддерживаются".into());
+    }
     Ok(match (tag, dimensions) {
         (b'L', _) | (_, 1) => Type::Ref,
         (b'V', _) => Type::Void,
         (b'J', _) => Type::Long,
+        (b'F', _) => Type::Float,
+        (b'D', _) => Type::Double,
         _ => Type::Int,
     })
 }
@@ -172,12 +178,23 @@ pub(crate) struct Method {
     pub ops: Vec<Op>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    Concrete,
+    Abstract,
+    Interface { has_default: bool },
+}
+
 pub(crate) struct Class {
     pub name: Text,
-    pub marker: bool,
+    pub form: Form,
+    // Объявленный метод → действительный класс получателя → тело.
+    pub dispatch: BTreeMap<Member,BTreeMap<Text,Member>>,
     pub public: bool,
     pub parent: Text,
     pub interfaces: Vec<Text>,
+    // Интерфейсы с предками в порядке инициализации, без повторов.
+    pub ancestors: Vec<Text>,
     pub fields: Vec<Field>,
     pub methods: Vec<Method>,
 }
@@ -236,7 +253,7 @@ fn utf(bytes: &[u8]) -> Result<Text> {
 
 #[derive(Debug)]
 enum Constant {
-    Empty, Utf(Text), Integer(i32), Long(i64), Floating, Class(u16), String(u16),
+    Empty, Utf(Text), Integer(i32), Long(i64), Float(u32), Double(u64), Class(u16), String(u16),
     Ref(u8,u16,u16), Pair(u16,u16), Handle(u8,u16), MethodType(u16), Dynamic(u16,u16),
 }
 
@@ -256,7 +273,7 @@ pub(crate) struct Dynamic<'a> {
 }
 
 impl Pool {
-    fn parse(r: &mut Reader<'_>, library: bool) -> Result<Self> {
+    fn parse(r: &mut Reader<'_>) -> Result<Self> {
         let count = usize::from(r.u16()?);
         if !(1..=8192).contains(&count) { return Err("превышен размер таблицы констант".into()); }
         let mut table = vec![Constant::Empty];
@@ -265,10 +282,9 @@ impl Pool {
             let c = match tag {
                 1 => { let n = usize::from(r.u16()?); Constant::Utf(utf(r.take(n)?)?) }
                 3 => Constant::Integer(r.u32()? as i32),
-                // Неподдерживаемые литералы возможны в невызванных методах.
-                // literal() не выдаёт их ни переводчику, ни статическим полям.
-                4 | 6 if library => { r.take(if tag == 4 { 4 } else { 8 })?; Constant::Floating }
+                4 => Constant::Float(r.u32()?),
                 5 => Constant::Long(i64::from_be_bytes(r.take(8)?.try_into().unwrap())),
+                6 => Constant::Double(u64::from_be_bytes(r.take(8)?.try_into().unwrap())),
                 7 => Constant::Class(r.u16()?),
                 8 => Constant::String(r.u16()?),
                 9..=11 => Constant::Ref(tag, r.u16()?, r.u16()?),
@@ -329,7 +345,7 @@ impl Pool {
                         return Err("неверная ссылка InvokeDynamic".into());
                     }
                 }
-                Constant::Empty | Constant::Utf(_) | Constant::Integer(_) | Constant::Long(_) | Constant::Floating => (),
+                Constant::Empty | Constant::Utf(_) | Constant::Integer(_) | Constant::Long(_) | Constant::Float(_) | Constant::Double(_) => (),
             }
         }
         for item in &self.boot {
@@ -338,7 +354,7 @@ impl Pool {
             }
             for &arg in &item.arguments {
                 if !matches!(self.get(arg)?, Constant::Class(_) | Constant::String(_) | Constant::Integer(_)
-                    | Constant::Long(_) | Constant::Floating | Constant::Handle(..) | Constant::MethodType(_)) {
+                    | Constant::Long(_) | Constant::Float(_) | Constant::Double(_) | Constant::Handle(..) | Constant::MethodType(_)) {
                     return Err("неверный аргумент bootstrap-метода".into());
                 }
             }
@@ -398,6 +414,13 @@ impl Pool {
             Constant::Integer(v) => Ok(Literal::Integer(*v)),
             Constant::Long(v) => Ok(Literal::Long(*v)),
             Constant::String(key) => Ok(Literal::String(self.text(*key)?)),
+            Constant::Class(_) => {
+                let name = self.class(i)?;
+                if name.starts_with('[') { field_type(&name)?; } else { class_name(&name)?; }
+                Ok(Literal::Class(name))
+            }
+            Constant::Float(v) => Ok(Literal::Float(*v)),
+            Constant::Double(v) => Ok(Literal::Double(*v)),
             _ => Err("ожидается строка или целое число".into()),
         }
     }
@@ -562,6 +585,9 @@ pub(crate) struct LibraryClass {
     pool: Pool,
     fields: BTreeMap<Member, u16>,
     methods: BTreeMap<Member, Deferred>,
+    abstract_methods: BTreeSet<Member>,
+    canonical: Option<Text>,
+    form: Form,
 }
 
 fn package(name: &str) -> &str {
@@ -569,13 +595,20 @@ fn package(name: &str) -> &str {
 }
 
 impl Class {
+    pub(crate) fn check_class(&self, caller: &str) -> Result<()> {
+        if !self.public && package(caller) != package(&self.name) {
+            return Err(format!("класс {} недоступен из {caller}", self.name));
+        }
+        Ok(())
+    }
+
     /// JVMS §5.3.5 и §5.4.4. Одного имени в implements недостаточно.
     pub(crate) fn check_interfaces(&self, classes: &BTreeMap<Text, Class>) -> Result<()> {
         for name in &self.interfaces {
             if crate::api::host_interface(name) { continue; }
             let class = classes.get(name)
                 .ok_or_else(|| format!("нет интерфейса {name} для {}", self.name))?;
-            if !class.marker { return Err(format!("{name} не является интерфейсом")); }
+            if !matches!(class.form, Form::Interface { .. }) { return Err(format!("{name} не является интерфейсом")); }
             if !class.public && package(&self.name) != package(name) {
                 return Err(format!("интерфейс {name} недоступен из {}", self.name));
             }
@@ -593,6 +626,20 @@ impl LibraryClass {
         self.methods.contains_key(key)
     }
 
+    pub(crate) fn abstract_method(&self, key: &Member) -> bool {
+        self.abstract_methods.contains(key)
+    }
+
+    pub(crate) fn public_instance(&self, key: &Member) -> bool {
+        self.methods.get(key).is_some_and(|m| m.info.flags & (PUBLIC | STATIC) == PUBLIC)
+    }
+
+    pub(crate) fn check_new(&self, caller: &str) -> Result<()> {
+        self.check_class(caller)?;
+        if self.form != Form::Concrete { return Err(format!("нельзя создать экземпляр интерфейса или абстрактного класса {}", self.name)); }
+        Ok(())
+    }
+
     pub(crate) fn check_class(&self, caller: &str) -> Result<()> {
         class_name(caller)?;
         if !self.public && package(caller) != package(&self.name) {
@@ -606,6 +653,9 @@ impl LibraryClass {
     /// классом, межклассовые обращения через NestHost не поддерживаются.
     pub(crate) fn check_access(&self, key: &Member, caller: &str, static_: bool) -> Result<()> {
         self.check_class(caller)?;
+        if self.form == Form::Abstract && !static_ {
+            return Err(format!("доступны только статические члены абстрактного класса ({key})"));
+        }
         let flags = if let Some(method) = self.methods.get(key) {
             if key.name.as_ref() == "<clinit>" { return Err("прямой вызов инициализатора класса".into()); }
             method.info.flags
@@ -639,7 +689,11 @@ impl LibraryClass {
     /// добавляет существующий <clinit>()V без прямого вызова из гостя.
     pub(crate) fn translate(&self, key: &Member, budget: &mut usize) -> Result<Method> {
         let method = self.methods.get(key).ok_or_else(|| format!("нет метода библиотеки {key}"))?;
-        method.info.translate(key, &method.code, &self.pool, budget)
+        let mut body = method.info.translate(key, &method.code, &self.pool, budget)?;
+        if key.name.as_ref() == "<init>" && let Some(signature) = &self.canonical {
+            record::constructor(&mut body, signature)?;
+        }
+        Ok(body)
     }
 }
 
@@ -658,17 +712,24 @@ fn read_class(bytes: &[u8], mut eager: Option<&mut usize>) -> Result<(Class, Lib
     if minor != 0 || !(52..=69).contains(&major) {
         return Err(format!("версия class {major}.{minor} вне Java 8–25"));
     }
-    let mut p = Pool::parse(&mut r, eager.is_none())?;
+    let mut p = Pool::parse(&mut r)?;
     let access = r.u16()?;
-    // JVMS §4.1. Поддерживаем интерфейс-маркер без родителей и членов.
-    // Реализацию методов и наследование интерфейсов имитировать нельзя.
+    // JVMS §4.1. В основном моде разрешаем интерфейсы-маркеры.
+    // В библиотеке статические члены переводятся по достижимости.
     const INTERFACE: u16 = 0x0200;
     const ABSTRACT: u16 = 0x0400;
     const SYNTHETIC: u16 = 0x1000;
-    let marker = access & INTERFACE != 0;
-    if marker {
+    let interface = access & INTERFACE != 0;
+    // У абстрактного класса библиотеки можно вызвать собственную статическую
+    // функцию. Создание экземпляра и виртуальные вызовы по-прежнему запрещены.
+    let abstract_class = !interface && eager.is_none() && access & ABSTRACT != 0;
+    if interface {
         if access & ABSTRACT == 0 || access & !(PUBLIC | INTERFACE | ABSTRACT | SYNTHETIC) != 0 {
             return Err("неподдерживаемые флаги интерфейса".into());
+        }
+    } else if abstract_class {
+        if access & !(PUBLIC | 0x0020 | ABSTRACT | SYNTHETIC) != 0 {
+            return Err("недопустимые флаги абстрактного класса".into());
         }
     } else if access & (ABSTRACT | 0x8000) != 0 {
         return Err("ожидается конкретный класс".into());
@@ -679,17 +740,23 @@ fn read_class(bytes: &[u8], mut eager: Option<&mut usize>) -> Result<(Class, Lib
     class_name(&parent)?;
     if name == parent { return Err("класс не может быть собственным родителем".into()); }
     let interfaces = p.interfaces(&mut r)?;
-    if marker && (parent.as_ref() != "java/lang/Object" || !interfaces.is_empty()) {
+    if abstract_class && parent.as_ref() != "java/lang/Object" {
+        return Err(format!("неподдерживаемый родитель абстрактного класса {name}"));
+    }
+    if interface && (parent.as_ref() != "java/lang/Object" || (eager.is_some() && !interfaces.is_empty())) {
         return Err(format!("неподдерживаемое наследование интерфейса {name}"));
     }
     let mut fields = Vec::new();
     let mut field_flags = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let field_count = r.u16()?;
-    if marker && field_count != 0 { return Err(format!("поля интерфейса {name} пока не поддерживаются")); }
+    if interface && eager.is_some() && field_count != 0 { return Err(format!("поля интерфейса {name} пока не поддерживаются")); }
     for _ in 0..field_count {
         let flags = r.u16()?;
         let key = Member { owner: name.clone(), name: p.symbol(r.u16()?)?, desc: p.symbol(r.u16()?)? };
+        if interface && flags & !SYNTHETIC != (PUBLIC | STATIC | FINAL) {
+            return Err(format!("недопустимые флаги поля интерфейса {key}"));
+        }
         if fields.len() >= 128 || !seen.insert(key.clone()) { return Err("слишком много или повтор поля".into()); }
         member_name(&key.name, false)?;
         if (flags & 7).count_ones() > 1 || flags & (FINAL | 0x0040) == (FINAL | 0x0040) {
@@ -705,6 +772,7 @@ fn read_class(bytes: &[u8], mut eager: Option<&mut usize>) -> Result<(Class, Lib
                 cv.done()?;
                 if !matches!((key.desc.as_ref(), &value),
                     ("B" | "C" | "I" | "S" | "Z", Literal::Integer(_)) |
+                    ("F", Literal::Float(_)) | ("D", Literal::Double(_)) |
                     ("J", Literal::Long(_)) | ("Ljava/lang/String;", Literal::String(_))) {
                     return Err(format!("неверный тип ConstantValue для {key}"));
                 }
@@ -719,13 +787,25 @@ fn read_class(bytes: &[u8], mut eager: Option<&mut usize>) -> Result<(Class, Lib
     }
     let mut raw = Vec::new();
     let method_count = r.u16()?;
-    if marker && method_count != 0 { return Err(format!("методы интерфейса {name} пока не поддерживаются")); }
+    if method_count > 256 { return Err("слишком много методов".into()); }
+    let mut has_default = false;
+    let mut abstract_methods = BTreeSet::new();
+    if interface && eager.is_some() && method_count != 0 { return Err(format!("методы интерфейса {name} пока не поддерживаются")); }
     for _ in 0..method_count {
         let flags = r.u16()?;
         let key = Member { owner: name.clone(), name: p.symbol(r.u16()?)?, desc: p.symbol(r.u16()?)? };
-        if raw.len() >= 256 || !seen.insert(key.clone()) { return Err("слишком много или повтор метода".into()); }
+        if !seen.insert(key.clone()) { return Err("повтор метода".into()); }
         member_name(&key.name, true)?;
-        if flags & (0x0100 | 0x0400) != 0 || (flags & 7).count_ones() > 1 {
+        // JVMS §4.6. Не допускаем конструктор, protected, native,
+        // final или synchronized. Для <clinit> действуют отдельные флаги.
+        if interface && key.name.as_ref() != "<clinit>" {
+            if key.name.as_ref() == "<init>" || flags & (PUBLIC | PRIVATE) == 0
+                || flags & (FINAL | SYNCHRONIZED | 0x0004) != 0 {
+                return Err(format!("недопустимый метод интерфейса {key}"));
+            }
+            has_default |= flags & (STATIC | ABSTRACT) == 0;
+        }
+        if flags & 0x0100 != 0 || (flags & 7).count_ones() > 1 {
             return Err(format!("недопустимый метод {key}"));
         }
         let mut code = None;
@@ -740,10 +820,25 @@ fn read_class(bytes: &[u8], mut eager: Option<&mut usize>) -> Result<(Class, Lib
             }
         }
         let event = annotations.map(|v| p.annotations(v)).transpose()?.flatten();
+        // JVMS §4.6. Абстрактное объявление не содержит Code. Не помещаем
+        // его в таблицу доступных тел и не создаём вместо него заглушку.
+        if flags & ABSTRACT != 0 {
+            if (!abstract_class && !interface) || code.is_some() || key.name.starts_with('<') || argument_slots(&key.desc)? >= 255
+                || flags & !(PUBLIC | 0x0004 | ABSTRACT | 0x0040 | 0x0080 | SYNTHETIC) != 0 {
+                return Err(format!("недопустимый абстрактный метод {key}"));
+            }
+            abstract_methods.insert(key);
+            continue;
+        }
         raw.push((key, flags, event, code.ok_or("нет тела метода")?));
     }
+    let mut components = None;
     let mut has_bootstrap = false;
     for (attr,bytes) in p.attributes(&mut r)? {
+        if attr.as_ref() == "Record" {
+            if components.replace(bytes).is_some() { return Err("повтор Record".into()); }
+            continue;
+        }
         if attr.as_ref() != "BootstrapMethods" { continue; }
         if has_bootstrap { return Err("повтор BootstrapMethods".into()); }
         has_bootstrap = true;
@@ -761,6 +856,14 @@ fn read_class(bytes: &[u8], mut eager: Option<&mut usize>) -> Result<(Class, Lib
     }
     r.done()?;
     p.validate()?;
+    if components.is_some() != (parent.as_ref() == record::PARENT)
+        || (components.is_some() && (major < 60 || access & FINAL == 0
+            || access & !(PUBLIC | FINAL | 0x0020 | SYNTHETIC) != 0)) {
+        return Err(format!("неверная форма Record {name}"));
+    }
+    if components.is_some() && eager.is_some() {
+        return Err(format!("Record {name} поддерживается только во внешней библиотеке"));
+    }
     let mut methods = Vec::new();
     let mut deferred = BTreeMap::new();
     for (key, flags, event, bytes) in raw {
@@ -772,8 +875,11 @@ fn read_class(bytes: &[u8], mut eager: Option<&mut usize>) -> Result<(Class, Lib
         }
     }
     let public = access & PUBLIC != 0;
-    let index = LibraryClass { name: name.clone(), public, pool: p, fields: field_flags, methods: deferred };
-    Ok((Class { name, marker, public, parent, interfaces, fields, methods }, index))
+    let canonical = components.map(|data| record::validate(data, &p, &name, public, &field_flags, &deferred)).transpose()?;
+    let form = if interface { Form::Interface { has_default } }
+        else if abstract_class { Form::Abstract } else { Form::Concrete };
+    let index = LibraryClass { name: name.clone(), public, pool: p, fields: field_flags, methods: deferred, abstract_methods, canonical, form };
+    Ok((Class { name, form, public, parent, interfaces, fields, methods, ancestors: Vec::new(), dispatch: BTreeMap::new() }, index))
 }
 
 #[cfg(test)]
@@ -822,9 +928,44 @@ mod tests {
     }
 
     #[test]
+    fn abstract_library_exposes_only_static_members_and_checks_declarations() {
+        const ABSTRACT: u16 = 0x0400;
+        // Флаги и Code меняем только в собственном тестовом классе.
+        let make = |flags, has_code: bool| {
+            let mut bytes = library_bytes(true, flags, "()V", &[0xb1]);
+            let i = bytes.windows(10).position(|v| v == [0,33, 0,14, 0,15, 0,0, 0,2]).unwrap();
+            bytes[i] = 4;
+            if !has_code {
+                // У пятого метода остаются заголовок, ноль атрибутов и конец класса.
+                bytes.truncate(bytes.len() - (2 + 19 + 2));
+                bytes.extend([0,0, 0,0]);
+            }
+            bytes
+        };
+        let ok = make(PUBLIC | ABSTRACT, false);
+        assert!(parse(&ok, &mut 256).is_err());
+        let (_, library) = LibraryClass::parse(&ok).unwrap();
+        let caller = "probe/Library";
+        library.check_class(caller).unwrap();
+        library.check_access(&key("work", "()V"), caller, true).unwrap();
+        library.check_access(&key("shared", "I"), caller, true).unwrap();
+        assert!(library.check_new(caller).is_err());
+        assert!(!library.has_method(&key("extra", "()V")));
+        for (name, desc) in [("<init>", "()V"), ("extra", "()V"), ("local", "I")] {
+            assert!(library.check_access(&key(name, desc), caller, false).is_err(), "{name}");
+        }
+        assert!(LibraryClass::parse(&make(ABSTRACT, true)).is_err());
+        for flags in [PUBLIC, ABSTRACT | PRIVATE, ABSTRACT | FINAL, ABSTRACT | STATIC,
+                      ABSTRACT | PUBLIC | 0x0004] {
+            assert!(LibraryClass::parse(&make(flags, false)).is_err(), "{flags}");
+        }
+    }
+
+    #[test]
     fn library_only_translates_selected_bodies_with_the_shared_budget() {
         let (skeleton, library) = {
-            let bytes = library_bytes(true, STATIC, "()V", &[0x0b, 0x57, 0xb1]);
+            // Многомерный массив остаётся недоступным при обращении к extra.
+            let bytes = library_bytes(true, STATIC, "()V", &[0xc5, 0,14, 2, 0x57, 0xb1]);
             assert!(parse(&bytes, &mut 64).is_err());
             LibraryClass::parse(&bytes).unwrap()
         };
@@ -916,9 +1057,21 @@ mod tests {
     }
 
     #[test]
+    fn scalar_float_and_double_identity_fit_both_translation_paths() {
+        for (desc, body) in [("(D)D", &[0x26, 0xaf][..]), ("(F)F", &[0x22, 0xae][..])] {
+            let bytes = library_bytes(true, STATIC, desc, body);
+            let (_, library) = LibraryClass::parse(&bytes).unwrap();
+            library.translate(&key("extra",desc), &mut 32).unwrap();
+            parse(&bytes, &mut 32).unwrap();
+        }
+    }
+
+    #[test]
     fn unsupported_method_features_and_bad_flow_fail_when_selected() {
         for (flags, desc, body) in [
-            (STATIC, "(D)D", &[0x26, 0xaf][..]),
+            (STATIC, "(D)D", &[0x27, 0xaf][..]), // dload_1 выходит за два слота
+            (STATIC, "(D)F", &[0x26, 0xaf][..]), // dreturn вместо freturn
+            (STATIC, "([D)V", &[0xb1][..]),
             (STATIC | SYNCHRONIZED, "()V", &[0xb1][..]),
             (STATIC, "()V", &[0x57, 0xb1][..]),
             (STATIC, "()V", &[0xa7, 0, 1, 0xb1][..]),
@@ -1065,13 +1218,16 @@ mod tests {
         let p = Pool {
             table: vec![Constant::Empty, Constant::Utf("java/lang/String".into()), Constant::Class(1),
                 Constant::Utf("java/lang/Object".into()), Constant::Class(3),
-                Constant::Utf("[I".into()), Constant::Class(5)],
+                Constant::Utf("[I".into()), Constant::Class(5),
+                Constant::Utf("test/Thing".into()), Constant::Class(7)],
             boot: vec![],
         };
         let sig = Signature::parse("()V").unwrap();
         let decode = |bytes: &[u8]| translate::code(bytes, &p, 0, &sig, &mut 16);
         let ops = decode(&[0xbd, 0, 2, 0xbd, 0, 4]).unwrap();
         assert!(matches!(ops.as_slice(), [Op::StringArrayNew, Op::ArrayNew]));
+        assert!(matches!(decode(&[0xbd, 0, 8]).unwrap().as_slice(),
+            [Op::GuestArrayNew(name)] if name.as_ref() == "test/Thing"));
         assert!(decode(&[0xbd, 0, 6]).unwrap_err().contains("многомерные"));
         assert!(matches!(decode(&[0xc0, 0, 6]).unwrap().as_slice(), [Op::Cast(ty)] if ty.as_ref() == "[I"));
         use crate::arrays::Primitive::*;
@@ -1098,7 +1254,7 @@ mod tests {
 
     #[test]
     fn bad_descriptors_fail_before_execution() {
-        for d in ["(I)V!", "(V)V", "(L;)V", "(I", "(Lx)V", "([V)V", "(F)Z", "()"] {
+        for d in ["(I)V!", "(V)V", "(L;)V", "(I", "(Lx)V", "([V)V", "([F)Z", "()"] {
             assert!(Signature::parse(d).is_err(), "{d}");
         }
         let sig = Signature::parse("([Ljava/lang/String;JZ)Ljava/lang/Object;").unwrap();

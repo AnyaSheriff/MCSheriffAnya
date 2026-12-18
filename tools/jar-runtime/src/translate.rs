@@ -12,7 +12,10 @@ pub(crate) enum Mode { Static, Special, Virtual }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Call {
+    // Права проверяем по владельцу, указанному в байткоде. Тело
+    // унаследованного метода может находиться в закрытом интерфейсе.
     pub member: Member,
+    pub special: Option<std::sync::Arc<Member>>,
     pub mode: Mode,
     pub sig: Signature,
 }
@@ -23,8 +26,11 @@ impl Call {
         if member.name.as_ref() == "<init>" && (mode != Mode::Special || sig.result != Type::Void) {
             return Err("недопустимый вызов конструктора".into());
         }
-        Ok(Self { member, mode, sig })
+        Ok(Self { member, mode, sig, special: None })
     }
+
+    pub fn target(&self) -> &Member { self.special.as_deref().unwrap_or(&self.member) }
+
     pub fn inputs(&self) -> usize { self.sig.args.len() + usize::from(self.mode != Mode::Static) }
 }
 
@@ -84,13 +90,13 @@ pub(crate) enum Op {
     LongNegate,
     LongCompare,
     Narrow(u8),
-    IntToLong,
-    LongToInt,
+    Number(crate::number::Operation),
     ArrayLength,
     ArrayGet,
     ArrayPut,
     ArrayNew,
     StringArrayNew,
+    GuestArrayNew(Text),
     PrimitiveNew(Primitive),
     PrimitiveAccess { kind: Primitive, store: bool },
     New(Text),
@@ -100,6 +106,7 @@ pub(crate) enum Op {
     Branch(Condition, usize),
     Switch(Vec<(i32, usize)>, usize),
     Call(Box<Call>),
+    DelegateRecord(Box<Call>),
     Concat(Box<Concat>),
     Lambda(Box<Lambda>),
     Return(Type),
@@ -146,6 +153,9 @@ fn dynamic(p: &Pool, index: u16, budget: &mut usize) -> Result<Op> {
             let (&recipe, extra) = site.args.split_first().ok_or("нет шаблона конкатенации")?;
             let Literal::String(recipe) = p.literal(recipe)? else { return Err("ожидается строковый шаблон".into()) };
             if !site.desc.ends_with(")Ljava/lang/String;") { return Err("конкатенация должна вернуть строку".into()); }
+            if sig.args.iter().any(|t| matches!(t, Type::Float | Type::Double)) {
+                return Err("нет форматирования float/double для конкатенации".into());
+            }
             let mut room = concat_room(&recipe, sig.args.len(), extra.len(), budget)?;
             let mut constants = Vec::with_capacity(extra.len());
             for &i in extra {
@@ -225,22 +235,27 @@ pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budge
             0x01 => Op::Null,
             0x02..=0x08 => Op::Const(Literal::Integer(i32::from(byte)-3)),
             0x09..=0x0a => Op::Const(Literal::Long(i64::from(byte)-9)),
+            0x0b..=0x0d => Op::Const(Literal::Float(f32::from(byte - 0x0b).to_bits())),
+            0x0e..=0x0f => Op::Const(Literal::Double(f64::from(byte - 0x0e).to_bits())),
             0x10 => Op::Const(Literal::Integer(i32::from(r.u8()? as i8))),
             0x11 => Op::Const(Literal::Integer(i32::from(r.u16()? as i16))),
             0x12..=0x14 => {
                 let key = if byte == 0x12 { u16::from(r.u8()?) } else { r.u16()? };
                 let literal = p.literal(key)?;
-                if matches!(literal, Literal::Long(_)) != (byte == 0x14) { return Err("неверная ширина ldc".into()); }
+                if matches!(literal, Literal::Long(_) | Literal::Double(_)) != (byte == 0x14) { return Err("неверная ширина ldc".into()); }
                 Op::Const(literal)
             }
-            0x15|0x16|0x19|0x36|0x37|0x3a => {
-                let ty = match byte { 0x15|0x36 => Type::Int, 0x16|0x37 => Type::Long, _ => Type::Ref };
+            0x15..=0x19|0x36..=0x3a => {
+                let ty = match byte {
+                    0x15|0x36 => Type::Int, 0x16|0x37 => Type::Long,
+                    0x17|0x38 => Type::Float, 0x18|0x39 => Type::Double, _ => Type::Ref,
+                };
                 variable(usize::from(r.u8()?), ty, byte >= 0x36, locals)?
             }
-            0x1a..=0x21|0x2a..=0x2d|0x3b..=0x42|0x4b..=0x4e => {
+            0x1a..=0x2d|0x3b..=0x4e => {
                 let store = byte >= 0x3b;
                 let n = byte - if store { 0x3b } else { 0x1a };
-                let ty = match n / 4 { 0 => Type::Int, 1 => Type::Long, _ => Type::Ref };
+                let ty = match n / 4 { 0 => Type::Int, 1 => Type::Long, 2 => Type::Float, 3 => Type::Double, _ => Type::Ref };
                 variable(usize::from(n % 4), ty, store, locals)?
             }
             0x32 => Op::ArrayGet,
@@ -288,8 +303,8 @@ pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budge
                 if idx >= locals { return Err("iinc за пределами кадра".into()); }
                 Op::Increment(idx, i32::from(r.u8()? as i8))
             }
-            0x85 => Op::IntToLong,
-            0x88 => Op::LongToInt,
+            0x62|0x63|0x66|0x67|0x6a|0x6b|0x6e|0x6f|0x72|0x73|0x76|0x77|
+            0x85..=0x90|0x95..=0x98 => Op::Number(crate::number::Operation::decode(byte)?),
             0x91 => Op::Narrow(b'B'),
             0x92 => Op::Narrow(b'C'),
             0x93 => Op::Narrow(b'S'),
@@ -306,8 +321,11 @@ pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budge
                 Op::Branch(cond, offset(at,i32::from(r.u16()? as i16))?)
             }
             0xaa|0xab => switch(&mut r,at,byte == 0xaa,budget)?,
-            0xac|0xad|0xb0|0xb1 => {
-                let ty = match byte { 0xac => Type::Int, 0xad => Type::Long, 0xb0 => Type::Ref, _ => Type::Void };
+            0xac..=0xb1 => {
+                let ty = match byte {
+                    0xac => Type::Int, 0xad => Type::Long, 0xae => Type::Float, 0xaf => Type::Double,
+                    0xb0 => Type::Ref, _ => Type::Void,
+                };
                 if ty != sig.result { return Err("результат не соответствует методу".into()); }
                 Op::Return(ty)
             }
@@ -331,12 +349,15 @@ pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budge
             }
             0xbb => Op::New(p.class(r.u16()?)?),
             0xbc => Op::PrimitiveNew(Primitive::from_atype(r.u8()?)?),
-            0xbd => match p.class(r.u16()?)?.as_ref() {
-                "java/lang/String" => Op::StringArrayNew,
-                "java/lang/Object" => Op::ArrayNew,
-                elem if elem.starts_with('[') => return Err("многомерные массивы не поддерживаются".into()),
-                elem => return Err(format!("неподдерживаемый массив {elem}")),
-            },
+            0xbd => {
+                let name = p.class(r.u16()?)?;
+                match name.as_ref() {
+                    "java/lang/String" => Op::StringArrayNew,
+                    "java/lang/Object" => Op::ArrayNew,
+                    elem if elem.starts_with('[') => return Err("многомерные массивы не поддерживаются".into()),
+                    _ => Op::GuestArrayNew(name),
+                }
+            }
             0xbe => Op::ArrayLength,
             0xc0|0xc1 => {
                 let ty = p.class(r.u16()?)?;
@@ -371,7 +392,7 @@ impl Op {
     fn stack_effect(&self) -> (usize,usize) {
         let slots = |args: &[Type]| args.iter().map(|t| t.width()).sum::<usize>();
         match self {
-            Self::Const(Literal::Long(_)) => (0,2),
+            Self::Const(Literal::Long(_) | Literal::Double(_)) => (0,2),
             Self::Null|Self::Const(_)|Self::New(_) => (0,1),
             Self::Load(_,ty) => (0,ty.width()),
             Self::Store(_,ty)|Self::Return(ty) => (ty.width(),0),
@@ -389,16 +410,15 @@ impl Op {
             Self::PrimitiveNew(_) => (1,1),
             Self::PrimitiveAccess { kind, store: false } => (2,kind.width()),
             Self::PrimitiveAccess { kind, store: true } => (2+kind.width(),0),
-            Self::Cast(_)|Self::InstanceOf(_)|Self::ArrayNew|Self::StringArrayNew|Self::ArrayLength|Self::Negate => (1,1),
-            Self::IntToLong => (1,2),
-            Self::LongToInt => (2,1),
+            Self::Cast(_)|Self::InstanceOf(_)|Self::ArrayNew|Self::StringArrayNew|Self::GuestArrayNew(_)|Self::ArrayLength|Self::Negate => (1,1),
+            Self::Number(op) => op.slots(),
             Self::Field { key,static_,write } => {
-                let width = if key.desc.as_ref() == "J" { 2 } else { 1 };
+                let width = if matches!(key.desc.as_ref(), "J" | "D") { 2 } else { 1 };
                 let receiver = usize::from(!static_);
                 if *write { (receiver + width, 0) } else { (receiver, width) }
             }
             Self::Branch(c,_) => (c.inputs(),0),
-            Self::Call(call) => (slots(&call.sig.args) + usize::from(call.mode != Mode::Static), call.sig.result.width()),
+            Self::Call(call) | Self::DelegateRecord(call) => (slots(&call.sig.args) + usize::from(call.mode != Mode::Static), call.sig.result.width()),
             Self::Concat(site) => (slots(&site.sig.args),1),
             Self::Lambda(site) => (slots(&site.captures),1),
         }
@@ -486,8 +506,8 @@ mod tests {
         let ops = [Op::Const(Literal::Long(1)), Op::Return(Type::Long)];
         assert!(check_flow(&ops, 1).is_err());
         assert!(check_flow(&ops, 2).is_ok());
-        let ops = [Op::Load(0, Type::Int), Op::IntToLong, Op::Store(0, Type::Long),
-            Op::Load(0, Type::Long), Op::LongToInt, Op::Return(Type::Int)];
+        let ops = [Op::Load(0, Type::Int), Op::Number(crate::number::Operation::decode(0x85).unwrap()), Op::Store(0, Type::Long),
+            Op::Load(0, Type::Long), Op::Number(crate::number::Operation::decode(0x88).unwrap()), Op::Return(Type::Int)];
         assert!(check_flow(&ops, 1).is_err());
         assert!(check_flow(&ops, 2).is_ok());
         let key = Member { owner: "C".into(), name: "v".into(), desc: "J".into() };

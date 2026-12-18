@@ -90,24 +90,30 @@ pub(crate) enum Handle {
     Command(Text), Hook(Hook), Task(tasks::TaskHandle), Dispatcher, Registry, Environment, Sender,
     FabricInfo(api::fabric_metadata::View),
     Style(std::sync::Arc<api::style::Style>), Gray, Uuid(Text),
-    BoxedInt(i32), BoxedLong(i64), BoxedBool(bool),
+    Class(Text), BoxedInt(i32), BoxedLong(i64), BoxedBool(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Value { Null, Int(i32), Long(i64), Str(Text), Ref(usize), Host(Handle) }
+pub(crate) enum Value { Null, Int(i32), Long(i64), Float(u32), Double(u64), Str(Text), Ref(usize), Host(Handle) }
 
 impl Value {
     pub fn literal(lit: &Literal) -> Result<Self> {
         Ok(match lit {
+            Literal::Class(s) => Self::Host(Handle::Class(s.clone())),
             Literal::Integer(n) => Self::Int(*n),
             Literal::Long(n) => Self::Long(*n),
+            Literal::Float(n) => Self::Float(*n),
+            Literal::Double(n) => Self::Double(*n),
             Literal::String(s) if s.len() <= MAX_STRING => Self::Str(s.clone()),
             Literal::String(_) => return Err("слишком длинная строка".into()),
         })
     }
 
+    pub fn wide(&self) -> bool { matches!(self, Self::Long(_) | Self::Double(_)) }
+
     pub fn check(&self, ty: Type) -> Result<()> {
         if matches!((self,ty), (Self::Int(_),Type::Int) | (Self::Long(_),Type::Long)
+            | (Self::Float(_),Type::Float) | (Self::Double(_), Type::Double)
             | (Self::Null|Self::Str(_)|Self::Ref(_)|Self::Host(_),Type::Ref)) {
             Ok(())
         } else { Err("тип значения не соответствует сигнатуре".into()) }
@@ -143,9 +149,12 @@ impl Value {
 
 pub(crate) enum Object {
     Instance { class: Text, fields: BTreeMap<Member,Value> },
+    // До возврата из конструктора к компонентам нет доступа извне.
+    PendingRecord { class: Text, fields: BTreeMap<Member,Value>, started: bool },
     Lambda { site: Lambda, captured: Vec<Value> },
     Array(Vec<Value>),
     StringArray(Vec<Value>),
+    GuestArray { element: Text, items: Vec<Value> },
     PrimitiveArray(crate::arrays::PrimitiveArray),
     Collection(api::collections::Collection),
     Iterator { source: Value, revision: u64, index: usize },
@@ -157,9 +166,9 @@ pub(crate) enum Object {
 impl Object {
     fn size(&self) -> usize {
         match self {
-            Self::Instance { fields,.. } => fields.len(),
+            Self::Instance { fields,.. } | Self::PendingRecord { fields,.. } => fields.len(),
             Self::Lambda { captured,.. } => captured.len(),
-            Self::Array(a)|Self::StringArray(a) => a.len(),
+            Self::Array(a)|Self::StringArray(a)|Self::GuestArray { items:a, .. } => a.len(),
             Self::PrimitiveArray(a) => a.data.len(),
             Self::Collection(c) => c.slots(),
             _ => 1,
@@ -298,8 +307,9 @@ impl State {
             if alive[i] { continue; }
             alive[i] = true;
             match &self.objects[i] {
-                Some(Object::Instance { fields, .. }) => for v in fields.values() { mark(v, &mut pending); },
-                Some(Object::Array(a)|Object::StringArray(a)|Object::Lambda { captured:a, .. }) => for v in a { mark(v, &mut pending); },
+                Some(Object::Instance { fields, .. } | Object::PendingRecord { fields, .. }) => for v in fields.values() { mark(v, &mut pending); },
+                Some(Object::Array(a)|Object::StringArray(a)|Object::GuestArray { items:a, .. }
+                    |Object::Lambda { captured:a, .. }) => for v in a { mark(v, &mut pending); },
                 Some(Object::Collection(c)) => for v in c.values() { mark(v, &mut pending); },
                 Some(Object::Iterator { source, .. }) => mark(source, &mut pending),
                 Some(Object::Literal { executor, .. }) => mark(executor, &mut pending),
@@ -385,11 +395,32 @@ impl Program {
             class.check_interfaces(&self.classes)?;
             for method in &class.methods {
                 for op in &method.ops {
+                    // JVMS §5.4.4. Массив не делает скрытый класс доступным
+                    // из чужого пакета. То же правило действует для clone.
+                    let owner = match op {
+                        Op::Call(call) | Op::DelegateRecord(call) => Some(&call.member.owner),
+                        Op::Lambda(site) => Some(&site.target.member.owner),
+                        Op::Field { key, .. } => Some(&key.owner),
+                        Op::Const(Literal::Class(name)) | Op::New(name) | Op::GuestArrayNew(name)
+                            | Op::Cast(name) | Op::InstanceOf(name) => Some(name),
+                        _ => None,
+                    };
+                    if let Some(name) = owner {
+                        let target = crate::arrays::component(name).unwrap_or(name);
+                        if let Some(ty) = self.classes.get(target) { ty.check_class(&class.name)?; }
+                        if name.starts_with('[') && !api::known_class(self,name) {
+                            return Err(format!("неподдерживаемый тип массива {name}"));
+                        }
+                    }
                     match op {
-                        Op::Call(call) => self.link_call(call, &mut bindings)?,
+                        Op::Call(call) | Op::DelegateRecord(call) => self.link_call(call, &mut bindings)?,
                         Op::Lambda(lambda) => self.link_call(&lambda.target, &mut bindings)?,
-                        Op::New(name) if self.classes.get(name).is_some_and(|c| c.marker) =>
-                            return Err(format!("нельзя создать экземпляр интерфейса {name}")),
+                        Op::Const(Literal::Class(name)) if !api::known_class(self, name) =>
+                            return Err(format!("неподдерживаемый литерал класса {name}")),
+                        Op::GuestArrayNew(name) if !api::guest_component(self,name) =>
+                            return Err(format!("неподдерживаемый массив {name}")),
+                        Op::New(name) if self.classes.get(name).is_some_and(|c| c.form != crate::class::Form::Concrete) =>
+                            return Err(format!("нельзя создать экземпляр интерфейса или абстрактного класса {name}")),
                         Op::New(name) if !self.classes.contains_key(name) && name.as_ref() != "java/lang/StringBuilder"
                             && api::collections::Collection::new(name).is_none() =>
                             return Err(format!("нет конструктора класса {name}")),
@@ -408,12 +439,18 @@ impl Program {
     }
 
     fn link_call(&self, call: &crate::translate::Call, bindings: &mut BTreeMap<Member,api::Builtin>) -> Result<()> {
-        let key = &call.member;
+        let key = call.target();
         if key.name.as_ref() == "<clinit>" { return Err("прямой вызов инициализатора класса".into()); }
+        if call.mode == Mode::Virtual && self.classes.get(&key.owner)
+            .is_some_and(|c| c.dispatch.contains_key(key)) {
+            return Ok(());
+        }
         if let Some(method) = self.method(key) {
             if method.static_ != (call.mode == Mode::Static) { return Err(format!("неверный вызов {key}")); }
         } else {
+            if call.special.is_some() { return Err(format!("нет реализации метода интерфейса {key}")); }
             let function = api::resolve(key, self.plugin_class(&key.owner), call.mode)
+                .or_else(|| api::guest_clone(self, key, call.mode))
                 .ok_or_else(|| format!("нет поддержки метода {key}"))?;
             bindings.insert(key.clone(),function);
         }
@@ -889,7 +926,7 @@ mod tests {
         }
         ops.push(Op::Return(Type::Void));
         let class = Class {
-            name: "Probe".into(), marker: false, public: true, parent: "java/lang/Object".into(), interfaces: vec![],
+            name: "Probe".into(), form: crate::class::Form::Concrete, ancestors: vec![], dispatch: Default::default(), public: true, parent: "java/lang/Object".into(), interfaces: vec![],
             fields: vec![Field { key: field, static_: true, ty: Type::Ref, initial: None }],
             methods: vec![Method {
                 key: key("Probe", "<clinit>", "()V"), signature: Signature::parse("()V").unwrap(),
@@ -1135,6 +1172,172 @@ mod tests {
             }
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    fn class_literals_never_run_initializers_or_enable_reflection() {
+        let mut plugin = probe(true);
+        assert!(api::known_class(&plugin.program,"Probe"));
+        assert!(api::known_class(&plugin.program,"[LProbe;"));
+        for name in ["missing/Class", "[Lmissing/Class;", "[[I", "java/lang/Runtime"] {
+            assert!(!api::known_class(&plugin.program, name));
+            let ops = &mut plugin.program.classes.get_mut("Probe").unwrap().methods[0].ops;
+            ops.push(Op::Const(Literal::Class(name.into())));
+            assert!(plugin.program.link().is_err());
+            plugin.program.classes.get_mut("Probe").unwrap().methods[0].ops.pop();
+        }
+        let class = "java/lang/Class";
+        for (name, desc, mode) in [
+            ("forName","(Ljava/lang/String;)Ljava/lang/Class;", Mode::Static),
+            ("getClassLoader","()Ljava/lang/ClassLoader;", Mode::Virtual),
+            ("newInstance","()Ljava/lang/Object;", Mode::Virtual),
+            ("getName","()Ljava/lang/Object;", Mode::Virtual),
+            ("cast","(Ljava/lang/Object;)Ljava/lang/Object;", Mode::Static),
+        ] { assert!(api::resolve(&key(class,name,desc), false, mode).is_none()); }
+        let get = key(class, "getName", "()Ljava/lang/String;");
+        let cast = key(class, "cast", "(Ljava/lang/Object;)Ljava/lang/Object;");
+        let is = key(class, "isInstance", "(Ljava/lang/Object;)Z");
+        for k in [&get,&cast,&is] {
+            plugin.program.bindings.insert(k.clone(), api::resolve(k, false, Mode::Virtual).unwrap());
+        }
+        plugin.run(Input::default(), |run| {
+            let token = Value::literal(&Literal::Class("Probe".into()))?;
+            assert!(api::instance(run, &token, class)?);
+            assert!(api::instance(run, &token, "java/io/Serializable")?);
+            assert!(!api::instance(run, &token, "Probe")?);
+            assert_eq!(api::invoke(run,&get,Some(token.clone()),&[])?, Some(Value::text("Probe")?));
+            assert_eq!(api::invoke(run,&cast,Some(token.clone()),&[Value::Null])?, Some(Value::Null));
+            let value = Value::text("Probe")?;
+            assert_eq!(api::invoke(run,&is,Some(token.clone()),std::slice::from_ref(&value))?, Some(Value::Int(0)));
+            assert!(api::invoke(run,&cast,Some(token),std::slice::from_ref(&value)).is_err());
+            assert!(api::invoke(run,&get,Some(value),&[]).is_err());
+            Ok(())
+        }).unwrap();
+        assert!(plugin.state.initialization.is_empty());
+    }
+
+    #[test]
+    fn inherited_default_checks_the_named_interface_not_the_hidden_body_owner() {
+        let mut p = probe(false).program;
+        let hidden = "other/Hidden";
+        let visible = "other/Visible";
+        let key_of = |owner: &str| key(owner, "offset", "()I");
+        for (name, public) in [(hidden, false), (visible, true)] {
+            let methods = if public { Vec::new() } else {
+                vec![Method {
+                    key: key_of(name), signature: Signature::parse("()I").unwrap(),
+                    public: true, static_: false, event: None, locals: 1, stack: 1,
+                    ops: vec![Op::Const(Literal::Integer(53)), Op::Return(Type::Int)],
+                }]
+            };
+            let parents: Vec<Text> = if public { vec![hidden.into()] } else { Vec::new() };
+            p.classes.insert(name.into(), Class {
+                name: name.into(), form: crate::class::Form::Interface { has_default: !public },
+                ancestors: parents.clone(), dispatch: Default::default(), public,
+                parent: "java/lang/Object".into(), fields: Vec::new(), methods, interfaces: parents,
+            });
+        }
+        let app = p.classes.get_mut("Probe").unwrap();
+        app.interfaces.push(visible.into());
+        app.ancestors.extend([Text::from(hidden), Text::from(visible)]);
+        for name in [visible, hidden] {
+            let mut call = Call::new(key_of(name), Mode::Special).unwrap();
+            if name == visible { call.special = Some(key_of(hidden).into()); }
+            p.classes.get_mut("Probe").unwrap().methods[0].ops.push(Op::Call(Box::new(call)));
+            if name == visible { p.link().unwrap(); }
+            else { assert!(p.link().unwrap_err().contains("недоступен")); }
+            p.classes.get_mut("Probe").unwrap().methods[0].ops.pop();
+        }
+    }
+
+    #[test]
+    fn guest_array_components_obey_package_access_for_each_instruction() {
+        let mut p = probe(false).program;
+        let name: Text = "other/Hidden".into();
+        let hidden = Class {
+            name: name.clone(), form: crate::class::Form::Concrete, ancestors: vec![], dispatch: Default::default(), public: false, parent: "java/lang/Object".into(),
+            fields: vec![], methods: vec![], interfaces: vec![],
+        };
+        p.classes.insert(name.clone(),hidden);
+        let desc: Text = "[Lother/Hidden;".into();
+        let clone = Call::new(key(&desc, "clone", "()Ljava/lang/Object;"), Mode::Virtual).unwrap();
+        for op in [
+            Op::Call(Box::new(clone)), Op::Const(Literal::Class(name.clone())),
+            Op::Const(Literal::Class(desc.clone())), Op::GuestArrayNew(name.clone()),
+            Op::Cast(desc.clone()), Op::InstanceOf(desc.clone()), Op::New(name.clone()),
+        ] {
+            p.classes.get_mut("Probe").unwrap().methods[0].ops.push(op);
+            assert!(p.link().unwrap_err().contains("недоступен"));
+            p.classes.get_mut(&name).unwrap().public = true;
+            p.link().unwrap();
+            p.classes.get_mut(&name).unwrap().public = false;
+            p.classes.get_mut("Probe").unwrap().methods[0].ops.pop();
+        }
+        let missing: Text = "[Lmissing/Type;".into();
+        for op in [Op::Cast(missing.clone()), Op::InstanceOf(missing)] {
+            p.classes.get_mut("Probe").unwrap().methods[0].ops.push(op);
+            assert!(p.link().unwrap_err().contains("тип массива"));
+            p.classes.get_mut("Probe").unwrap().methods[0].ops.pop();
+        }
+    }
+
+    #[test]
+    fn typed_reference_arrays_resolve_components_and_check_each_store() {
+        let mut plugin = probe(false);
+        let last = |name: &str| Op::GuestArrayNew(name.into());
+        let clone = |name: &str, mode| {
+            let k = key(&format!("[L{name};"), "clone", "()Ljava/lang/Object;");
+            Op::Call(Box::new(Call::new(k, mode).unwrap()))
+        };
+        let p = &mut plugin.program;
+        for (op, valid) in [
+            (last("missing/Thing"), false), (last("Probe"), true),
+            (clone("missing/Thing",Mode::Virtual), false), (clone("Probe",Mode::Static), false),
+            (clone("Probe",Mode::Virtual), true),
+        ] {
+            p.classes.get_mut("Probe").unwrap().methods[0].ops.push(op);
+            assert_eq!(p.link().is_ok(), valid);
+            p.classes.get_mut("Probe").unwrap().methods[0].ops.pop();
+        }
+        let copy = key("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V");
+        let clone = key("[LProbe;", "clone", "()Ljava/lang/Object;");
+        p.bindings.insert(copy.clone(), api::resolve(&copy, false, Mode::Static).unwrap());
+        p.bindings.insert(clone.clone(), api::guest_clone(p, &clone, Mode::Virtual).unwrap());
+        plugin.run(Input::default(), |run| {
+            use Value::{Null, Int};
+            let dest = run.state.allocate(Object::GuestArray {
+                element: "Probe".into(), items: vec![Null;3],
+            })?;
+            let item = run.new_object(&"Probe".into(),0)?;
+            let wrong = run.state.allocate(Object::Buffer("мимо".into()))?;
+            for ty in ["[LProbe;", "[Ljava/lang/Object;", "java/lang/Cloneable", "java/io/Serializable"] {
+                assert!(api::instance(run, &dest, ty)?);
+            }
+            for ty in ["[Lunknown;", "[Ljava/lang/String;", "Probe", "[I"] {
+                assert!(!api::instance(run, &dest, ty)?);
+            }
+            for bad in [wrong.clone(), dest.clone(), Int(1), Value::text("строка")?] {
+                assert!(api::array_access(run,&dest,0,Some(bad)).is_err());
+            }
+            let source = run.state.allocate(Object::Array(vec![item.clone(), wrong, item.clone()]))?;
+            // System.arraycopy сохраняет префикс до первого несовместимого элемента.
+            assert!(api::invoke(run, &copy, None, &[source, Int(0), dest.clone(), Int(0), Int(3)]).is_err());
+            assert_eq!(api::array_access(run,&dest,0,None)?, Some(item.clone()));
+            for at in [1,2] { assert_eq!(api::array_access(run,&dest,at,None)?, Some(Null)); }
+            let cloned = api::invoke(run, &clone, Some(dest.clone()), &[])?.unwrap();
+            api::array_access(run,&dest,0,Some(Null))?;
+            assert_eq!(api::array_access(run,&cloned,0,None)?, Some(item));
+            run.state.roots.push(cloned);
+            Ok(())
+        }).unwrap();
+        plugin.run(Input::default(), |run| {
+            let array = run.state.roots.pop().unwrap();
+            let item = api::array_access(run,&array,0,None)?.unwrap();
+            assert!(api::instance(run, &item, "Probe")?);
+            Ok(())
+        }).unwrap();
+        // В Probe остаётся только статический StringBuilder и слот его поля.
+        assert_eq!(plugin.state.values, 2);
     }
 
     #[test]

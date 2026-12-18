@@ -249,6 +249,42 @@ fn marker_interface_must_be_declared_accessible_and_loaded_even_without_a_method
 }
 
 #[test]
+fn parent_interfaces_are_bounded_visible_and_acyclic() {
+    use mcsa_jar::{FabricStartup, Libraries};
+    // Небольшой синтетический class 52 с одним родителем-интерфейсом.
+    let interface = |name: &str, parent: &str| {
+        let mut bytes = vec![0xca,0xfe,0xba,0xbe,0,0,0,52,0,7];
+        for symbol in [name, "java/lang/Object", parent] {
+            bytes.push(1);
+            bytes.extend((symbol.len() as u16).to_be_bytes());
+            bytes.extend(symbol.as_bytes());
+        }
+        bytes.extend([7,0,1, 7,0,2, 7,0,3, 6,1, 0,4,0,5, 0,1,0,6, 0,0,0,0,0,0]);
+        bytes
+    };
+    let app = test_class("probe/Good",true,0,Some("types/Child"));
+    let mut meta: serde_json::Value = serde_json::from_str(MOD).unwrap();
+    meta["depends"] = serde_json::json!({"interfaces":"*"});
+    let jar = zip(&[("fabric.mod.json", meta.to_string().as_bytes()), ("probe/Good.class", &app)]);
+    let link = |parent: &str, base: &[u8]| {
+        let data = zip(&[
+            ("fabric.mod.json", br#"{"schemaVersion":1,"id":"interfaces","version":"1"}"#),
+            ("types/Child.class", &interface("types/Child",parent)),
+            ("types/Mark.class", base),
+        ]);
+        let mut libs = Libraries::default();
+        libs.register(data).unwrap().unwrap();
+        FabricStartup::translate_with_libraries(&jar,&libs).map(|_| ())
+    };
+    link("types/Mark",&marker_type(0x0601)).unwrap();
+    link("types/Mark",&marker_type(0x0600)).unwrap();
+    assert!(link("types/Mark",&marker_type(0x0021)).is_err());
+    assert!(link("types/Missing",&marker_type(0x0601)).is_err());
+    assert!(link("types/Child",&marker_type(0x0601)).unwrap_err().contains("цикл"));
+    assert!(link("types/Mark",&interface("types/Mark","types/Child")).unwrap_err().contains("цикл"));
+}
+
+#[test]
 fn nested_classes_share_translation_budget_and_cannot_declare_mod_initializers() {
     let main = simple_class("probe/Good", true, 16_382);
     let load = |initializer, pairs| {

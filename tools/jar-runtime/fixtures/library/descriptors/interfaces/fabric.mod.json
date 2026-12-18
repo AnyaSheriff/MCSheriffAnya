@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "interface_consumer",
+  "version": "1.0",
+  "environment": "server",
+  "entrypoints": {"server": ["probe.consumer.InterfaceConsumer"]},
+  "depends": {"score_library": "*"}
+}
