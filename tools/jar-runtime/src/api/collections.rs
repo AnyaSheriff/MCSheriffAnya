@@ -136,12 +136,27 @@ pub(crate) fn render(state: &State, value: &Value, fuel: &mut usize) -> Result<S
     fn visit(state: &State, value: &Value, fuel: &mut usize, path: &mut Vec<usize>, out: &mut String) -> Result<()> {
         let Value::Ref(id) = value else {
             return match value {
-                Value::Str(s) | Value::Host(Handle::Uuid(s) | Handle::GameText(s) | Handle::Material(s)) => append(out, s),
+                Value::Str(s) | Value::Host(Handle::Uuid(s) | Handle::Material(s)) => append(out, s),
                 _ => append(out, &value.display()?),
             };
         };
         let collection = match state.get(value)? {
             Object::Buffer(s) => return append(out, s),
+            Object::GameText { text, style } => {
+                let style = style.as_ref().ok_or("у текста не задан стиль")?;
+                if text.is_empty() { append(out, "empty")?; }
+                else {
+                    append(out, "literal{")?;
+                    append(out, text)?;
+                    append(out, "}")?;
+                }
+                if **style != super::style::Style::default() {
+                    append(out, "[style=")?;
+                    append(out, style.display())?;
+                    append(out, "]")?;
+                }
+                return Ok(());
+            }
             Object::Collection(c) if c.initialized => c,
             _ => return Err("неподдерживаемое преобразование объекта в строку".into()),
         };

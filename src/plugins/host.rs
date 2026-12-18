@@ -219,6 +219,7 @@ pub struct Host {
     trusted: Linker<PluginCtx>,
     pub loaded: Vec<Loaded>,
     pub(super) jars: Vec<jar::LoadedJar>,
+    jar_catalog: jar::Catalog,
     finishing: Vec<mcsa_jar::Plugin>,
     pub(super) tick_listeners: bool,
     /// Меняется только при успешном запуске нового владельца меню рас.
@@ -311,6 +312,7 @@ impl Host {
             trusted,
             loaded: Vec::new(),
             jars: Vec::new(),
+            jar_catalog: jar::Catalog::default(),
             finishing: Vec::new(),
             tick_listeners: false,
             race_generation: 0,

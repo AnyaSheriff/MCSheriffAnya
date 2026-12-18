@@ -1,6 +1,6 @@
 //! Регистрация по полному имени интерфейса и сигнатуре. Два события
 //! с одинаковым числом аргументов не обязательно взаимозаменяемы.
-use crate::{Kind, Result};
+use crate::{Kind, Result, Text};
 use crate::class::{Class, Member};
 use crate::runtime::{Callback, Handle, Hook, Object, Run, Value};
 
@@ -19,15 +19,21 @@ pub(crate) fn is_callback(interface: &str) -> bool {
     EVENTS.iter().any(|e| e.interface == interface)
 }
 
+// Метод именованного слушателя вызывает ядро. Ссылка на него может
+// отсутствовать среди инструкций вызывающего мода.
+pub(crate) fn listener_method(owner: &Text, interface: &str) -> Option<Member> {
+    let event = EVENTS.iter().find(|e| e.interface == interface)?;
+    Some(Member { owner: owner.clone(), name: event.name.into(), desc: event.descriptor.into() })
+}
+
 // Проверяем обычные классы при переводе, как уже проверяются лямбды.
 // Наследование методов произвольных классов здесь пока недоступно.
 pub(crate) fn validate_listeners(class: &Class) -> Result<()> {
     for interface in &class.interfaces {
-        let Some(event) = EVENTS.iter().find(|e| interface.as_ref() == e.interface) else { continue };
-        if !class.methods.iter().any(|m| m.public && !m.static_ && m.key.name.as_ref() == event.name
-            && m.key.desc.as_ref() == event.descriptor) {
+        let Some(key) = listener_method(&class.name, interface) else { continue };
+        if !class.methods.iter().any(|m| m.public && !m.static_ && m.key == key) {
             return Err(format!("в классе {} для {} нужен публичный метод экземпляра {}{}",
-                class.name, event.interface, event.name, event.descriptor));
+                class.name, interface, key.name, key.desc));
         }
     }
     Ok(())
@@ -101,7 +107,7 @@ mod tests {
 
     fn listener(event: &Event) -> Class {
         Class {
-            name: "probe/Named".into(), parent: "java/lang/Object".into(), public: false,
+            name: "probe/Named".into(), marker: false, parent: "java/lang/Object".into(), public: false,
             interfaces: vec![event.interface.into()], fields: vec![], methods: vec![Method {
                 key: Member { owner: "probe/Named".into(), name: event.name.into(), desc: event.descriptor.into() },
                 signature: Signature::parse(event.descriptor).unwrap(), public: true, static_: false, event: None,

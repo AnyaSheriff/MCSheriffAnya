@@ -51,6 +51,7 @@ impl FabricMod {
     }
 
     pub fn id(&self) -> &str { &self.0.id }
+    pub fn version(&self) -> &str { &self.0.version }
 
     /// Основной id и все его псевдонимы в порядке объявления.
     pub fn ids(&self) -> impl Iterator<Item = &str> + Clone {

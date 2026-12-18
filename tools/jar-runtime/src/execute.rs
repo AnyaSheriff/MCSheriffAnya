@@ -139,7 +139,13 @@ fn branch(test_kind: Condition, stack: &mut Vec<Value>) -> Result<bool> {
             b.check(Type::Ref)?;
             // Сравнение идентичности строк нельзя подменять equals().
             if matches!((&a,&b),(Value::Str(_),Value::Str(_))) { return Err("сравнивайте строки через equals".into()); }
-            (a == b) == eq
+            // У стилей сравнение значений не заменяет идентичность ссылок.
+            let same = match (&a, &b) {
+                (Value::Host(crate::runtime::Handle::Style(x)), Value::Host(crate::runtime::Handle::Style(y))) =>
+                    std::sync::Arc::ptr_eq(x, y),
+                _ => a == b,
+            };
+            same == eq
         }
     })
 }
@@ -508,6 +514,106 @@ mod tests {
     fn test_run<'a>(program: &'a Program, state: &'a mut State) -> Run<'a> {
         Run { program, state, input: Default::default(), output: Default::default(),
             fuel: 50_000, enabling: false, completing: false }
+    }
+
+    #[test]
+    fn empty_game_style_is_a_singleton_with_an_exact_field_signature() {
+        let mut key = Member { owner: "net/minecraft/class_2583".into(),
+            name: "field_24360".into(), desc: "Lnet/minecraft/class_2583;".into() };
+        let a = Value::Host(api::constant(&key).unwrap());
+        let b = Value::Host(api::constant(&key).unwrap());
+        assert_eq!(a.display().unwrap(), "{}");
+        assert!(branch(Condition::Refs(true), &mut vec![a, b]).unwrap());
+        key.desc = "Ljava/lang/Object;".into();
+        assert!(api::constant(&key).is_none());
+        let gray = Member { owner: "net/minecraft/class_124".into(),
+            name: "field_1080".into(), desc: "Lnet/minecraft/class_124;".into() };
+        let value = Value::Host(api::constant(&gray).unwrap());
+        assert_eq!(value.display().unwrap(), "§7");
+        assert!(branch(Condition::Refs(false), &mut vec![value, Value::Null]).unwrap());
+    }
+
+    #[test]
+    fn game_style_changes_are_immutable_and_idempotent() {
+        use crate::runtime::Handle::{Gray, Style};
+        let paint = builtin("net/minecraft/class_2583", "method_10977",
+            "(Lnet/minecraft/class_124;)Lnet/minecraft/class_2583;", Mode::Virtual);
+        let program = program_with(&[&paint]);
+        let mut state = State::default();
+        let mut run = test_run(&program, &mut state);
+        let base = Value::Host(Style(crate::api::style::Style::empty()));
+        let mut apply = |v, color| run.call(&paint, vec![v,color], 0);
+        let a = apply(base.clone(), Value::Host(Gray)).unwrap().unwrap();
+        let b = apply(base.clone(), Value::Host(Gray)).unwrap().unwrap();
+        assert_eq!(a,b);
+        assert_eq!(base.display().unwrap(), "{}");
+        assert_eq!(a.display().unwrap(), "{color=gray}");
+        assert!(branch(Condition::Refs(false), &mut vec![a.clone(), b]).unwrap());
+        let same = apply(a.clone(), Value::Host(Gray)).unwrap().unwrap();
+        assert!(branch(Condition::Refs(true), &mut vec![a.clone(), same]).unwrap());
+        assert_eq!(apply(a, Value::Null).unwrap(), Some(base.clone()));
+        assert!(apply(base.clone(), base).is_err());
+    }
+
+    #[test]
+    fn game_text_style_replaces_in_place_including_aliases() {
+        use crate::runtime::Handle::{Gray, Style};
+        let literal = builtin("net/minecraft/class_2561", "method_43470",
+            "(Ljava/lang/String;)Lnet/minecraft/class_5250;", Mode::Static);
+        let paint = builtin("net/minecraft/class_5250", "method_10862",
+            "(Lnet/minecraft/class_2583;)Lnet/minecraft/class_5250;", Mode::Virtual);
+        let read = builtin("com/mojang/brigadier/Message", "getString", "()Ljava/lang/String;", Mode::Virtual);
+        let program = program_with(&[&literal, &paint, &read]);
+        let mut state = State::default();
+        let mut run = test_run(&program, &mut state);
+        let empty = crate::api::style::Style::empty();
+        let gray = empty.color(&Value::Host(Gray)).unwrap();
+        let italic = empty.italic(&Value::Host(crate::runtime::Handle::BoxedBool(true))).unwrap();
+        for (input, plain) in [("xx","literal{xx}"), ("","empty"), ("a}b{c","literal{a}b{c}")] {
+            let s = Value::text(input).unwrap();
+            let item = run.call(&literal, vec![s.clone()], 0).unwrap().unwrap();
+            let alias = item.clone();
+            for (style, suffix) in [
+                (&gray, "[style={color=gray}]"), (&italic, "[style={italic}]"), (&empty, ""),
+            ] {
+                let result = run.call(&paint, vec![item.clone(), Value::Host(Style(style.clone()))], 0);
+                assert_eq!(result, Ok(Some(alias.clone())));
+                assert_eq!(api::stringify(&mut run, &alias, b'L').unwrap(), format!("{plain}{suffix}"));
+                assert_eq!(run.call(&read, vec![alias.clone()], 0), Ok(Some(s.clone())));
+            }
+            assert!(run.call(&paint, vec![item.clone(), s.clone()], 0).is_err());
+            assert_eq!(run.call(&paint, vec![item.clone(), Value::Null], 0), Ok(Some(alias.clone())));
+            assert!(api::stringify(&mut run, &alias, b'L').is_err());
+            assert_eq!(run.call(&read, vec![item], 0), Ok(Some(s)));
+        }
+    }
+
+    #[test]
+    fn game_text_roundtrips_brigadier_messages_and_preserves_distinct_references() {
+        let desc = "(Ljava/lang/String;)Lnet/minecraft/class_5250;";
+        let owner = "net/minecraft/class_2561";
+        let create = builtin(owner, "method_43470", desc, Mode::Static);
+        let read = builtin("com/mojang/brigadier/Message", "getString", "()Ljava/lang/String;", Mode::Virtual);
+        let program = program_with(&[&create, &read]);
+        let mut state = State::default();
+        let mut run = test_run(&program, &mut state);
+        for s in ["", "a", "b", "Привет 🌸", "%s/%d", "key.translated", "§4red\n42", "[{\"text\":\"q\"}]", "a\0b"] {
+            let input = Value::text(s).unwrap();
+            let a = run.call(&create, vec![input.clone()], 0).unwrap().unwrap();
+            let b = run.call(&create, vec![input.clone()], 0).unwrap().unwrap();
+            assert!(api::instance(&run, &a, "com/mojang/brigadier/Message").unwrap());
+            assert!(api::instance(&run, &a, owner).unwrap());
+            assert!(branch(Condition::Refs(false), &mut vec![a.clone(), b.clone()]).unwrap());
+            assert!(branch(Condition::Refs(true), &mut vec![a.clone(), a.clone()]).unwrap());
+            assert_eq!(run.call(&read, vec![b], 0), Ok(Some(input.clone())));
+            assert_eq!(run.call(&read, vec![a], 0), Ok(Some(input)));
+        }
+        assert!(run.call(&create, vec![Value::Null], 0).is_err());
+        assert!(run.call(&read, vec![Value::text("plain").unwrap()], 0).is_err());
+        assert!(api::resolve(&create.member, false, Mode::Virtual).is_none());
+        assert!(api::resolve(&read.member, false, Mode::Static).is_none());
+        let wrong = builtin(owner, "method_43470", "(Ljava/lang/String;)Ljava/lang/Object;", Mode::Static);
+        assert!(api::resolve(&wrong.member, false, Mode::Static).is_none());
     }
 
     #[test]

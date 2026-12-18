@@ -25,6 +25,10 @@ pub(crate) fn constant(k: &Member) -> Option<Handle> {
             && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_') =>
                 Handle::Material(k.name.clone()),
         ("net/fabricmc/api/EnvType","SERVER","Lnet/fabricmc/api/EnvType;") => Handle::Dedicated,
+        // В пробе 1.21.11 повторное чтение возвращает один объект с представлением "{}".
+        ("net/minecraft/class_2583","field_24360","Lnet/minecraft/class_2583;") => Handle::Style(super::style::Style::empty()),
+        // enum.name() в отдельной пробе возвращает GRAY, строковое значение — §7.
+        ("net/minecraft/class_124","field_1080","Lnet/minecraft/class_124;") => Handle::Gray,
         _ => return None,
     })
 }
@@ -39,7 +43,7 @@ pub(crate) enum Builtin {
     Executor, CommandAliases, Name, Op, UserId, SendMessage, EventPlayer, Broadcast, Later, CancelTask,
     EventBlock, Coordinate(usize), Material, MaterialName,
     ChatMessage, ChatSet, Cancel, Cancelled, Loader, Environment, Development,
-    Listen, CommandLiteral, Execute, Dispatch, Source, Player, GameText, SendText,
+    Listen, CommandLiteral, Execute, Dispatch, Source, Player, GameText, ReadGameText, ApplyStyle, StyleColor, StyleItalic, SendText,
     SdkListen(Hook), SdkCommand, SdkEvery, SdkReply, SdkSend, SdkArg, SdkLabel, SdkUuid,
 }
 
@@ -52,6 +56,28 @@ pub(crate) fn resolve(key: &Member, subclass: bool, mode: Mode) -> Option<Builti
     if !subclass && super::fabric_metadata::resolve(key, mode) { return Some(FabricInfo); }
     if !subclass && super::collections::resolve(key, mode) { return Some(Collection); }
     let (owner,n,d) = (key.owner.as_ref(),key.name.as_ref(),key.desc.as_ref());
+    // Запрос штатного загрузчика и проверка поведения в 1.21.11.
+    // Принимаем только проверенную сигнатуру.
+    if !subclass && mode == Mode::Static && owner == "net/minecraft/class_2561"
+        && n == "method_43470" && d == "(Ljava/lang/String;)Lnet/minecraft/class_5250;" {
+        return Some(GameText);
+    }
+    if !subclass && mode == Mode::Virtual && owner == "com/mojang/brigadier/Message"
+        && n == "getString" && d == "()Ljava/lang/String;" {
+        return Some(ReadGameText);
+    }
+    if !subclass && mode == Mode::Virtual && owner == "net/minecraft/class_2583"
+        && n == "method_10977" && d == "(Lnet/minecraft/class_124;)Lnet/minecraft/class_2583;" {
+        return Some(StyleColor);
+    }
+    if !subclass && mode == Mode::Virtual && owner == "net/minecraft/class_2583"
+        && n == "method_10978" && d == "(Ljava/lang/Boolean;)Lnet/minecraft/class_2583;" {
+        return Some(StyleItalic);
+    }
+    if !subclass && mode == Mode::Virtual && owner == "net/minecraft/class_5250"
+        && n == "method_10862" && d == "(Lnet/minecraft/class_2583;)Lnet/minecraft/class_5250;" {
+        return Some(ApplyStyle);
+    }
     let want_static = matches!(owner, "org/bukkit/Bukkit"|"org/slf4j/LoggerFactory"|"java/util/Objects"|
         "net/minecraft/text/Text"|"net/minecraft/network/chat/Component"|
         "net/minecraft/server/command/CommandManager"|"net/minecraft/commands/Commands")

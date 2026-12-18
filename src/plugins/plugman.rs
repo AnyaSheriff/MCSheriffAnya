@@ -99,6 +99,10 @@ fn list(host: &super::host::Host) -> Result<String, String> {
 
     let mut text = format!("Загружено ({}): {}", loaded.len(), if loaded.is_empty() { "нет".to_string() } else { loaded.join(", ") });
 
+    let libraries = host.library_names();
+    if !libraries.is_empty() {
+        text.push_str(&format!("\nБиблиотеки Fabric без точки запуска ({}): {}", libraries.len(), libraries.join(", ")));
+    }
     if !idle.is_empty() {
         text.push_str(&format!("\nНа диске, не загружено: {}", idle.join(", ")));
     }

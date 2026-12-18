@@ -111,3 +111,37 @@ def probes = tasks.register('probes') { dependsOn reference }
     }
     probes.configure { dependsOn task }
 }
+
+// Отдельная проверка связи двух модов. Потребители видят библиотеку при
+// компиляции, но в их JAR не попадают ни её классы, ни объявления API.
+def providerSources = sourceSets.create('scoreLibrary') {
+    java.srcDirs = ['library/provider']
+    compileClasspath += sourceSets.contracts.output
+}
+def consumerSources = sourceSets.create('scoreConsumers') {
+    java.srcDirs = ['library/consumers']
+    compileClasspath += sourceSets.contracts.output + providerSources.output
+}
+def libraryProbes = tasks.register('libraryProbes')
+def libraryCases = [
+    [task: 'libraryProviderProbe', sources: providerSources, descriptor: 'library',
+     classes: 'probe/library/*.class', folder: 'library-probes', file: 'library.jar'],
+    [task: 'libraryConsumerProbe', sources: consumerSources, descriptor: 'consumer',
+     classes: 'probe/consumer/LibraryConsumer.class', folder: 'library-probes', file: 'consumer.jar'],
+    [task: 'libraryNegativeProbe', sources: consumerSources, descriptor: 'negative',
+     classes: 'probe/consumer/UnsupportedConsumer.class', folder: 'library-probes/negative', file: 'consumer.jar']
+]
+libraryCases.each { item ->
+    def output = tasks.register(item.task, Jar) {
+        dependsOn tasks.named(item.sources.compileJavaTaskName)
+        from(item.sources.output.classesDirs) { spec -> spec.include(item.classes) }
+        from('library/descriptors/' + item.descriptor)
+        destinationDirectory = layout.buildDirectory.dir(item.folder)
+        archiveFileName.set(item.file)
+        preserveFileTimestamps = false
+        reproducibleFileOrder = true
+        filePermissions { unix("0644") }
+        dirPermissions { unix("0755") }
+    }
+    libraryProbes.configure { dependsOn output }
+}

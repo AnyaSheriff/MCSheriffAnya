@@ -117,10 +117,39 @@ fn reserve_mod_ids<'a>(ids: &mut BTreeSet<String>, names: impl Iterator<Item = &
     Ok(())
 }
 
-fn prepare_fabric(source: &Candidate, ids: &mut BTreeSet<String>) -> Result<FabricStartup, String> {
-    let m = FabricStartup::translate(&source.bytes()?)?;
-    reserve_mod_ids(ids, m.container().ids())?;
-    Ok(m)
+// Сначала собираем только явно объявленные библиотеки без точек входа.
+// Имя файла потребителя может идти раньше имени библиотеки. В памяти на
+// время работы сервера остаются только JAR в пределах бюджета Libraries.
+#[derive(Default)]
+pub(super) struct Catalog {
+    libraries: mcsa_jar::Libraries,
+    files: BTreeSet<PathBuf>,
+}
+
+type Discoveries = std::collections::BTreeMap<PathBuf, Result<FabricMod, String>>;
+
+impl Catalog {
+    fn scan(files: &[Candidate]) -> (Self, Discoveries) {
+        let mut catalog = Self::default();
+        let mut found = Discoveries::new();
+        for source in files.iter().take(LIMIT).filter(|s| s.kind == Kind::Fabric) {
+            match source.bytes().and_then(|b| catalog.libraries.register(b)) {
+                Ok(None) => (),
+                Ok(Some(lib)) => {
+                    catalog.files.insert(source.path.clone());
+                    found.insert(source.path.clone(), Ok(lib));
+                }
+                Err(e) => { found.insert(source.path.clone(), Err(e)); }
+            }
+        }
+        (catalog, found)
+    }
+
+    fn translated(&self, source: &Candidate, ids: &mut BTreeSet<String>) -> Result<FabricStartup, String> {
+        let m = FabricStartup::translate_with_libraries(&source.bytes()?, &self.libraries)?;
+        reserve_mod_ids(ids, m.container().ids())?;
+        Ok(m)
+    }
 }
 
 #[test]
@@ -142,6 +171,7 @@ pub(crate) fn check_jars(root: &Path) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "укажи папку сервера с plugins/ и mods/"));
     }
     let files = scan(root)?;
+    let (catalog, discovered) = Catalog::scan(&files);
     let mut out = io::stdout().lock();
     let mut translated = 0;
     let mut ids = BTreeSet::new();
@@ -152,9 +182,16 @@ pub(crate) fn check_jars(root: &Path) -> io::Result<()> {
             writeln!(out, "ПРОПУСК  {path} — сверх лимита {LIMIT} JAR")?;
             continue;
         }
+        if let Some(result) = discovered.get(&source.path) {
+            match result {
+                Ok(lib) => writeln!(out, "БИБЛИОТЕКА  {path} — Fabric {} {} (нет точки запуска)", lib.id(), lib.version())?,
+                Err(e) => writeln!(out, "ОШИБКА  {path} — {}", clean(e))?,
+            }
+            continue;
+        }
         let checked = match source.kind {
             Kind::Bukkit => source.bytes().and_then(|b| mcsa_jar::check(source.kind, &b)),
-            Kind::Fabric => prepare_fabric(source, &mut ids).map(FabricStartup::into_info),
+            Kind::Fabric => catalog.translated(source, &mut ids).map(FabricStartup::into_info),
         };
         match checked {
             Ok(info) => {
@@ -167,9 +204,17 @@ pub(crate) fn check_jars(root: &Path) -> io::Result<()> {
     if files.is_empty() {
         writeln!(out, "В plugins/ и mods/ нет JAR. Укажи родительскую папку сервера.")?;
     } else {
-        writeln!(out, "Перевод прошли {translated} из {}. Обработчики не запускались.", files.len())?;
+        let n = catalog.files.len();
+        if n != 0 {
+            writeln!(out, "Отдельных библиотек без точки запуска — {n}. Их методы проверяются при обращении из мода.")?;
+        }
+        if n == files.len() {
+            writeln!(out, "Найдены только библиотеки. Отдельных модов и плагинов для запуска нет.")?;
+        } else {
+            writeln!(out, "Перевод прошли {translated} из {}. Обработчики не запускались.", files.len() - n)?;
+        }
     }
-    if translated != files.len() {
+    if translated + catalog.files.len() != files.len() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "часть JAR не прошла проверку"));
     }
     Ok(())
@@ -181,6 +226,7 @@ pub(crate) fn check_jars(root: &Path) -> io::Result<()> {
 pub(crate) struct Startup {
     pub found: usize,
     errors: Vec<Outcome>,
+    catalog: Catalog,
     mods: Vec<(Candidate, FabricStartup)>,
     plugins: Vec<Candidate>,
 }
@@ -189,7 +235,8 @@ impl Startup {
     pub fn prepare(root: &Path, enabled: bool) -> Self {
         if !enabled { return Self::default(); }
         let files = candidates(root);
-        let mut batch = Self { found: files.len(), ..Self::default() };
+        let (catalog, discovered) = Catalog::scan(&files);
+        let mut batch = Self { found: files.len(), catalog, ..Self::default() };
         if files.len() > LIMIT {
             batch.errors.push(Err("прочитаны первые 64 JAR, остальные пропущены".into()));
         }
@@ -199,7 +246,11 @@ impl Startup {
                 batch.plugins.push(source);
                 continue;
             }
-            match prepare_fabric(&source, &mut ids) {
+            if let Some(result) = discovered.get(&source.path) {
+                if let Err(e) = result { batch.errors.push(Err(format!("{} — {}", source.label(), clean(e)))); }
+                continue;
+            }
+            match batch.catalog.translated(&source, &mut ids) {
                 Ok(m) => batch.mods.push((source, m)),
                 Err(e) => batch.errors.push(Err(format!("{} — {}", source.label(), clean(&e)))),
             }
@@ -252,9 +303,14 @@ impl Host {
         self.jars.iter().position(|j| j.info().name.eq_ignore_ascii_case(name))
     }
 
+    pub(in crate::plugins) fn library_names(&self) -> Vec<&str> {
+        self.jar_catalog.libraries.containers().map(FabricMod::id).collect()
+    }
+
     pub(in crate::plugins) fn idle_jars(&self) -> Vec<String> {
         if !self.shared.settings.jar_runtime { return vec![]; }
-        selectable(&self.root).filter(|f| !self.jars.iter().any(|j| j.source.path == f.path))
+        selectable(&self.root).filter(|f| !self.jar_catalog.files.contains(&f.path))
+            .filter(|f| !self.jars.iter().any(|j| j.source.path == f.path))
             .map(|f| f.label()).collect()
     }
 
@@ -305,10 +361,12 @@ impl Host {
         // Только перезагрузка того же мода разрешает занять его прежние id.
         // Отсекаем подмену до вызова точек входа нового экземпляра.
         if source.kind == Kind::Fabric {
-            self.check_jar_name(&mcsa_jar::inspect(source.kind, bytes)?.name, replace)?;
+            let info = mcsa_jar::inspect_with_libraries(source.kind, bytes, &self.jar_catalog.libraries)?;
+            self.check_jar_name(&info.name, replace)?;
         }
         let peers: Vec<_> = self.jars.iter().filter_map(|j| j.plugin.fabric_mod()).collect();
-        let (plugin, out) = Plugin::load_with_mods(source.kind,bytes,self.shared_tick(),self.online(),&peers)?;
+        let (plugin, out) = Plugin::load_with_libraries(source.kind, bytes, self.shared_tick(),
+            self.online(), &peers, &self.jar_catalog.libraries)?;
         self.install_jar(source,plugin,out,replace)
     }
 
@@ -343,6 +401,10 @@ impl Host {
 
     pub(super) fn load_jars(&mut self, mut batch: Startup, report: &mut Vec<Outcome>) {
         if !self.shared.settings.jar_runtime { return; }
+        self.jar_catalog = batch.catalog;
+        for lib in self.jar_catalog.libraries.containers() {
+            log_info!("Библиотека Fabric без точки запуска — {} {}", lib.id(), lib.version());
+        }
         report.append(&mut batch.errors);
         // Сразу исключаем конфликты с уже работающими модулями WASM.
         batch.mods.retain(|(source, m)| {
@@ -403,14 +465,19 @@ impl Host {
 
     pub(super) fn load_jar_by_name(&mut self, name: &str) -> Outcome {
         if self.shared.settings.jar_runtime {
+            const LIBRARY: &str = "это библиотека без точки запуска, для замены перезапусти сервер";
             let explicit = Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("jar"));
             let mut by_file = None;
             let mut ambiguous = false;
+            let library_id = !explicit && self.jar_catalog.libraries.containers()
+                .any(|lib| lib.ids().any(|id| id.eq_ignore_ascii_case(name)));
             for source in selectable(&self.root) {
                 // Короткое имя прежде всего означает id из описания. Совпадение
                 // с именем файла без расширения учитываем после поиска по id.
-                if !explicit && let Ok(bytes) = source.bytes()
-                    && mcsa_jar::inspect(source.kind, &bytes).is_ok_and(|i| i.name.eq_ignore_ascii_case(name)) {
+                if !explicit && !self.jar_catalog.files.contains(&source.path)
+                    && let Ok(bytes) = source.bytes()
+                    && mcsa_jar::inspect_with_libraries(source.kind, &bytes, &self.jar_catalog.libraries)
+                        .is_ok_and(|i| i.name.eq_ignore_ascii_case(name)) {
                     return self.activate_jar(source,&bytes,None).map_err(|e| clean(&e));
                 }
                 let file = if explicit { source.path.file_name() } else { source.path.file_stem() };
@@ -418,8 +485,10 @@ impl Host {
                     ambiguous |= by_file.replace(source).is_some();
                 }
             }
+            if library_id { return Err(LIBRARY.into()); }
             if ambiguous { return Err("несколько JAR с таким именем, укажи id расширения".into()); }
             if let Some(source) = by_file {
+                if self.jar_catalog.files.contains(&source.path) { return Err(LIBRARY.into()); }
                 let bytes = source.bytes()?;
                 return self.activate_jar(source,&bytes,None).map_err(|e| clean(&e));
             }

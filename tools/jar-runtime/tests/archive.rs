@@ -171,7 +171,11 @@ fn declared_libraries_share_byte_limits_even_when_individually_small_enough() {
 // Синтетический class 52. Конструктор вызывает Object(), второй метод
 // выполняет заданное число пар iconst_0 и pop. Всего 4 + 2*pairs операций.
 fn simple_class(name: &str, initializer: bool, pairs: usize) -> Vec<u8> {
-    let mut out = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52, 0, 13];
+    test_class(name, initializer, pairs, None)
+}
+
+fn test_class(name: &str, initializer: bool, pairs: usize, marker: Option<&str>) -> Vec<u8> {
+    let mut out = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52, 0, if marker.is_some() { 15 } else { 13 }];
     let method = if initializer { "onInitialize" } else { "work" };
     for symbol in [name, "java/lang/Object", "net/fabricmc/api/ModInitializer", "<init>", method, "()V", "Code"] {
         out.push(1);
@@ -180,8 +184,15 @@ fn simple_class(name: &str, initializer: bool, pairs: usize) -> Vec<u8> {
     }
     // Константы 8–10 — классы, 11 — сигнатура, 12 — ссылка на конструктор.
     out.extend([7,0,1, 7,0,2, 7,0,3, 12,0,4,0,6, 10,0,9,0,11]);
-    out.extend([0,33, 0,8, 0,9, 0,u8::from(initializer)]);
+    if let Some(interface) = marker {
+        out.push(1);
+        out.extend((interface.len() as u16).to_be_bytes());
+        out.extend(interface.as_bytes());
+        out.extend([7,0,13]);
+    }
+    out.extend([0,33, 0,8, 0,9, 0,u8::from(initializer) + u8::from(marker.is_some())]);
     if initializer { out.extend([0,10]); }
+    if marker.is_some() { out.extend([0,14]); }
     out.extend([0,0, 0,2]);
     let mut body = [0x03, 0x57].repeat(pairs);
     body.push(0xb1);
@@ -197,6 +208,46 @@ fn simple_class(name: &str, initializer: bool, pairs: usize) -> Vec<u8> {
     out
 }
 
+fn marker_type(flags: u16) -> Vec<u8> {
+    let mut out = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52, 0, 5];
+    for symbol in ["types/Mark", "java/lang/Object"] {
+        out.push(1);
+        out.extend((symbol.len() as u16).to_be_bytes());
+        out.extend(symbol.as_bytes());
+    }
+    out.extend([7,0,1, 7,0,2]);
+    out.extend(flags.to_be_bytes());
+    out.extend([0,3, 0,4, 0,0, 0,0, 0,0, 0,0]);
+    out
+}
+
+#[test]
+fn marker_interface_must_be_declared_accessible_and_loaded_even_without_a_method_call() {
+    use mcsa_jar::{FabricStartup, Libraries};
+    let app = test_class("probe/Good", true, 0, Some("types/Mark"));
+    let plain = zip(&[("fabric.mod.json", MOD.as_bytes()), ("probe/Good.class", &app)]);
+    let missing = "нет интерфейса types/Mark";
+    assert!(check(Fabric, &plain).unwrap_err().contains(missing));
+    let local = |flags| zip(&[("fabric.mod.json", MOD.as_bytes()), ("probe/Good.class", &app),
+                               ("types/Mark.class", &marker_type(flags))]);
+    assert!(check(Fabric, &local(0x0601)).is_ok());
+    for flags in [0x0201, 0x0611, 0x2601, 0x0600, 0x0021] {
+        assert!(check(Fabric, &local(flags)).is_err(), "{flags}");
+    }
+    let mut meta: serde_json::Value = serde_json::from_str(MOD).unwrap();
+    meta["depends"] = serde_json::json!({"marker_lib": ["nightly", "=1.2"]});
+    let declared = zip(&[("fabric.mod.json", meta.to_string().as_bytes()), ("probe/Good.class", &app)]);
+    for flags in [0x0601, 0x0600, 0x0021] {
+        let data = zip(&[("fabric.mod.json", br#"{"schemaVersion":1,"id":"marker_lib","version":"1.2"}"#),
+                         ("types/Mark.class", &marker_type(flags))]);
+        let mut libs = Libraries::default();
+        libs.register(data).unwrap().unwrap();
+        assert!(FabricStartup::translate_with_libraries(&plain, &libs).err().unwrap().contains(missing));
+        let linked = FabricStartup::translate_with_libraries(&declared, &libs);
+        assert_eq!(linked.is_ok(), flags == 0x0601, "{flags}");
+    }
+}
+
 #[test]
 fn nested_classes_share_translation_budget_and_cannot_declare_mod_initializers() {
     let main = simple_class("probe/Good", true, 16_382);
@@ -208,4 +259,100 @@ fn nested_classes_share_translation_budget_and_cannot_declare_mod_initializers()
     assert_eq!(load(false, 16_382).unwrap().name, "good");
     assert!(load(false, 16_383).unwrap_err().contains("объём перевода"));
     assert!(load(true, 0).unwrap_err().contains("точка входа мода"));
+}
+
+fn fabric_library(id: &str, alias: &str, path: &str) -> Vec<u8> {
+    let descriptor = serde_json::json!({"schemaVersion":1, "id":id, "version":"1.0+build",
+        "provides":[alias]}).to_string();
+    let name = path.strip_suffix(".class").unwrap();
+    zip(&[("fabric.mod.json", descriptor.as_bytes()), (path, &simple_class(name, false, 1))])
+}
+
+fn depending(name: &str, version: &str) -> Vec<u8> {
+    let mut descriptor: serde_json::Value = serde_json::from_str(MOD).unwrap();
+    descriptor["depends"] = serde_json::json!({(name):version});
+    zip(&[("fabric.mod.json", descriptor.to_string().as_bytes()),
+        ("probe/Good.class", &simple_class("probe/Good", true, 1))])
+}
+
+#[test]
+fn libraries_are_separate_from_mods_and_only_satisfy_declared_compatible_requirements() {
+    use mcsa_jar::{FabricStartup, Libraries};
+    let mut libs = Libraries::default();
+    let data = fabric_library("names", "previous_id", "probe/Unused.class");
+    assert!(libs.register(depending("names","*")).unwrap().is_none());
+    assert!(libs.register(data.clone()).unwrap().is_some());
+    assert!(FabricStartup::translate_with_libraries(&data, &libs).is_err());
+    for name in ["names", "previous_id"] {
+        let jar = depending(name, ">=1.0-beta.3 <2");
+        assert!(FabricStartup::translate(&jar).is_err());
+        assert!(FabricStartup::translate_with_libraries(&jar, &libs).is_ok());
+        let mismatch = FabricStartup::translate_with_libraries(&depending(name, ">=1.0.1"), &libs).err().unwrap();
+        assert!(mismatch.contains(name) && mismatch.contains("найдена версия"));
+    }
+    let missing = FabricStartup::translate_with_libraries(&depending("absent", "*"), &libs).err().unwrap();
+    assert!(missing.contains("good требует absent") && missing.contains("недоступна"));
+    for (id, alias) in [("conflict", "previous_id"), ("names","newer"), ("previous_id","newer"),
+                        ("conflict","names"), ("fabric-api","another"), ("minecraft","another")] {
+        assert!(libs.register(fabric_library(id, alias, "probe/Unused.class")).is_err());
+    }
+    assert_eq!(libs.containers().count(), 1);
+    assert!(libs.register(fabric_library("conflict", "newer", "probe/Unused.class")).is_ok());
+}
+
+#[test]
+fn library_metadata_never_turns_a_rejected_mod_into_a_ready_library() {
+    let mut libs = mcsa_jar::Libraries::default();
+    let library = |key: &str, value: serde_json::Value| {
+        let manifest = serde_json::json!({"schemaVersion":1, "id":"some_lib","version":"2",(key):value});
+        zip(&[("fabric.mod.json", manifest.to_string().as_bytes()), ("probe/Data.class", b"unread")])
+    };
+    for (k,v) in [
+        ("version",serde_json::json!("1.x")), ("version",serde_json::json!(">3.1")),
+        ("environment", serde_json::json!("client")), ("mixins", serde_json::json!(["demo.json"])),
+        ("jars", serde_json::json!([{"file":"another.jar"}])),
+        ("languageAdapters", serde_json::json!({"a":"demo.Adapter"})),
+        ("depends", serde_json::json!({"unknown":"*"})), ("accessWidener",serde_json::json!("w")),
+        ("breaks",serde_json::json!({"another":"*"})),
+    ] {
+        assert!(libs.register(library(k,v)).is_err(), "{k}");
+    }
+    for value in [serde_json::json!(null), serde_json::json!([]), serde_json::json!({"client":["demo.Client"]}),
+                  serde_json::json!({"main":[]}), serde_json::json!({"server": ["demo.Server"]})] {
+        assert!(libs.register(library("entrypoints",value)).unwrap().is_none());
+    }
+    for path in ["java/lang/Math.class", "net/fabricmc/api/M.class", "org/bukkit/B.class",
+                 "net/minecraft/A.class", "probe/../Thing.class"] {
+        assert!(libs.register(fabric_library("bad","bad_lib",path)).is_err(), "{path}");
+    }
+    assert_eq!(libs.containers().count(), 0);
+    assert!(libs.register(library("version", serde_json::json!("1.2.3"))).unwrap().is_some());
+}
+
+#[test]
+fn incompatible_library_names_or_classes_do_not_replace_the_consumer() {
+    use mcsa_jar::{FabricStartup, Libraries};
+    let mut libs = Libraries::default();
+    libs.register(fabric_library("names", "old_name", "probe/Good.class")).unwrap();
+    let err = FabricStartup::translate_with_libraries(&depending("names","*"), &libs).err().unwrap();
+    assert!(err.contains("повтор класса"), "{err}");
+    // Без зависимости класс с таким же именем не попадает в программу.
+    assert!(FabricStartup::translate_with_libraries(&depending("java","*"), &libs).is_ok());
+    for (id, name) in [("good","old"),("renamed","good")] {
+        let mut libs = Libraries::default();
+        libs.register(fabric_library(id, name, "probe/Unused.class")).unwrap();
+        assert!(FabricStartup::translate_with_libraries(&depending("java","*"), &libs).is_err());
+    }
+}
+
+#[test]
+fn external_libraries_share_one_catalog_limit_and_ids_survive_an_overflow() {
+    let mut libs = mcsa_jar::Libraries::default();
+    for i in 0..64 {
+        let registered = libs.register(fabric_library(&format!("lib_{i}"), &format!("old_{i}"), "probe/Data.class"));
+        assert!(registered.unwrap().is_some());
+    }
+    assert!(libs.register(fabric_library("extra","outside","probe/Data.class")).is_err());
+    assert_eq!(libs.containers().count(), 64);
+    assert!(mcsa_jar::FabricStartup::translate_with_libraries(&depending("lib_63","*"), &libs).is_ok());
 }

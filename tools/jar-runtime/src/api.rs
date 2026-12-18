@@ -8,6 +8,7 @@ pub(crate) mod fabric;
 pub(crate) mod fabric_metadata;
 mod math;
 mod strings;
+pub(crate) mod style;
 pub(crate) use bind::{Builtin, constant, resolve};
 
 use crate::class::Member;
@@ -34,6 +35,16 @@ fn bukkit_sender<'a>(run: &'a Run<'_>, value: &Value, owner: &str) -> Result<&'a
 
 // TabExecutor объединяет исполнителя команды и обработчик подсказок.
 // Прямое объявление интерфейса в классе может быть всего одно.
+pub(crate) fn host_interface(name: &str) -> bool {
+    fabric::is_callback(name) || matches!(name,
+        "java/io/Serializable" | "java/lang/Cloneable" | "java/lang/Runnable" |
+        "java/util/function/Function" | "java/util/function/Consumer" |
+        "org/bukkit/event/Listener" | "org/bukkit/command/CommandExecutor" |
+        "org/bukkit/command/TabCompleter" | "org/bukkit/command/TabExecutor" |
+        "net/fabricmc/api/ModInitializer" | "net/fabricmc/api/ClientModInitializer" |
+        "net/fabricmc/api/DedicatedServerModInitializer" | "ru/mcsa/modapi/Mod")
+}
+
 fn implements(interface: &str, ty: &str) -> bool {
     interface == ty || (interface == "org/bukkit/command/TabExecutor"
         && matches!(ty, "org/bukkit/command/CommandExecutor" | "org/bukkit/command/TabCompleter"))
@@ -95,6 +106,8 @@ pub(crate) fn instance(run: &Run<'_>, v: &Value, ty: &str) -> Result<bool> {
         }
         Value::Host(Handle::Source(_)) => matches!(ty, "net/minecraft/server/command/ServerCommandSource"|
             "net/minecraft/commands/CommandSourceStack"),
+        Value::Host(Handle::Style(_)) => ty == "net/minecraft/class_2583",
+        Value::Host(Handle::Gray) => matches!(ty, "net/minecraft/class_124" | "java/lang/Enum"),
         Value::Host(h) if run.program.descriptor.info.kind == crate::Kind::Fabric =>
             fabric::instance(run, h, ty)?,
         Value::Ref(_) => match run.state.get(v)? {
@@ -107,6 +120,10 @@ pub(crate) fn instance(run: &Run<'_>, v: &Value, ty: &str) -> Result<bool> {
             Object::Lambda { site, .. } => implements(&site.interface, ty),
             Object::Buffer(_) => matches!(ty, "java/lang/StringBuilder"|"java/lang/Appendable"|"java/lang/CharSequence"|
                 "java/lang/Comparable"|"java/io/Serializable"),
+            Object::GameText { .. } => matches!(ty, "com/mojang/brigadier/Message" |
+                "net/minecraft/class_2561" | "net/minecraft/class_5250" |
+                "net/minecraft/text/Text" | "net/minecraft/text/MutableText" |
+                "net/minecraft/network/chat/Component" | "net/minecraft/network/chat/MutableComponent"),
             Object::Literal { .. } => matches!(ty, "com/mojang/brigadier/builder/LiteralArgumentBuilder"|"com/mojang/brigadier/builder/ArgumentBuilder"),
             Object::Array(_) => matches!(ty, "[Ljava/lang/Object;"|"java/lang/Cloneable"|"java/io/Serializable"),
             Object::StringArray(_) => string_array_type(ty),
@@ -500,11 +517,36 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
             Ok(Some(a[0].clone()))
         }
         Source => { current(run,&this)?; host(Handle::Source(id)) }
-        GameText => host(Handle::GameText(a[0].string()?.into())),
+        GameText => {
+            let Value::Str(s) = &a[0] else { return Err("ожидается строка".into()) };
+            Ok(Some(run.state.allocate(Object::GameText {
+                text: s.clone(), style: Some(style::Style::empty()),
+            })?))
+        }
+        ReadGameText => {
+            let Object::GameText { text, .. } = run.state.get(&this)? else { return Err("ожидается игровой текст".into()) };
+            Ok(Some(Value::Str(text.clone())))
+        }
+        ApplyStyle => {
+            // Метод меняет оформление на самом объекте. Прежние ссылки
+            // видят новый стиль, а getString() по-прежнему отдаёт исходный текст.
+            let Object::GameText { style, .. } = run.state.get_mut(&this)? else { return Err("ожидается игровой текст".into()) };
+            *style = match &a[0] {
+                Value::Host(Handle::Style(s)) => Some(s.clone()),
+                Value::Null => None,
+                _ => return Err("ожидается стиль текста".into()),
+            };
+            Ok(Some(this))
+        }
+        StyleColor | StyleItalic => {
+            let Value::Host(Handle::Style(s)) = this else { return Err("ожидается стиль текста".into()) };
+            host(Handle::Style(if matches!(builtin, StyleColor) { s.color(&a[0])? } else { s.italic(&a[0])? }))
+        }
         SendText => {
-            let Value::Host(Handle::GameText(s)) = &a[0] else { return Err("ожидается текст".into()) };
+            let Object::GameText { text, .. } = run.state.get(&a[0])? else { return Err("ожидается текст".into()) };
+            let s = text.clone();
             if a.len() > 1 && a[1].int()? != 0 { return Err("вывод в action bar пока не поддержан".into()); }
-            send(run,&this,s)?;
+            send(run,&this,&s)?;
             void
         }
         SdkListen(hook) => {

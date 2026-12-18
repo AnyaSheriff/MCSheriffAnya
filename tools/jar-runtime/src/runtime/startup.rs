@@ -23,7 +23,11 @@ pub struct FabricStartup {
 
 impl FabricStartup {
     pub fn translate(bytes: &[u8]) -> Result<Self> {
-        let plugin = Plugin::translate(Kind::Fabric, bytes, 0, 0, &[])?;
+        Self::translate_with_libraries(bytes, &crate::Libraries::default())
+    }
+
+    pub fn translate_with_libraries(bytes: &[u8], libraries: &crate::Libraries) -> Result<Self> {
+        let plugin = Plugin::translate(Kind::Fabric, bytes, 0, 0, &[], libraries)?;
         let container = plugin.fabric_mod().ok_or("нет описания мода Fabric")?;
         Ok(Self { plugin, container, budget: Budget::default(), next: 0, pending: vec![] })
     }

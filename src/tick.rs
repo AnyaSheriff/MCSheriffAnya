@@ -10,6 +10,12 @@
 // пока её никто не трогает, проверять нечего.
 
 mod idle;
+#[cfg(target_os = "linux")]
+mod affinity;
+#[cfg(target_os = "linux")]
+pub use affinity::{configure_affinity, keep_off_tick_core, tick_core};
+#[cfg(target_os = "linux")]
+use affinity::pin_to_core;
 mod adaptive_mobs;
 mod parallel;
 mod tnt_diagnostics;
@@ -104,68 +110,15 @@ pub fn cores() -> usize {
     std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1)
 }
 
-/// Какое ядро отводится такту. На одноядерной машине — никакое: делить
-/// нечего, и привязка только помешает.
-pub fn tick_core() -> Option<usize> {
-    let cores = cores();
+// На системах без привязки потоков ядра выбирает планировщик ОС.
+#[cfg(not(target_os = "linux"))]
+pub fn tick_core() -> Option<usize> { None }
 
-    if cores < 2 { None } else { Some(cores - 1) }
-}
-
-/// Уводит нынешний поток с ядра такта: пусть работает на любом другом.
-///
-/// Так рабочие потоки сети и генерации не отбирают у такта его ядро.
 #[cfg(not(target_os = "linux"))]
 pub fn keep_off_tick_core() {}
 
-/// Уводит нынешний поток с ядра такта (только Linux: `sched_setaffinity`).
-#[cfg(target_os = "linux")]
-pub fn keep_off_tick_core() {
-    let Some(tick_core) = tick_core() else {
-        return;
-    };
-
-    // SAFETY: заполняем набор ядер по правилам libc; нулевой первый довод
-    // означает «этот поток».
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-
-        libc::CPU_ZERO(&mut set);
-
-        for core in 0..cores() {
-            if core != tick_core {
-                libc::CPU_SET(core, &mut set);
-            }
-        }
-
-        libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set);
-    }
-}
-
-/// Привязывает нынешний поток к одному ядру.
-///
-/// Без привязки планировщик перекидывает поток с ядра на ядро, и каждый
-/// переезд стоит промаха по кэшу. Такту это особенно заметно: он трогает
-/// один и тот же мир двадцать раз в секунду.
 #[cfg(not(target_os = "linux"))]
 fn pin_to_core(_core: usize) {}
-
-/// Привязка к ядру — только Linux; на macOS и Windows планировщик решает сам.
-#[cfg(target_os = "linux")]
-fn pin_to_core(core: usize) {
-    // SAFETY: заполняем набор ядер по правилам libc и передаём его как есть.
-    // Нулевой первый довод означает «этот поток».
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-
-        libc::CPU_ZERO(&mut set);
-        libc::CPU_SET(core, &mut set);
-
-        if libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) != 0 {
-            log_warn!("Такт не удалось привязать к ядру {}", core);
-        }
-    }
-}
 
 async fn run(shared: Arc<Shared>) {
     let policy = adaptive_mobs::Policy::new(cores());

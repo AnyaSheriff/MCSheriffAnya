@@ -4,6 +4,8 @@
 mod descriptor;
 mod version;
 mod loader;
+mod library;
+pub use library::Libraries;
 mod permissions;
 mod class;
 mod arrays;
@@ -86,6 +88,10 @@ fn resource(jar: &mut Jar<'_>, name: &str, max: usize) -> Result<Vec<u8>> {
 
 /// Для списка на диске проверяем описание и объявленные библиотеки без перевода кода.
 pub fn inspect(kind: Kind, bytes: &[u8]) -> Result<Info> {
-    let (descriptor, _) = loader::read(kind, bytes, loader::Mode::Metadata)?;
+    inspect_with_libraries(kind, bytes, &Libraries::default())
+}
+
+pub fn inspect_with_libraries(kind: Kind, bytes: &[u8], libraries: &Libraries) -> Result<Info> {
+    let (descriptor, _) = loader::read(kind, bytes, loader::Mode::Metadata, libraries)?;
     Ok(descriptor.info)
 }

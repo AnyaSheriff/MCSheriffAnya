@@ -677,6 +677,23 @@ def check_layout(work, legacy, network, report):
     report['checks'].append(f'layout {properties} {root.name}')
 
 
+def configure(work, port, legacy=False, disabled=False):
+    (work/'config/mcsa.properties').write_text(
+        'java-version=26.3\nsend-error-reports=false\nauth-enabled=false\nauth-premium=false\n'
+        'offline-license-mode=disabled\nbedrock-port=0\nprefetch-chunks=0\nconsole-colors=never\n'
+        + ('jar-runtime=false\n' if disabled else ''), encoding='utf-8')
+    (work/'config/skins.toml').write_text('mojang=false\nely=false\n')
+    (work/('config/server.properties' if legacy else 'server.properties')).write_text(
+        f'server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nwhite-list=false\n'
+        'enforce-secure-profile=false\nnetwork-compression-threshold=-1\nlevel-type=minecraft:flat\n'
+        'level-seed=1\nview-distance=3\nsimulation-distance=3\nspawn-protection=0\ngamemode=creative\n'
+        'max-players=4\npause-when-empty-seconds=0\nmax-tick-time=0\n'
+        + ('' if legacy else 'level-name=Проба мира\n'), encoding='utf-8')
+    env = {'PATH': str(work/'empty-path'), 'HOME': str(work), 'LANG': 'C.UTF-8'}
+    require(shutil.which('java', path=env['PATH']) is None, 'в PATH сервера осталась Java')
+    return env
+
+
 def run(args, disabled):
     mode = 'disabled' if disabled else 'enabled'
     port = args.port + int(disabled)
@@ -708,20 +725,8 @@ def run(args, disabled):
             shutil.copyfile(args.jars / (src + '.jar'), work/dst)
             report['jars'][dst] = digest(work/dst)
         (work/'plugins/bad.jar').write_bytes(b'bad archive')
-        (work/'config/mcsa.properties').write_text(
-            'java-version=26.3\nsend-error-reports=false\nauth-enabled=false\nauth-premium=false\n'
-            'offline-license-mode=disabled\nbedrock-port=0\nprefetch-chunks=0\nconsole-colors=never\n'
-            + ('jar-runtime=false\n' if disabled else ''), encoding='utf-8')
-        (work/'config/skins.toml').write_text('mojang=false\nely=false\n')
         legacy = disabled or args.legacy
-        (work/('config/server.properties' if legacy else 'server.properties')).write_text(
-            f'server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nwhite-list=false\n'
-            'enforce-secure-profile=false\nnetwork-compression-threshold=-1\nlevel-type=minecraft:flat\n'
-            'level-seed=1\nview-distance=3\nsimulation-distance=3\nspawn-protection=0\ngamemode=creative\n'
-            'max-players=4\npause-when-empty-seconds=0\nmax-tick-time=0\n'
-            + ('' if legacy else 'level-name=Проба мира\n'), encoding='utf-8')
-        env = {'PATH': str(work/'empty-path'), 'HOME': str(work), 'LANG': 'C.UTF-8'}
-        require(shutil.which('java', path=env['PATH']) is None, 'в PATH сервера осталась Java')
+        env = configure(work, port, legacy, disabled)
         if not disabled:
             preflight(args, work, env, out, report)
         log = out/'server.log'

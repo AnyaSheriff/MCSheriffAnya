@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "score_library",
+  "version": "1.2.3",
+  "environment": "server",
+  "provides": ["legacy_score"]
+}

@@ -89,7 +89,7 @@ pub(crate) enum Handle {
     Block(u64), Material(Text), World(u64), BlockState(u64), BlockEntity(u64),
     Command(Text), Hook(Hook), Task(tasks::TaskHandle), Dispatcher, Registry, Environment, Sender,
     FabricInfo(api::fabric_metadata::View),
-    GameText(Text), Uuid(Text),
+    Style(std::sync::Arc<api::style::Style>), Gray, Uuid(Text),
     BoxedInt(i32), BoxedLong(i64), BoxedBool(bool),
 }
 
@@ -133,7 +133,9 @@ impl Value {
             Self::Long(n)|Self::Host(Handle::BoxedLong(n)) => Ok(n.to_string()),
             Self::Host(Handle::BoxedBool(b)) => Ok(b.to_string()),
             Self::Null => Ok("null".into()),
-            Self::Str(s)|Self::Host(Handle::Uuid(s)|Handle::GameText(s)|Handle::Material(s)) => Ok(s.to_string()),
+            Self::Str(s)|Self::Host(Handle::Uuid(s)|Handle::Material(s)) => Ok(s.to_string()),
+            Self::Host(Handle::Style(s)) => Ok(s.display().into()),
+            Self::Host(Handle::Gray) => Ok("§7".into()),
             _ => Err("неподдерживаемое преобразование объекта в строку".into()),
         }
     }
@@ -148,6 +150,7 @@ pub(crate) enum Object {
     Collection(api::collections::Collection),
     Iterator { source: Value, revision: u64, index: usize },
     Buffer(String),
+    GameText { text: Text, style: Option<std::sync::Arc<api::style::Style>> },
     Literal { name: Text, executor: Value },
 }
 
@@ -210,6 +213,7 @@ pub(crate) struct State {
     pub completers: BTreeMap<String, Callback>,
     pub tasks: tasks::Tasks,
     pub fabric_mods: Arc<[crate::FabricMod]>,
+    libraries: Arc<[crate::FabricMod]>,
     pub serial: u64,
     pub tick: u64,
     pub online: i32,
@@ -338,12 +342,12 @@ impl Init {
 /// Проверяет перевод и связи без создания объектов и вызовов расширения.
 /// Конфликты команд и логику обработчиков проверяет только реальная загрузка.
 pub fn check(kind: Kind, bytes: &[u8]) -> Result<Info> {
-    Ok(Program::read(kind, bytes)?.descriptor.info)
+    Ok(Program::read(kind, bytes, &crate::Libraries::default())?.descriptor.info)
 }
 
 impl Program {
-    fn read(kind: Kind, bytes: &[u8]) -> Result<Self> {
-        let (descriptor, classes) = loader::read(kind, bytes, loader::Mode::Translate)?;
+    fn read(kind: Kind, bytes: &[u8], libraries: &crate::Libraries) -> Result<Self> {
+        let (descriptor, classes) = loader::read(kind, bytes, loader::Mode::Translate, libraries)?;
         let mut program = Self { descriptor, classes, bindings: BTreeMap::new() };
         program.bindings = program.link()?;
         Ok(program)
@@ -378,12 +382,14 @@ impl Program {
             }
         }
         for class in self.classes.values() {
-            api::fabric::validate_listeners(class)?;
+            class.check_interfaces(&self.classes)?;
             for method in &class.methods {
                 for op in &method.ops {
                     match op {
                         Op::Call(call) => self.link_call(call, &mut bindings)?,
                         Op::Lambda(lambda) => self.link_call(&lambda.target, &mut bindings)?,
+                        Op::New(name) if self.classes.get(name).is_some_and(|c| c.marker) =>
+                            return Err(format!("нельзя создать экземпляр интерфейса {name}")),
                         Op::New(name) if !self.classes.contains_key(name) && name.as_ref() != "java/lang/StringBuilder"
                             && api::collections::Collection::new(name).is_none() =>
                             return Err(format!("нет конструктора класса {name}")),
@@ -464,10 +470,17 @@ fn check_fabric_peers(peers: &[crate::FabricMod], current: &crate::FabricMod) ->
     Ok(())
 }
 
-fn initial_fabric_mods(current: crate::FabricMod, peers: &[crate::FabricMod]) -> Result<Arc<[crate::FabricMod]>> {
-    check_fabric_peers(peers, &current)?;
-    let mut mods: Vec<_> = peers.iter().filter(|m| m.id() != current.id()).cloned().collect();
-    mods.push(current);
+fn initial_fabric_mods(current: crate::FabricMod, peers: &[crate::FabricMod],
+                       libraries: &[crate::FabricMod]) -> Result<Arc<[crate::FabricMod]>> {
+    if libraries.iter().any(|lib| lib.id() == current.id()) {
+        return Err(format!("id {} уже занят библиотекой Fabric", current.id()));
+    }
+    let mut mods: Vec<_> = peers.iter().chain(libraries).cloned().collect();
+    check_fabric_peers(&mods, &current)?;
+    // При перезагрузке хост ставит мод после остальных модов. Библиотеки
+    // должны оставаться последними, как при запуске и в update_mods.
+    mods.retain(|m| m.id() != current.id());
+    mods.insert(mods.len() - libraries.len(), current);
     Ok(mods.into())
 }
 
@@ -477,18 +490,25 @@ impl Plugin {
     }
 
     pub fn load_with_mods(kind: Kind, bytes: &[u8], tick: u64, online: i32, peers: &[crate::FabricMod]) -> Result<(Self,Output)> {
-        let mut plugin = Self::translate(kind, bytes, tick, online, peers)?;
+        Self::load_with_libraries(kind, bytes, tick, online, peers, &crate::Libraries::default())
+    }
+
+    pub fn load_with_libraries(kind: Kind, bytes: &[u8], tick: u64, online: i32,
+                               peers: &[crate::FabricMod], libraries: &crate::Libraries) -> Result<(Self,Output)> {
+        let mut plugin = Self::translate(kind, bytes, tick, online, peers, libraries)?;
         let output = plugin.run(Input::default(), |run| run.enable())?;
         Ok((plugin,output))
     }
 
-    fn translate(kind: Kind, bytes: &[u8], tick: u64, online: i32, peers: &[crate::FabricMod]) -> Result<Self> {
-        let program = Program::read(kind, bytes)?;
+    fn translate(kind: Kind, bytes: &[u8], tick: u64, online: i32,
+                 peers: &[crate::FabricMod], libraries: &crate::Libraries) -> Result<Self> {
+        let program = Program::read(kind, bytes, libraries)?;
         let mut state = State { commands: program.descriptor.commands.clone(), tick, online, ..State::default() };
         // Во время инициализации мод уже видит себя. В случае ошибки список
         // у остальных экземпляров не изменится.
         if let Some(current) = crate::FabricMod::from_descriptor(&program.descriptor) {
-            state.fabric_mods = initial_fabric_mods(current, peers)?;
+            state.libraries = libraries.containers().cloned().collect();
+            state.fabric_mods = initial_fabric_mods(current, peers, &state.libraries)?;
         }
         Ok(Self { program, state })
     }
@@ -502,6 +522,9 @@ impl Plugin {
     pub fn update_mods(&mut self, mods: Arc<[crate::FabricMod]>) -> Result<()> {
         if self.info().kind != Kind::Fabric { return Ok(()); }
         let current = self.fabric_mod().ok_or("нет описания мода Fabric")?;
+        let mods = if self.state.libraries.is_empty() { mods } else {
+            mods.iter().chain(self.state.libraries.iter()).cloned().collect()
+        };
         check_fabric_peers(&mods, &current)?;
         if !mods.contains(&current) { return Err("нет текущего мода в списке".into()); }
         self.state.fabric_mods = mods;
@@ -866,7 +889,7 @@ mod tests {
         }
         ops.push(Op::Return(Type::Void));
         let class = Class {
-            name: "Probe".into(), public: true, parent: "java/lang/Object".into(), interfaces: vec![],
+            name: "Probe".into(), marker: false, public: true, parent: "java/lang/Object".into(), interfaces: vec![],
             fields: vec![Field { key: field, static_: true, ty: Type::Ref, initial: None }],
             methods: vec![Method {
                 key: key("Probe", "<clinit>", "()V"), signature: Signature::parse("()V").unwrap(),
@@ -909,21 +932,39 @@ mod tests {
         plugin.program.descriptor.info.kind = Kind::Fabric;
         plugin.state.fabric_mods = before.clone();
         for candidate in [make("claimed", &[]), make("third", &["other"]), make("third", &["claimed"])] {
-            assert!(initial_fabric_mods(candidate.clone(), &before).is_err());
+            assert!(initial_fabric_mods(candidate.clone(), &before, &[]).is_err());
             for peers in [[candidate.clone(), old.clone(), peer.clone()], [peer.clone(), old.clone(), candidate]] {
                 assert!(plugin.update_mods(peers.into()).is_err());
                 assert!(Arc::ptr_eq(&plugin.state.fabric_mods, &before));
             }
         }
         for alias in ["other", "claimed"] {
-            assert!(initial_fabric_mods(make("probe", &[alias]), &before).is_err());
+            assert!(initial_fabric_mods(make("probe", &[alias]), &before, &[]).is_err());
         }
         let fresh = make("probe", &["retained", "added"]);
-        let after = initial_fabric_mods(fresh.clone(), &before).unwrap();
+        let after = initial_fabric_mods(fresh.clone(), &before, &[]).unwrap();
         assert_eq!(after.as_ref(), [peer, fresh]);
-        assert!(initial_fabric_mods(make("former", &[]), &before).is_err());
-        assert!(initial_fabric_mods(make("former", &[]), &after).is_ok());
+        assert!(initial_fabric_mods(make("former", &[]), &before, &[]).is_err());
+        assert!(initial_fabric_mods(make("former", &[]), &after, &[]).is_ok());
         assert_eq!(plugin.fabric_mod(), Some(old));
+    }
+
+    #[test]
+    fn reload_publishes_the_same_library_order_to_the_initializer() {
+        let mut d = probe(false).program.descriptor;
+        d.info.kind = Kind::Fabric;
+        let mut make = |name: &str| {
+            d.info.name = name.to_owned();
+            crate::FabricMod::from_descriptor(&d).unwrap()
+        };
+        let app = make("app");
+        let lib = make("lib");
+        let libs = std::slice::from_ref(&lib);
+        let cold = initial_fabric_mods(app.clone(), &[], libs).unwrap();
+        let reload = initial_fabric_mods(app.clone(), std::slice::from_ref(&app), libs).unwrap();
+        assert_eq!(cold.as_ref(), [app, lib.clone()]);
+        assert_eq!(reload, cold);
+        assert!(initial_fabric_mods(lib.clone(), &[], libs).is_err());
     }
 
     #[test]
@@ -938,16 +979,16 @@ mod tests {
             crate::FabricMod::from_descriptor(&d).unwrap()
         }).collect();
         let duplicate = [peers[0].clone(), peers[0].clone()];
-        assert!(initial_fabric_mods(own.clone(), &duplicate).is_err());
-        assert!(initial_fabric_mods(own.clone(), &peers).is_err());
+        assert!(initial_fabric_mods(own.clone(), &duplicate, &[]).is_err());
+        assert!(initial_fabric_mods(own.clone(), &peers, &[]).is_err());
         let extra = peers.pop().unwrap();
-        let first = initial_fabric_mods(own.clone(), &peers).unwrap();
+        let first = initial_fabric_mods(own.clone(), &peers, &[]).unwrap();
         assert_eq!(first.len(), limit);
         peers.push(old);
-        let replacement = initial_fabric_mods(own.clone(), &peers).unwrap();
+        let replacement = initial_fabric_mods(own.clone(), &peers, &[]).unwrap();
         assert_eq!(replacement, first);
         peers.push(extra.clone());
-        assert!(initial_fabric_mods(own, &peers).is_err());
+        assert!(initial_fabric_mods(own, &peers, &[]).is_err());
 
         let mut plugin = probe(false);
         plugin.program.descriptor.info.kind = Kind::Fabric;

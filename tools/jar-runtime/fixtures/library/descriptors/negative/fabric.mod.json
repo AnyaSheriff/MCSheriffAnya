@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "score_negative",
+  "version": "1.0",
+  "environment": "server",
+  "entrypoints": {"server": ["probe.consumer.UnsupportedConsumer"]},
+  "depends": {"score_library": "*"}
+}

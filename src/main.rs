@@ -211,6 +211,8 @@ fn main() -> io::Result<()> {
     let cores = tick::cores();
     let others = cores.saturating_sub(1).max(1);
     let reserve_tick_core = !settings.parallel_dimension_ticks && !settings.experimental_parallel_mobs;
+    #[cfg(target_os = "linux")]
+    tick::configure_affinity(reserve_tick_core, cores);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(others)
@@ -243,13 +245,13 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
         log_warn!("Найдены два файла настроек. Использую config/server.properties и папку world. Корневой server.properties, включая level-name, пропущен.");
     }
 
-    match tick::tick_core().filter(|_| !settings.parallel_dimension_ticks && !settings.experimental_parallel_mobs) {
+    match tick::tick_core() {
         Some(core) => log_info!(
             "Ядер: {}. Такту отведено ядро {}, остальные — сети и складыванию мира",
             tick::cores(),
             core
         ),
-        None if settings.parallel_dimension_ticks || settings.experimental_parallel_mobs => log_info!("Доступно логических CPU: {}. Распределением потоков управляет ОС", tick::cores()),
+        None if tick::cores() > 1 || settings.parallel_dimension_ticks || settings.experimental_parallel_mobs => log_info!("Доступно логических CPU: {}. Распределением потоков управляет ОС", tick::cores()),
         None => log_info!("Ядро всего одно: такт и всё прочее делят его"),
     }
 

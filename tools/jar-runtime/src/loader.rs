@@ -23,7 +23,7 @@ fn safe_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
-fn class_path(path: &str) -> Result<()> {
+pub(super) fn class_path(path: &str) -> Result<()> {
     if !safe_path(path) || path.contains("..")
         || ["META-INF/", "java/", "javax/", "jdk/", "sun/", "net/minecraft/", "net/fabricmc/",
             "org/bukkit/", "org/slf4j/", "ru/mcsa/modapi/", "com/mojang/"]
@@ -67,9 +67,11 @@ fn collect<'a>(jar: &mut Jar<'_>, library: Option<&'a str>, mode: Mode,
     Ok(())
 }
 
-pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode) -> Result<(Descriptor, BTreeMap<Text, Class>)> {
+pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode, available: &crate::Libraries)
+    -> Result<(Descriptor, BTreeMap<Text, Class>)> {
     let mut jar = archive(bytes, MAX_ENTRIES)?;
-    let (descriptor, libraries) = descriptor::read(&mut jar, kind)?;
+    let mut required = Vec::new();
+    let (descriptor, libraries) = descriptor::read(&mut jar, kind, available, &mut required)?;
     let mut classes = BTreeMap::new();
     if mode == Mode::Metadata && libraries.is_empty() { return Ok((descriptor, classes)); }
     let mut sources = BTreeMap::new();
@@ -95,6 +97,7 @@ pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode) -> Result<(Descriptor, 
     let mut ops = MAX_OPS;
     for (path, source) in sources {
         let class = class::parse(&source.bytes, &mut ops).map_err(|e| format!("{path} ({e})"))?;
+        crate::api::fabric::validate_listeners(&class)?;
         if !matches!(class.parent.as_ref(), "java/lang/Object" | JAVA_PLUGIN) {
             return Err(format!("неподдерживаемый родитель {}", class.parent));
         }
@@ -107,6 +110,10 @@ pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode) -> Result<(Descriptor, 
         if path.strip_suffix(".class") != Some(class.name.as_ref()) || classes.insert(class.name.clone(), class).is_some() {
             return Err(format!("имя класса не совпадает с путём или повторяется ({path})"));
         }
+    }
+    if !required.is_empty() {
+        let limits = crate::library::Limits { entries_left, bytes_left, code_left, ops };
+        available.link(&required, &mut classes, limits)?;
     }
     Ok((descriptor, classes))
 }

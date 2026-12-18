@@ -1,5 +1,5 @@
 //! Условия версий в depends из fabric.mod.json, схема 1.
-//! Это профили перевода, без поиска установленных программ. См. contracts/versions.md.
+//! Профили перевода и версии доступных библиотек. См. contracts/versions.md.
 use std::cmp::Ordering;
 
 use serde_json::Value;
@@ -9,25 +9,31 @@ const MAX_BYTES: usize = 256;
 const MAX_TERMS: usize = 16;
 
 // Согласно SemanticVersion.getVersionComponent недостающие числа равны нулю.
-// Все целевые профили стабильные. Суффиксы возможны только в условиях мода.
-type Version = [i32; 8];
-const MINECRAFT: &[Version] = &[[1, 21, 11, 0, 0, 0, 0, 0], [26, 3, 0, 0, 0, 0, 0, 0]];
-const JAVA: &[Version] = &[[25, 0, 0, 0, 0, 0, 0, 0]];
-const LOADER: &[Version] = &[[0, 18, 4, 0, 0, 0, 0, 0]];
+struct Version<'a> {
+    numbers: [i32; 8],
+    prerelease: Option<&'a str>,
+}
+
+const fn stable(numbers: [i32; 8]) -> Version<'static> {
+    Version { numbers, prerelease: None }
+}
+
+const MINECRAFT: &[Version<'_>] = &[stable([1, 21, 11, 0, 0, 0, 0, 0]), stable([26, 3, 0, 0, 0, 0, 0, 0])];
+const JAVA: &[Version<'_>] = &[stable([25, 0, 0, 0, 0, 0, 0, 0])];
+const LOADER: &[Version<'_>] = &[stable([0, 18, 4, 0, 0, 0, 0, 0])];
 
 #[derive(Clone, Copy)]
 enum Op { Equal, Less, LessEqual, Greater, GreaterEqual, Major, Minor, Prefix(usize) }
 
-struct Term {
+struct Term<'a> {
     op: Op,
-    bound: Version,
-    prerelease: bool,
+    bound: Version<'a>,
 }
 
 // SemVer 2.0.0, п. 9–10. Строка ограничена MAX_BYTES. Цифровые части
 // суффикса проверяем без преобразования в число и без выделения памяти.
-fn split_suffix(text: &str, separator: char) -> Option<(&str, bool)> {
-    let Some((left, suffix)) = text.split_once(separator) else { return Some((text, false)) };
+fn split_suffix(text: &str, separator: char) -> Option<(&str, Option<&str>)> {
+    let Some((left, suffix)) = text.split_once(separator) else { return Some((text, None)) };
     for part in suffix.split('.') {
         if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return None;
@@ -37,11 +43,33 @@ fn split_suffix(text: &str, separator: char) -> Option<(&str, bool)> {
             return None;
         }
     }
-    Some((left, true))
+    Some((left, Some(suffix)))
 }
 
-impl Term {
-    fn parse(token: &str) -> Option<Self> {
+// https://semver.org/spec/v2.0.0.html, п. 11. У чисел нет ведущих нулей,
+// поэтому для сравнения любой длины достаточно числа цифр и порядка ASCII.
+fn prerelease_order(left: Option<&str>, right: Option<&str>) -> Ordering {
+    let (Some(a), Some(b)) = (left, right) else {
+        // Стабильный выпуск выше предварительного.
+        return left.is_none().cmp(&right.is_none());
+    };
+    let mut parts = b.split('.');
+    for x in a.split('.') {
+        let Some(y) = parts.next() else { return Ordering::Greater };
+        if x == y { continue; }
+        let numeric = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+        return match (numeric(x), numeric(y)) {
+            (true, true) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => x.cmp(y),
+        };
+    }
+    if parts.next().is_some() { Ordering::Less } else { Ordering::Equal }
+}
+
+impl<'a> Term<'a> {
+    fn parse(token: &'a str) -> Option<Self> {
         let (op, body) = [
             (">=", Op::GreaterEqual), ("<=", Op::LessEqual), (">", Op::Greater), ("<", Op::Less),
             ("=", Op::Equal), ("^", Op::Major), ("~", Op::Minor),
@@ -65,17 +93,13 @@ impl Term {
                 *slot = part.parse().ok()?;
             }
         }
-        Some(Self { op: prefix.map_or(op, Op::Prefix), bound, prerelease })
+        Some(Self { op: prefix.map_or(op, Op::Prefix), bound: Version { numbers: bound, prerelease } })
     }
 
-    fn accepts(&self, v: &Version) -> bool {
-        let b = &self.bound;
-        // SemVer 2.0.0, п. 11. При совпадении чисел версия релиза выше
-        // версии предварительного выпуска. Метаданные сборки не влияют на порядок.
-        let order = match v.cmp(b) {
-            Ordering::Equal if self.prerelease => Ordering::Greater,
-            other => other,
-        };
+    fn accepts(&self, version: &Version<'_>) -> bool {
+        let v = &version.numbers;
+        let b = &self.bound.numbers;
+        let order = v.cmp(b).then_with(|| prerelease_order(version.prerelease, self.bound.prerelease));
         match self.op {
             Op::Equal => order.is_eq(),
             Op::Less => order.is_lt(),
@@ -92,8 +116,7 @@ impl Term {
 
 // None означает синтаксическую ошибку или неподдерживаемую форму записи.
 // Даже при совпадении одной альтернативы разбираем все остальные.
-fn alternative(text: &str, targets: &[Version]) -> Option<bool> {
-    if text.len() > MAX_BYTES { return None; }
+fn alternative(text: &str, targets: &[Version<'_>]) -> Option<bool> {
     if text == "*" { return Some(true); }
     let mut terms = Vec::new();
     for token in text.split(' ').filter(|s| !s.is_empty()) {
@@ -111,7 +134,7 @@ pub(crate) fn fabric_api_module(name: &str) -> bool {
 }
 
 pub(crate) fn supports(name: &str, requirement: &Value) -> bool {
-    let targets: &[Version] = match name {
+    let targets: &[Version<'_>] = match name {
         "minecraft" => MINECRAFT,
         "java" => JAVA,
         "fabricloader" => LOADER,
@@ -119,6 +142,39 @@ pub(crate) fn supports(name: &str, requirement: &Value) -> bool {
         id if fabric_api_module(id) => &[],
         _ => return false,
     };
+    choices_match(requirement, |text| alternative(text, targets))
+}
+
+// Не превращаем ошибку в числовой версии или маску в произвольное имя.
+// Например, nightly-42 и v2.1 можно сопоставить буквально, а 2.1-rc.01 нельзя.
+fn label(text: &str) -> bool {
+    let core = text.split(['-', '+']).next().unwrap_or_default();
+    core.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && core.bytes().any(|c| c.is_ascii_alphabetic())
+        && core.split('.').all(|part| !matches!(part, "" | "x" | "X"))
+        && text.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-' | b'+'))
+}
+
+/// Только для версии уже найденной библиотеки. Наличие зависимости
+/// и принадлежность имени проверяет вызывающий код.
+pub(crate) fn supports_library(version: &str, requirement: &Value) -> bool {
+    if version.len() > MAX_BYTES { return false; }
+    let numeric = match Term::parse(version) {
+        Some(term) if version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && matches!(term.op, Op::Equal) => Some(term.bound),
+        _ if label(version) => None,
+        _ => return false,
+    };
+    // Массив может объединять числа и имена. Корректная альтернатива
+    // другого типа просто не подходит. Ошибку синтаксиса не скрываем.
+    choices_match(requirement, |text| {
+        let literal = text.strip_prefix('=').unwrap_or(text);
+        if label(literal) { return Some(numeric.is_none() && literal == version); }
+        alternative(text, numeric.as_slice())
+    })
+}
+
+fn choices_match(requirement: &Value, accepts: impl Fn(&str) -> Option<bool>) -> bool {
     let choices = match requirement {
         Value::String(_) => std::slice::from_ref(requirement),
         Value::Array(values) if values.len() <= MAX_ALTERNATIVES => values.as_slice(),
@@ -126,7 +182,8 @@ pub(crate) fn supports(name: &str, requirement: &Value) -> bool {
     };
     let mut accepted = false;
     for choice in choices {
-        let Some(matches) = choice.as_str().and_then(|s| alternative(s, targets)) else { return false };
+        let Some(text) = choice.as_str().filter(|s| s.len() <= MAX_BYTES) else { return false };
+        let Some(matches) = accepts(text) else { return false };
         accepted |= matches;
     }
     accepted
@@ -136,6 +193,93 @@ pub(crate) fn supports(name: &str, requirement: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn concrete_library_checks_the_supplied_version_without_registering_a_profile() {
+        let peer = "2.10.1+build-003.01";
+        for rule in ["*", "2.10.1", "=2.10.1.0+build-004", ">=2.9 <2.11", "^2.9", "~2.10.1-rc.2",
+                     "2.10.x", "2.* >2.10.1-rc.10"] {
+            assert!(supports_library(peer, &json!(rule)), "{rule}");
+        }
+        for rule in ["<=2.10.1-beta.3", ">2.10.1+other", "2.10", "2.9.*", "~2.9", "<2.10 >2.9"] {
+            assert!(!supports_library(peer, &json!(rule)), "{rule}");
+        }
+        assert!(supports_library(peer, &json!(["<1", ">=2.10 <3"])));
+        assert!(!supports("concrete-library", &json!("*")));
+        assert!(!supports("fabric-api", &json!("2.10.1")));
+    }
+
+    #[test]
+    fn prerelease_library_precedence_compares_each_identifier_without_overflow() {
+        let ordered = ["2.0.0-0", "2.0.0-9", "2.0.0-10", "2.0.0-999999999999999999999999999999",
+                       "2.0.0-1000000000000000000000000000000", "2.0.0-Z", "2.0.0-alpha",
+                       "2.0.0-alpha.0", "2.0.0-alpha.2", "2.0.0-alpha.10", "2.0.0-alpha.a",
+                       "2.0.0-rc.1", "2.0.0", "2.0.1-alpha"];
+        for (i, peer) in ordered.iter().enumerate() {
+            for (j, bound) in ordered.iter().enumerate() {
+                assert_eq!(supports_library(peer, &json!(format!("<{bound}"))), i < j, "{peer} < {bound}");
+                assert_eq!(supports_library(peer, &json!(format!(">{bound}"))), i > j, "{peer} > {bound}");
+                assert_eq!(supports_library(peer, &json!(format!("={bound}"))), i == j, "{peer} = {bound}");
+            }
+        }
+        let peer = "1.3.0-beta.10+ci.004";
+        for rule in ["*", "=1.3-beta.10+other", ">=1.3-beta.2 <1.3", "^1.3-beta", "~1.3-beta.10", "1.3.x"] {
+            assert!(supports_library(peer, &json!(rule)), "{rule}");
+        }
+        for rule in ["1.3", "^1.3", "~1.3", ">=1.3-beta.11", "=1.3-beta.1", "1.4.x"] {
+            assert!(!supports_library(peer, &json!(rule)), "{rule}");
+        }
+    }
+
+    #[test]
+    fn mixed_version_alternatives_work_in_either_order_without_hiding_errors() {
+        for rule in [json!(["nightly", "1.2"]), json!([">=1.2 <2", "=nightly"])] {
+            for peer in ["1.2", "nightly"] {
+                assert!(supports_library(peer, &rule), "{peer} {rule}");
+            }
+            for peer in ["other", "1.0", "2.0"] {
+                assert!(!supports_library(peer, &rule), "{peer} {rule}");
+            }
+        }
+        for bad in ["=1.2-rc.01", ">=nightly", "1..2", ">=", "=x"] {
+            assert!(!supports_library("1.2", &json!(["1.2", bad])), "{bad}");
+        }
+    }
+
+    #[test]
+    fn textual_library_versions_are_case_sensitive_and_have_no_ordering() {
+        for peer in ["nightly", "v2.1", "preview_4-dev+tag", "23w14a"] {
+            assert!(supports_library(peer, &json!("*")));
+            assert!(supports_library(peer, &json!(peer)));
+            assert!(supports_library(peer, &json!(["1.2", format!("={peer}")])));
+            for rule in ["NIGHTLY", "other", ">nightly", "^nightly", ">=0", "1.x", "night*"] {
+                assert!(!supports_library(peer, &json!(rule)), "{peer} {rule}");
+            }
+        }
+        assert!(!supports("java", &json!(["*", "nightly"])));
+    }
+
+    #[test]
+    fn library_limits_and_invalid_alternatives_fail_closed() {
+        for peer in ["", " ", "two words", "a\nb", "*", "=1", ">=1", "1.x", "2.1.*", "x", "1..0",
+                     "01.2", "1.0+", "2.1-rc.01", "2.0-rc+bad..tag", "2147483648", "1.2.3.4.5.6.7.8.9"] {
+            assert!(!supports_library(peer, &json!("*")), "{peer:?}");
+        }
+        for peer in ["3.0+ci", "3.0-rc.1", "nightly"] {
+            for rule in [json!([]), json!(null), json!({"version": "*"}), json!(["*", null]), json!(["*", ""]),
+                         json!(["*", "1..2"]), json!(["*", ">=nightly"]), json!(["*", "2.0-rc.01"]),
+                         json!(["*", "a".repeat(MAX_BYTES+1)]), json!(vec!["*"; MAX_ALTERNATIVES+1]),
+                         json!(["*", ">=0 ".repeat(MAX_TERMS+1)])] {
+                assert!(!supports_library(peer, &rule), "{peer} {rule}");
+            }
+            assert!(supports_library(peer, &json!(vec!["*"; MAX_ALTERNATIVES])));
+        }
+        for prefix in ["2.0+", "2.0-", "tag-"] {
+            let version = format!("{prefix}{}", "a".repeat(MAX_BYTES - prefix.len()));
+            assert!(supports_library(&version, &json!(version)));
+            assert!(!supports_library(&format!("{version}a"), &json!("*")));
+        }
+    }
 
     #[test]
     fn exact_and_ordered_comparisons_use_numbers_and_zero_padding() {

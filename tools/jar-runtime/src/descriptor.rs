@@ -333,15 +333,43 @@ fn check_mixins(field: Option<&Value>) -> Result<()> {
     Ok(())
 }
 
-fn fabric(text: &str) -> Result<(Descriptor, Vec<String>)> {
+fn fabric_json(text: &str) -> Result<Value> {
     let mut json = serde_json::Deserializer::from_str(text);
     let v = Json(0).deserialize(&mut json).and_then(|v| json.end().map(|()| v))
         .map_err(|e| format!("fabric.mod.json ({e})"))?;
     if v["schemaVersion"].as_u64() != Some(1) { return Err("ожидается schemaVersion 1".into()); }
-    let name = scalar(&v, "id")?;
+    Ok(v)
+}
+
+// Поле entrypoints в схеме Fabric 1 необязательно. Без точек входа JAR
+// можно предложить в качестве библиотеки, но нельзя запускать как мод.
+pub(crate) fn library(jar: &mut Jar<'_>) -> Result<Option<Descriptor>> {
+    if jar.index_for_name("fabric.mod.json").is_none() || jar.index_for_name("plugin.yml").is_some() {
+        return Ok(None);
+    }
+    let bytes = resource(jar, "fabric.mod.json", MAX_DESCRIPTOR)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "fabric.mod.json должен быть в UTF-8")?;
+    let v = fabric_json(text.trim_start_matches('\u{feff}'))?;
+    if let Some(table) = v.get("entrypoints")
+        && !table.as_object().is_some_and(|map| map.is_empty()) {
+        return Ok(None);
+    }
+    let (descriptor, nested) = fabric_fields(&v, true, &crate::Libraries::default(), &mut Vec::new())?;
+    if !nested.is_empty() { return Err("внешняя библиотека не должна требовать вложенных JAR".into()); }
+    Ok(Some(descriptor))
+}
+
+#[cfg(test)]
+fn fabric(text: &str) -> Result<(Descriptor, Vec<String>)> {
+    fabric_fields(&fabric_json(text)?, false, &crate::Libraries::default(), &mut Vec::new())
+}
+
+fn fabric_fields(v: &Value, library: bool, available: &crate::Libraries, required: &mut Vec<usize>)
+    -> Result<(Descriptor, Vec<String>)> {
+    let name = scalar(v, "id")?;
     validate_fabric_id(&name)?;
     let provides = provides(v.get("provides"), &name)?;
-    let info = Info { name, version: scalar(&v, "version")?, kind: Kind::Fabric };
+    let info = Info { name, version: scalar(v, "version")?, kind: Kind::Fabric };
     match v.get("environment") {
         None => (),
         Some(e) if matches!(e.as_str(), Some("*" | "server")) => (),
@@ -364,11 +392,40 @@ fn fabric(text: &str) -> Result<(Descriptor, Vec<String>)> {
     }
     if let Some(requires) = v.get("depends") {
         for (name, value) in requires.as_object().ok_or("неверное поле depends")? {
-            if !crate::version::supports(name, value) {
-                return Err(format!("неподдерживаемая зависимость Fabric {name} {value}"));
+            if crate::version::supports(name, value) { continue; }
+            if matches!(name.as_str(), "minecraft" | "java" | "fabricloader")
+                || crate::version::fabric_api_module(name) {
+                return Err(format!("условие {name} {value} несовместимо с профилем Fabric"));
             }
+            validate_fabric_id(name)?;
+            // Свой id и provides видны при инициализации через FabricLoader.
+            // [проверить] Самозависимость сверяем с версией самого контейнера.
+            if name == &info.name || provides.iter().any(|id| id.as_ref() == name) {
+                if crate::version::supports_library(&info.version, value) { continue; }
+                return Err(format!("{} требует собственный id {name} {value}, указана версия {}",
+                    info.name, info.version));
+            }
+            let Some((index, version)) = available.provider(name) else {
+                return Err(format!("{} требует {name} {value}, такая библиотека Fabric недоступна", info.name));
+            };
+            if !crate::version::supports_library(version, value) {
+                return Err(format!("{} требует {name} {value}, найдена версия {version}", info.name));
+            }
+            if !required.contains(&index) { required.push(index); }
         }
     }
+    let entries = if library { Vec::new() } else { server_entries(v)? };
+    let display_name = if v.get("name").is_some() { scalar(v, "name")? } else { info.name.clone() };
+    let description = match v.get("description") {
+        Some(Value::String(s)) if s.len() <= crate::runtime::MAX_STRING => Some(s.clone()),
+        Some(_) => return Err("некорректное описание мода".into()),
+        None => None,
+    };
+    Ok((Descriptor { display_name, info, description, licenses: licenses(v.get("license"))?, provides,
+        permissions: Permissions::default(), entries, commands: vec![] }, libraries))
+}
+
+fn server_entries(v: &Value) -> Result<Vec<(String, Init)>> {
     let table = v["entrypoints"].as_object().ok_or("отсутствуют точки входа Fabric")?;
     if let Some(other) = table.keys().find(|k| !matches!(k.as_str(), "main"|"server"|"mcsa"|"client")) {
         return Err(format!("неподдерживаемая точка входа Fabric {other}"));
@@ -387,17 +444,11 @@ fn fabric(text: &str) -> Result<(Descriptor, Vec<String>)> {
         }
     }
     if entries.is_empty() { return Err("нет серверной точки входа Fabric".into()); }
-    let display_name = if v.get("name").is_some() { scalar(&v, "name")? } else { info.name.clone() };
-    let description = match v.get("description") {
-        Some(Value::String(s)) if s.len() <= crate::runtime::MAX_STRING => Some(s.clone()),
-        Some(_) => return Err("некорректное описание мода".into()),
-        None => None,
-    };
-    Ok((Descriptor { display_name, info, description, licenses: licenses(v.get("license"))?, provides,
-        permissions: Permissions::default(), entries, commands: vec![] }, libraries))
+    Ok(entries)
 }
 
-pub(crate) fn read(jar: &mut Jar<'_>, kind: Kind) -> Result<(Descriptor, Vec<String>)> {
+pub(crate) fn read(jar: &mut Jar<'_>, kind: Kind, available: &crate::Libraries, required: &mut Vec<usize>)
+    -> Result<(Descriptor, Vec<String>)> {
     let b = jar.index_for_name("plugin.yml").is_some();
     let f = jar.index_for_name("fabric.mod.json").is_some();
     let name = match (kind, b, f) {
@@ -412,7 +463,10 @@ pub(crate) fn read(jar: &mut Jar<'_>, kind: Kind) -> Result<(Descriptor, Vec<Str
     let bytes = resource(jar, name, MAX_DESCRIPTOR)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| format!("{name} должен быть в UTF-8"))?;
     let text = text.trim_start_matches('\u{feff}');
-    match kind { Kind::Bukkit => Ok((bukkit(text)?, Vec::new())), Kind::Fabric => fabric(text) }
+    match kind {
+        Kind::Bukkit => Ok((bukkit(text)?, Vec::new())),
+        Kind::Fabric => fabric_fields(&fabric_json(text)?, false, available, required),
+    }
 }
 
 #[cfg(test)]
@@ -607,6 +661,24 @@ mod tests {
         assert!(matches!(d.entries.as_slice(), [(name, Init::Main)] if name == "probe/Main"));
         v["breaks"] = json!({"optional": "*"});
         assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("breaks")));
+    }
+
+    #[test]
+    fn matching_self_dependency_needs_no_other_archive_and_cannot_override_the_api() {
+        let mut v = manifest("app");
+        v["version"] = json!("1.7.11+build.5");
+        v["provides"] = json!(["previous_id"]);
+        for name in ["app", "previous_id"] {
+            v["depends"] = json!({(name): "=1.7.11"});
+            assert!(fabric(&v.to_string()).is_ok());
+            for wrong in [json!("=1.7.12"), json!(["1.7.11", ">=x"])] {
+                v["depends"] = json!({(name): wrong});
+                assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("собственный id")));
+            }
+        }
+        let mut api = manifest("fabric-api");
+        api["depends"] = json!({"fabric-api": "=1"});
+        assert!(fabric(&api.to_string()).is_err());
     }
 
     #[test]
