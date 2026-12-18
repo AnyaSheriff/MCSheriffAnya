@@ -91,3 +91,121 @@ fn class_size_paths_and_reserved_api_prefixes_are_checked() {
         assert!(check(Bukkit, &zip(&[("plugin.yml", PLUGIN), ("probe/Good.class", bytes)])).is_err());
     }
 }
+
+fn with_libraries(names: &[&str], files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut doc: serde_json::Value = serde_json::from_str(MOD).unwrap();
+    doc["jars"] = serde_json::Value::Array(names.iter().map(|name| serde_json::json!({"file": name})).collect());
+    let doc = doc.to_string();
+    let mut entries = vec![("fabric.mod.json", doc.as_bytes())];
+    entries.extend_from_slice(files);
+    zip(&entries)
+}
+
+#[test]
+fn nested_libraries_must_be_declared_plain_and_non_recursive() {
+    let path = "META-INF/jars/library.jar";
+    let declared = |child: &[u8]| with_libraries(&[path], &[(path, child)]);
+    let plain = zip(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n\r\n"), ("probe/Helper.class", b"")]);
+    assert_eq!(inspect(Fabric, &declared(&plain)).unwrap().name, "good");
+    // Невалидный класс замечаем только при переводе. Необъявленный JAR не открываем.
+    assert!(check(Fabric, &declared(&plain)).unwrap_err().contains("probe/Helper.class"));
+    let loose = with_libraries(&[], &[(path, b"bad")]);
+    assert!(inspect(Fabric, &loose).is_ok());
+    assert!(check(Fabric, &loose).unwrap_err().contains("1–128"));
+    for desc in ["fabric.mod.json", "plugin.yml", "quilt.mod.json", "META-INF/mods.toml"] {
+        let nested = declared(&zip(&[(desc, MOD.as_bytes()), ("probe/Helper.class", b"")]));
+        assert!(inspect(Fabric, &nested).unwrap_err().contains("вложенные моды"));
+        assert!(check(Fabric, &nested).unwrap_err().contains("вложенные моды"));
+    }
+    for child in [vec![], zip(&[]), zip(&[("probe/Good.class", b"")]),
+                  zip(&[("inner.jar", &plain), ("probe/Helper.class", b"")]),
+                  zip(&[("../", b""), ("probe/Helper.class", b"")])] {
+        assert!(inspect(Fabric, &declared(&child)).is_err());
+    }
+}
+
+#[test]
+fn nested_libraries_cannot_replace_classes_or_api_names() {
+    for path in ["../bad.class", "a//b.class", "./java/lang/String.class", "a\\b.class", "C:/bad.class",
+                 "java/lang/String.class", "net/fabricmc/api/Bad.class", "org/bukkit/Bukkit.class",
+                 "ru/mcsa/modapi/Mod.class", "META-INF/versions/21/B.class"] {
+        let nested = zip(&[(path, b"")]);
+        let bytes = with_libraries(&["a.jar"], &[("a.jar", &nested)]);
+        assert!(check(Fabric, &bytes).unwrap_err().contains("API"), "{path}");
+    }
+    let child = zip(&[("probe/Helper.class", b"")]);
+    for bytes in [
+        with_libraries(&["a.jar"], &[("a.jar", &child), ("probe/Helper.class", b"")]),
+        with_libraries(&["a.jar", "b.jar"], &[("a.jar", &child), ("b.jar", &child)]),
+    ] {
+        assert!(inspect(Fabric, &bytes).unwrap_err().contains("повтор класса"));
+        assert!(check(Fabric, &bytes).unwrap_err().contains("повтор класса"));
+    }
+}
+
+#[test]
+fn all_archives_share_class_and_directory_limits() {
+    for (count, suffix, reason) in [(128, ".class", "1–128"), (4095, ".txt", "много записей")] {
+        let names: Vec<_> = (0..count).map(|i| format!("probe/C{i}{suffix}")).collect();
+        let files: Vec<_> = names.iter().map(|name| (name.as_str(), &b""[..])).collect();
+        let child = zip(&files);
+        let bytes = with_libraries(&["a.jar"], &[("a.jar", &child), ("probe/Good.class", b"")]);
+        assert!(inspect(Fabric, &bytes).unwrap_err().contains(reason));
+    }
+}
+
+#[test]
+fn declared_libraries_share_byte_limits_even_when_individually_small_enough() {
+    let child = zip(&[("META-INF/MANIFEST.MF", &vec![0; 2 * 1024 * 1024]), ("Helper.class", b"")]);
+    let bytes = with_libraries(&["a.jar", "b.jar"], &[("a.jar", &child), ("b.jar", &child)]);
+    assert!(inspect(Fabric, &bytes).unwrap_err().contains("размер или тип b.jar"));
+
+    let chunk = vec![0; 256 * 1024];
+    let names: Vec<_> = (0..8).map(|i| format!("C{i}.class")).collect();
+    let mut files: Vec<_> = names.iter().map(|name| (name.as_str(), chunk.as_slice())).collect();
+    let child = zip(&[("Helper.class", b"x")]);
+    files.push(("a.jar", &child));
+    assert!(check(Fabric, &with_libraries(&["a.jar"], &files)).unwrap_err().contains("размер или тип Helper.class"));
+}
+
+// Синтетический class 52. Конструктор вызывает Object(), второй метод
+// выполняет заданное число пар iconst_0 и pop. Всего 4 + 2*pairs операций.
+fn simple_class(name: &str, initializer: bool, pairs: usize) -> Vec<u8> {
+    let mut out = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52, 0, 13];
+    let method = if initializer { "onInitialize" } else { "work" };
+    for symbol in [name, "java/lang/Object", "net/fabricmc/api/ModInitializer", "<init>", method, "()V", "Code"] {
+        out.push(1);
+        out.extend((symbol.len() as u16).to_be_bytes());
+        out.extend_from_slice(symbol.as_bytes());
+    }
+    // Константы 8–10 — классы, 11 — сигнатура, 12 — ссылка на конструктор.
+    out.extend([7,0,1, 7,0,2, 7,0,3, 12,0,4,0,6, 10,0,9,0,11]);
+    out.extend([0,33, 0,8, 0,9, 0,u8::from(initializer)]);
+    if initializer { out.extend([0,10]); }
+    out.extend([0,0, 0,2]);
+    let mut body = [0x03, 0x57].repeat(pairs);
+    body.push(0xb1);
+    for (index, code) in [(4, &[0x2a, 0xb7, 0, 12, 0xb1][..]), (5, body.as_slice())] {
+        out.extend([0,1, 0,index, 0,6, 0,1, 0,7]);
+        out.extend((12 + code.len() as u32).to_be_bytes());
+        out.extend([0,1, 0,1]);
+        out.extend((code.len() as u32).to_be_bytes());
+        out.extend_from_slice(code);
+        out.extend([0,0, 0,0]);
+    }
+    out.extend([0,0]);
+    out
+}
+
+#[test]
+fn nested_classes_share_translation_budget_and_cannot_declare_mod_initializers() {
+    let main = simple_class("probe/Good", true, 16_382);
+    let load = |initializer, pairs| {
+        let helper = simple_class("probe/Helper", initializer, pairs);
+        let child = zip(&[("probe/Helper.class", &helper)]);
+        check(Fabric, &with_libraries(&["a.jar"], &[("probe/Good.class", &main), ("a.jar", &child)]))
+    };
+    assert_eq!(load(false, 16_382).unwrap().name, "good");
+    assert!(load(false, 16_383).unwrap_err().contains("объём перевода"));
+    assert!(load(true, 0).unwrap_err().contains("точка входа мода"));
+}

@@ -1,12 +1,13 @@
 //! JAR живут в том же последовательном потоке, что и компоненты WASM.
 //! Расширение получает только значения. Его ответы поступают в ядро после
 //! успешного завершения обработчика и проверки всего набора команд.
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use mcsa_jar::{Action, Actor, Block, BukkitEvent, Dispatch, FabricMod, FabricPhase, FabricStartup,
+use mcsa_jar::{Action, Actor, ActorKind, Block, BukkitEvent, Dispatch, FabricMod, FabricPhase, FabricStartup,
     Info, Kind, MAX_JAR, Output, Plugin, Priority, TickPart};
 
 use super::{Crash, Host, InsideGuard, Outcome, PLUGINS_DIR, PlayerView, Stats, Verdict};
@@ -15,6 +16,37 @@ use crate::{log_info, log_warn};
 
 pub(crate) const MODS_DIR: &str = "mods";
 const LIMIT: usize = 64;
+
+// Тип исполнителя задаёт источник команды, а уровень прав приходит от
+// исходного отправителя. При /execute as это могут быть разные участники.
+fn command_actor(from: wit::Sender, level: u8) -> Option<Actor> {
+    let kind = match (from.kind, from.uuid) {
+        (wit::SenderKind::Console, None) => ActorKind::Console,
+        (wit::SenderKind::CommandBlock, None) => ActorKind::CommandBlock,
+        (wit::SenderKind::Player, Some(id)) if api::parse_uuid(&id).is_some() => ActorKind::Player(id),
+        _ => return None,
+    };
+    Some(Actor { name: from.name, kind, level })
+}
+
+#[test]
+fn jar_senders_distinguish_block_console_and_player_even_with_identical_authority() {
+    let id = crate::network::login::format_uuid(&[3; 16]);
+    let actor = |kind, uuid| command_actor(wit::Sender { kind, uuid, name: "Console".into() }, 2);
+    for (sender, uuid, want) in [
+        (wit::SenderKind::Console, None, ActorKind::Console),
+        (wit::SenderKind::CommandBlock, None, ActorKind::CommandBlock),
+        (wit::SenderKind::Player, Some(id.clone()), ActorKind::Player(id.clone())),
+    ] {
+        let got = actor(sender, uuid).unwrap();
+        assert_eq!(got.kind, want);
+        assert_eq!(got.level, 2);
+    }
+    assert!(actor(wit::SenderKind::Player, None).is_none());
+    assert!(actor(wit::SenderKind::Player, Some("bad".into())).is_none());
+    assert!(actor(wit::SenderKind::Console, Some(id.clone())).is_none());
+    assert!(actor(wit::SenderKind::CommandBlock, Some(id)).is_none());
+}
 
 #[derive(Clone)]
 struct Candidate {
@@ -70,6 +102,40 @@ fn candidates(root: &Path) -> Vec<Candidate> {
     })
 }
 
+// Ручной поиск и список на диске используют ту же границу, что автозагрузка.
+fn selectable(root: &Path) -> impl Iterator<Item = Candidate> + use<> {
+    candidates(root).into_iter().take(LIMIT)
+}
+
+// Холодный запуск и предварительная проверка должны выбрать одни и те же
+// имена. Не занимаем ни одного имени, пока не проверили весь набор.
+fn reserve_mod_ids<'a>(ids: &mut BTreeSet<String>, names: impl Iterator<Item = &'a str> + Clone) -> Result<(), String> {
+    if let Some(id) = names.clone().find(|id| ids.contains(*id)) {
+        return Err(format!("повтор id Fabric ({id})"));
+    }
+    ids.extend(names.map(str::to_owned));
+    Ok(())
+}
+
+fn prepare_fabric(source: &Candidate, ids: &mut BTreeSet<String>) -> Result<FabricStartup, String> {
+    let m = FabricStartup::translate(&source.bytes()?)?;
+    reserve_mod_ids(ids, m.container().ids())?;
+    Ok(m)
+}
+
+#[test]
+fn rejected_mod_occupies_neither_primary_nor_free_aliases() {
+    let mut ids = BTreeSet::new();
+    reserve_mod_ids(&mut ids, ["alpha", "old_name"].into_iter()).unwrap();
+    for duplicate in ["alpha", "old_name"] {
+        assert!(reserve_mod_ids(&mut ids, ["beta", "new_name", duplicate].into_iter()).is_err());
+        assert!(reserve_mod_ids(&mut ids, [duplicate, "beta"].into_iter()).is_err());
+        assert_eq!(ids.len(), 2);
+    }
+    reserve_mod_ids(&mut ids, ["new_name", "beta"].into_iter()).unwrap();
+    assert_eq!(ids.len(), 4);
+}
+
 /// Отдельный режим консоли. Не инициализирует настройки, мир, сеть и обработчики.
 pub(crate) fn check_jars(root: &Path) -> io::Result<()> {
     if !root.is_dir() {
@@ -78,6 +144,7 @@ pub(crate) fn check_jars(root: &Path) -> io::Result<()> {
     let files = scan(root)?;
     let mut out = io::stdout().lock();
     let mut translated = 0;
+    let mut ids = BTreeSet::new();
     for (index, source) in files.iter().enumerate() {
         let folder = match source.kind { Kind::Bukkit => PLUGINS_DIR, Kind::Fabric => MODS_DIR };
         let path = format!("{}/{}", folder, source.label());
@@ -85,7 +152,11 @@ pub(crate) fn check_jars(root: &Path) -> io::Result<()> {
             writeln!(out, "ПРОПУСК  {path} — сверх лимита {LIMIT} JAR")?;
             continue;
         }
-        match source.bytes().and_then(|b| mcsa_jar::check(source.kind, &b)) {
+        let checked = match source.kind {
+            Kind::Bukkit => source.bytes().and_then(|b| mcsa_jar::check(source.kind, &b)),
+            Kind::Fabric => prepare_fabric(source, &mut ids).map(FabricStartup::into_info),
+        };
+        match checked {
             Ok(info) => {
                 translated += 1;
                 writeln!(out, "OK  {path} — {} {} {}", info.kind.label(), info.name, info.version)?;
@@ -122,15 +193,14 @@ impl Startup {
         if files.len() > LIMIT {
             batch.errors.push(Err("прочитаны первые 64 JAR, остальные пропущены".into()));
         }
-        let mut ids = std::collections::BTreeSet::new();
+        let mut ids = BTreeSet::new();
         for source in files.into_iter().take(LIMIT) {
             if source.kind == Kind::Bukkit {
                 batch.plugins.push(source);
                 continue;
             }
-            match source.bytes().and_then(|b| FabricStartup::translate(&b)) {
-                Ok(m) if ids.insert(m.container().id().to_owned()) => batch.mods.push((source, m)),
-                Ok(m) => batch.errors.push(Err(format!("{} — повтор id {}", source.label(), m.container().id()))),
+            match prepare_fabric(&source, &mut ids) {
+                Ok(m) => batch.mods.push((source, m)),
                 Err(e) => batch.errors.push(Err(format!("{} — {}", source.label(), clean(&e)))),
             }
         }
@@ -184,8 +254,8 @@ impl Host {
 
     pub(in crate::plugins) fn idle_jars(&self) -> Vec<String> {
         if !self.shared.settings.jar_runtime { return vec![]; }
-        candidates(&self.root).iter().filter(|f| !self.jars.iter().any(|j| j.source.path == f.path))
-            .take(LIMIT).map(Candidate::label).collect()
+        selectable(&self.root).filter(|f| !self.jars.iter().any(|j| j.source.path == f.path))
+            .map(|f| f.label()).collect()
     }
 
     fn online(&self) -> i32 {
@@ -196,7 +266,11 @@ impl Host {
         self.tick_listeners = self.jars.iter().any(|j| j.plugin.watches_ticks());
         if self.jars.is_empty() { return; }
         let current: std::sync::Arc<[_]> = self.jars.iter().filter_map(|j| j.plugin.fabric_mod()).collect();
-        for jar in &mut self.jars { jar.plugin.update_mods(current.clone()); }
+        for jar in &mut self.jars {
+            if let Err(error) = jar.plugin.update_mods(current.clone()) {
+                log_warn!("Список модов для {} оставлен без изменений — {}", jar.info().name, clean(&error));
+            }
+        }
     }
 
     fn apply_actions(&self, name: &str, actions: Vec<Action>) -> Vec<String> {
@@ -212,12 +286,26 @@ impl Host {
         replies
     }
 
+    fn check_jar_name(&self, name: &str, replace: Option<usize>) -> Result<(), String> {
+        if let Some(i) = replace {
+            if self.jars[i].info().name != name { return Err("при перезагрузке изменилось имя расширения".into()); }
+        } else if self.is_loaded(name) {
+            return Err(format!("{name} уже загружен"));
+        }
+        Ok(())
+    }
+
     // Переводим новый экземпляр целиком до замены уже работающего. Конфликт
     // хотя бы одного псевдонима не оставляет ни команд, ни приветствий.
     fn activate_jar(&mut self, source: Candidate, bytes: &[u8], replace: Option<usize>) -> Outcome {
         if replace.is_none() && self.jars.len() >= LIMIT { return Err("лимит 64 JAR".into()); }
         if replace.is_none() && self.jars.iter().any(|j| j.source.path == source.path) {
             return Err(format!("файл {} уже загружен", source.label()));
+        }
+        // Только перезагрузка того же мода разрешает занять его прежние id.
+        // Отсекаем подмену до вызова точек входа нового экземпляра.
+        if source.kind == Kind::Fabric {
+            self.check_jar_name(&mcsa_jar::inspect(source.kind, bytes)?.name, replace)?;
         }
         let peers: Vec<_> = self.jars.iter().filter_map(|j| j.plugin.fabric_mod()).collect();
         let (plugin, out) = Plugin::load_with_mods(source.kind,bytes,self.shared_tick(),self.online(),&peers)?;
@@ -226,11 +314,7 @@ impl Host {
 
     fn install_jar(&mut self, source: Candidate, plugin: Plugin, out: Output, replace: Option<usize>) -> Outcome {
         let name = plugin.info().name.clone();
-        if let Some(i) = replace {
-            if self.jars[i].info().name != name { return Err("при перезагрузке изменилось имя расширения".into()); }
-        } else if self.is_loaded(&name) {
-            return Err(format!("{name} уже загружен"));
-        }
+        self.check_jar_name(&name, replace)?;
         {
             let registry = self.registry.lock().expect("список команд");
             for command in plugin.commands() {
@@ -319,17 +403,25 @@ impl Host {
 
     pub(super) fn load_jar_by_name(&mut self, name: &str) -> Outcome {
         if self.shared.settings.jar_runtime {
-            for source in candidates(&self.root).into_iter().take(LIMIT) {
-                let by_file = source.label().eq_ignore_ascii_case(name)
-                    || source.path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case(name));
-                let bytes = match source.bytes() {
-                    Ok(bytes) => bytes,
-                    Err(e) if by_file => return Err(e),
-                    Err(_) => continue,
-                };
-                if by_file || mcsa_jar::inspect(source.kind,&bytes).is_ok_and(|i| i.name.eq_ignore_ascii_case(name)) {
+            let explicit = Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("jar"));
+            let mut by_file = None;
+            let mut ambiguous = false;
+            for source in selectable(&self.root) {
+                // Короткое имя прежде всего означает id из описания. Совпадение
+                // с именем файла без расширения учитываем после поиска по id.
+                if !explicit && let Ok(bytes) = source.bytes()
+                    && mcsa_jar::inspect(source.kind, &bytes).is_ok_and(|i| i.name.eq_ignore_ascii_case(name)) {
                     return self.activate_jar(source,&bytes,None).map_err(|e| clean(&e));
                 }
+                let file = if explicit { source.path.file_name() } else { source.path.file_stem() };
+                if file.is_some_and(|s| s.eq_ignore_ascii_case(name)) {
+                    ambiguous |= by_file.replace(source).is_some();
+                }
+            }
+            if ambiguous { return Err("несколько JAR с таким именем, укажи id расширения".into()); }
+            if let Some(source) = by_file {
+                let bytes = source.bytes()?;
+                return self.activate_jar(source,&bytes,None).map_err(|e| clean(&e));
             }
         }
         Err(format!("нет такого плагина: {name}"))
@@ -410,14 +502,14 @@ impl Host {
     fn actor(&self, who: &PlayerView) -> Actor {
         Actor {
             name: who.name.clone(),
-            uuid: Some(crate::network::login::format_uuid(&who.uuid)),
+            kind: ActorKind::Player(crate::network::login::format_uuid(&who.uuid)),
             level: crate::plugins::player_level(&self.shared, &who.uuid),
         }
     }
 
     pub(super) fn jar_complete(&mut self, i: usize, from: wit::Sender, level: u8, name: &str, args: &[String]) -> Vec<String> {
         let _inside = InsideGuard::enter();
-        let actor = Actor { name: from.name, uuid: from.uuid, level };
+        let Some(actor) = command_actor(from, level) else { return Vec::new() };
         let started = Instant::now();
         let result = self.jars[i].plugin.complete(actor, name, args);
         self.jars[i].stats.add(started.elapsed().as_nanos() as u64);
@@ -438,7 +530,9 @@ impl Host {
     }
 
     pub(super) fn jar_command(&mut self, index: usize, from: wit::Sender, level: u8, name: &str, args: &[String]) -> (bool,Vec<String>) {
-        let actor = Actor { name: from.name, uuid: from.uuid, level };
+        let Some(actor) = command_actor(from, level) else {
+            return (false, vec!["Некорректный отправитель команды".into()]);
+        };
         match self.call_jar(index, |p| p.command(actor,name,args)) {
             Ok((output,reply)) => (output.success,reply),
             Err(crash) => {

@@ -23,9 +23,12 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+CHAT_PACKETS = ('system_chat', 'profileless_chat', 'disguised_chat', 'player_chat')
+
+
 class Player(Peer):
     def observe_packet(self, name, payload):
-        if name in ('system_chat', 'profileless_chat', 'player_chat', 'declare_commands', 'tab_complete'):
+        if name in CHAT_PACKETS or name in ('declare_commands', 'tab_complete'):
             self.rows.append(dict(peer=self.name, version=self.version, phase=self.phase,
                                   packet=name, hex=payload.hex()))
         super().observe_packet(name, payload)
@@ -35,15 +38,23 @@ class Player(Peer):
                    and row.get('packet') and (not packet or row['packet'] == packet)
                    and text.encode() in bytes.fromhex(row['hex']) for row in self.rows)
 
-    def plain_message(self, text):
+    @staticmethod
+    def message_bytes(text):
         # Строка NBT передаётся в Modified UTF-8. У символов вне BMP в ней
         # два кодовых элемента UTF-16, каждый занимает по три байта.
         encoded = b''.join(chr(unit).encode('utf-8', 'surrogatepass') if unit else b'\xc0\x80'
                            for (unit,) in struct.iter_unpack('>H', text.encode('utf-16-be')))
-        expected = b'\x08' + struct.pack('>H', len(encoded)) + encoded + b'\0'
+        return b'\x08' + struct.pack('>H', len(encoded)) + encoded + b'\0'
+
+    def plain_message(self, text):
+        expected = self.message_bytes(text)
         return any(row['peer'] == self.name and row['phase'] == self.phase
                    and row.get('packet') == 'system_chat' and bytes.fromhex(row['hex']) == expected
                    for row in self.rows)
+
+    def messages(self):
+        return [bytes.fromhex(r['hex']) for r in self.rows if r['peer'] == self.name
+                and r['phase'] == self.phase and r.get('packet') == 'system_chat']
 
     def tree(self, visits):
         trees = [bytes.fromhex(r['hex']) for r in self.rows if r['peer'] == self.name
@@ -300,7 +311,66 @@ class Check(Session):
             self.pump(5, lambda: peer.has(expected))
             self.report['checks'].append(expected)
 
-    def network(self, port, schemas, first, work, wasm):
+    def reference(self, jars):
+        source = jars/'values.tsv'
+        rows = [line.split('\t', 1) for line in source.read_text(encoding='utf-8').splitlines()]
+        require(len(rows) == 256 and all(len(row) == 2 and row[0] == str(i) for i, row in enumerate(rows)),
+                'повреждён эталон Java')
+        expected = [row[1] for row in rows]
+        self.report['reference_sha256'] = digest(source)
+        # Один сеанс плагина, по 16 запросов с границей в журнале. Повторяющиеся
+        # строки должны оставаться на своих местах.
+        for start in range(0, len(rows), 16):
+            marker = f'values-done-{start}'
+            before = len(self.log.read_text(encoding='utf-8'))
+            self.command(*(f'valprobe {i}' for i in range(start, start+16)), 'say ' + marker)
+            self.wait_log(marker, before)
+            lines = self.log.read_text(encoding='utf-8')[before:].splitlines()
+            got = [line.partition(']: ')[2] for line in lines if ']: ' in line]
+            require(len(got) >= 17 and got[:16] == expected[start:start+16] and got[16] == '[Server] ' + marker,
+                    f'ответы консоли расходятся с Java с группы {start}')
+        self.report['checks'].append('256 Java answers on console')
+        return expected
+
+    def private_replies(self, peer, other, reference):
+        begin = len(peer.rows)
+        sender = 'sender/false/false/true/true/false'
+        self.phase(f'sender-{peer.version}')
+        peer.command('hx source')
+        self.pump(6, lambda: peer.plain_message(sender))
+        # Каждой строке sendMessage(String...) соответствует отдельный пакет.
+        # Сначала пустой массив, далее псевдоним в исходном регистре и аргументы.
+        self.phase(f'batch-{peer.version}')
+        peer.command('Hx batch строка 🚀')
+        self.pump(6, lambda: peer.plain_message('🚀'))
+        expected = ['hints', 'hx', 'Hx', 'batch', 'строка', '🚀']
+        require(peer.messages() == list(map(peer.message_bytes, expected)) and not other.messages(),
+                f'неверный адресат, порядок или содержимое sendMessage для {peer.version}')
+        self.report['checks'].append(f'batch {peer.version}')
+        for start in range(0, len(reference), 16):
+            self.phase(f'values-{peer.version}-{start}')
+            for i in range(start, start+16):
+                peer.command(f'valprobe {i}')
+            self.pump(8, lambda: len(peer.messages()) >= 16)
+            want = list(map(peer.message_bytes, reference[start:start+16]))
+            require(peer.messages() == want and not other.messages(),
+                    f'ответы {peer.version} расходятся с Java с группы {start}')
+        # После последней группы отправляем контрольное сообщение в оба сокета.
+        # Дубликат или чужой ответ мог задержаться до смены фазы на клиенте.
+        self.phase(f'private-end-{peer.version}')
+        self.check_chat()
+        marker = f'survival-check-{self.check_id:06}'.encode()
+        for target in (peer, other):
+            payloads = [bytes.fromhex(r['hex']) for r in target.rows[begin:]
+                        if r['peer'] == target.name and r.get('packet') in CHAT_PACKETS]
+            wanted = [sender, *expected, *reference] if target is peer else []
+            require(payloads and marker in payloads[-1]
+                    and payloads[:-1] == list(map(peer.message_bytes, wanted)),
+                    f'потерянный, лишний или чужой ответ у {target.name} для {peer.version}')
+        self.report['checks'].append(f'private sender and ordered replies {peer.version}')
+        self.report['checks'].append(f'256 private Java answers for {peer.version}')
+
+    def network(self, port, schemas, first, work, wasm, reference):
         for i, (version, nick) in enumerate(zip((first, 1551-first), ('AliceTest', 'BobTest')), 1):
             def factory(sock, table, username=nick, v=version):
                 return Player(sock, table, username, v, self.report['rows'])
@@ -335,6 +405,7 @@ class Check(Session):
                     f'несколько ответов потеряны или перемешаны, получено {len(messages)}')
             require(not self.clients[i % 2].has('part/'), 'длинный ответ ушёл постороннему')
             self.report['checks'].append(f'36 messages over 64 KiB for {peer.version}')
+            self.private_replies(peer, self.clients[i % 2], reference)
             self.phase(f'rights-{i}')
             peer.command('ja rights')
             self.pump(6, lambda: peer.has('JarWelcome/P/false/true/false'))
@@ -434,7 +505,7 @@ class Check(Session):
                        'startup beta started', 'startup peers/false/true'):
             self.wait_log(marker)
         self.console('startupcheck', 'startupcheck/beta_healthy')
-        self.console('plugman list', 'Загружено (12)', 'beta_healthy', 'observer_peer')
+        self.console('plugman list', 'Загружено (13)', 'beta_healthy', 'observer_peer')
         for name in ('observer_peer', 'beta_healthy'):
             self.console('plugman unload ' + name, name + ' выгружен')
         self.wait_log('sched ready true/false/false true/false/false false/false/true')
@@ -448,10 +519,10 @@ class Check(Session):
         self.wait_log('глубина вызовов')
         self.wait_log('не читается JAR')
         self.wait_log('уже занял плагин jarwelcome')
-        self.console('plugman list', 'Загружено (10)', 'jarwelcome 1.0', 'tunnels 1.0', 'spin 1',
+        self.console('plugman list', 'Загружено (11)', 'jarwelcome 1.0', 'tunnels 1.0', 'spin 1',
                      'ordera 1.0', 'orderb 1.0',
                      'accessprobe 1.3', 'named_events 1.0', 'modinfo 2.3.4-test',
-                     'hintsprobe 1.0', 'jarscheduled 1.0')
+                     'hintsprobe 1.0', 'jarscheduled 1.0', 'valuesprobe 1.0')
         for label in ('locked', 'ld', 'vis', 'visits'):
             self.console(label, 'нет прав')
         self.console('plugman info jarwelcome', 'JAR Bukkit', '/jarhi', '/jhi', '/jaradmin')
@@ -462,14 +533,53 @@ class Check(Session):
         self.console('jhi probe', 'console/Console/jhi/probe/5/1/0')
         self.console('tunnels', 'tunnels/Console/0')
         self.wait_log('bukkit delayed 0')
+        self.console('hx source', 'sender/true/false/false/true/true')
+        self.command('forceload add 3 2')
+        self.console('setblock 3 102 2 minecraft:command_block{Command:"hx source",auto:1b}',
+                     '[@: sender/false/true/false/false/false]')
+        self.command('setblock 3 102 2 air', 'forceload remove 3 2')
+        self.console('say command-source-done', '[Server] command-source-done')
+        reference = self.reference(jars)
         if schemas:
-            self.network(port, schemas, first, work, wasm)
+            self.network(port, schemas, first, work, wasm, reference)
         self.console('plugman stats', 'jarwelcome (JAR)', 'tunnels (JAR)')
         self.console('jarspin', 'лимит операций JAR', 'расширение выгружено')
-        self.console('plugman list', 'Загружено (9)')
+        self.console('plugman list', 'Загружено (10)')
         self.console('tunnels', 'tunnels/Console/0')
         self.console('plugman unload jarwelcome', 'bukkit disabled', 'jarwelcome выгружен')
-        self.console('plugman load JarWelcome', 'bukkit enabled', 'Загружен jarwelcome')
+        # После фильтрации уже работающих JAR в список доступных не должен
+        # попадать 65-й файл, который ручная загрузка не сможет открыть.
+        n = sum(p.suffix.lower() == '.jar' and p.is_file()
+                for folder in ('mods', 'plugins') for p in (work/folder).iterdir())
+        fillers = [work / 'plugins' / f'zz-window-{i:02}.jar' for i in range(n + 1, 66)]
+        require(len(fillers) >= 2, 'мало места для проверки границы 64 JAR')
+        try:
+            for f in fillers:
+                f.touch(exist_ok=False)
+            begin = len(self.log.read_text(errors='replace'))
+            self.console('plugman list', 'zz-window-64.jar')
+            self.console('say jar-window-end', '[Server] jar-window-end')
+            require('zz-window-65.jar' not in self.log.read_text(errors='replace')[begin:],
+                    'список JAR предлагал недоступный для загрузки файл')
+            self.console('plugman load zz-window-65.jar', 'нет такого плагина')
+        finally:
+            for f in fillers:
+                f.unlink(missing_ok=True)
+        # У мода имя файла совпадает с id плагина. Файл явно выбирается
+        # расширением .jar, а короткое имя должно найти настоящий id.
+        decoy = work / 'mods' / 'JarWelcome.jar'
+        shutil.copyfile(jars/'fabric.jar', decoy)
+        try:
+            same_name = work / 'plugins' / decoy.name
+            shutil.copyfile(jars/'bukkit.jar', same_name)
+            try:
+                self.console('plugman load JarWelcome.jar', 'несколько JAR с таким именем')
+            finally:
+                same_name.unlink()
+            self.console('plugman load JarWelcome.jar', 'tunnels уже загружен')
+            self.console('plugman load JarWelcome', 'bukkit enabled', 'Загружен jarwelcome')
+        finally:
+            decoy.unlink()
         self.console('ja gc', 'gc/1')
         plugin = work / 'plugins' / 'welcome-1.0.jar'
         plugin.write_bytes(b'bad replacement')
@@ -478,7 +588,7 @@ class Check(Session):
         shutil.copyfile(jars/'bukkit.jar', plugin)
         self.console('plugman reload jarwelcome', 'bukkit disabled 1', 'bukkit enabled', 'перезагружен jarwelcome')
         self.console('ja reset', 'console/Console/ja/reset/5/1/0')
-        self.console('plugman reload all', 'Перезагружено плагинов: 9')
+        self.console('plugman reload all', 'Перезагружено плагинов: 10')
         self.console('tunnels', 'tunnels/Console/0')
         if schemas:
             # Оставляем подключение до stop. Этот экземпляр мода должен увидеть
@@ -522,7 +632,7 @@ def preflight(args, work, env, out, report):
                  'OK  mods/named.jar', 'OK  mods/modinfo.jar', 'OK  plugins/hints.jar',
                  'OK  plugins/scheduled.jar', 'OK  plugins/order-a.jar', 'OK  plugins/order-b.jar',
                  'OK  mods/alpha_fault.jar', 'OK  mods/beta_healthy.jar', 'OK  mods/observer_peer.jar',
-                 'OK  mods/aa_late.jar', 'Перевод прошли 16 из 19')
+                 'OK  mods/aa_late.jar', 'OK  plugins/values.jar', 'Перевод прошли 17 из 20')
     require('.disabled' not in text, 'прочитан выключенный файл')
     (out/'preflight.txt').write_text(text)
     with tempfile.TemporaryDirectory(dir=work, prefix='сервер с пробелами ') as name:
@@ -533,6 +643,9 @@ def preflight(args, work, env, out, report):
         shutil.copyfile(args.jars/'bukkit.jar', sample/'plugins'/'Добро.JAR')
         shutil.copyfile(args.jars/'fabric.jar', sample/'mods'/'Шахты.jar')
         check([name], 0, 'Добро.JAR', 'Шахты.jar', 'Перевод прошли 2 из 2')
+        shutil.copyfile(args.jars/'fabric.jar', sample/'mods'/'Я ещё одна копия.jar')
+        check([name], 1, 'OK  mods/Шахты.jar', 'ОШИБКА  mods/Я ещё одна копия.jar',
+              'повтор id Fabric (tunnels)', 'Перевод прошли 2 из 3')
         check([name, name], 1)
 
 
@@ -586,7 +699,7 @@ def run(args, disabled):
             ('access', 'plugins/access.jar'), ('named', 'mods/named.jar'),
             ('modinfo', 'mods/modinfo.jar'), ('hints', 'plugins/hints.jar'),
             *((name, 'mods/' + name + '.jar') for name in ('aa_late', 'alpha_fault', 'beta_healthy', 'observer_peer')),
-            ('scheduled', 'plugins/scheduled.jar'),
+            ('scheduled', 'plugins/scheduled.jar'), ('values', 'plugins/values.jar'),
             ('order-a', 'plugins/order-a.jar'), ('order-b', 'plugins/order-b.jar'),
             ('spin', 'plugins/spin.jar'), ('blocked', 'plugins/blocked.jar'),
             ('cycle', 'plugins/cycle.jar'), ('mixin', 'mods/mixin.jar'),

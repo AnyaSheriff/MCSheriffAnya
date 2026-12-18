@@ -2,6 +2,7 @@
 //! в байтах, произвольных bootstrap-вызовов или доступа к constant pool.
 use std::collections::VecDeque;
 
+use crate::arrays::Primitive;
 use crate::class::{Literal, Member, Pool, Reader, Signature, Type, field_type};
 use crate::runtime::MAX_STRING;
 use crate::{Result, Text, api};
@@ -90,6 +91,8 @@ pub(crate) enum Op {
     ArrayPut,
     ArrayNew,
     StringArrayNew,
+    PrimitiveNew(Primitive),
+    PrimitiveAccess { kind: Primitive, store: bool },
     New(Text),
     Cast(Text),
     InstanceOf(Text),
@@ -242,6 +245,12 @@ pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budge
             }
             0x32 => Op::ArrayGet,
             0x53 => Op::ArrayPut,
+            // JVMS §6.5. baload/bastore обслуживают также boolean[].
+            0x2e|0x4f => Op::PrimitiveAccess { kind: Primitive::Int, store: byte == 0x4f },
+            0x2f|0x50 => Op::PrimitiveAccess { kind: Primitive::Long, store: byte == 0x50 },
+            0x33|0x54 => Op::PrimitiveAccess { kind: Primitive::Byte, store: byte == 0x54 },
+            0x34|0x55 => Op::PrimitiveAccess { kind: Primitive::Char, store: byte == 0x55 },
+            0x35|0x56 => Op::PrimitiveAccess { kind: Primitive::Short, store: byte == 0x56 },
             0x57 => Op::Drop,
             0x58 => Op::DropTwo,
             // JVMS §6.5. dup, dup_x1, dup_x2 и те же три варианта для двух слотов.
@@ -321,7 +330,7 @@ pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budge
                 dynamic(p,index,budget)?
             }
             0xbb => Op::New(p.class(r.u16()?)?),
-            0xbc => return Err("массивы примитивов не поддерживаются".into()),
+            0xbc => Op::PrimitiveNew(Primitive::from_atype(r.u8()?)?),
             0xbd => match p.class(r.u16()?)?.as_ref() {
                 "java/lang/String" => Op::StringArrayNew,
                 "java/lang/Object" => Op::ArrayNew,
@@ -377,6 +386,9 @@ impl Op {
             Self::LongCompare => (4,1),
             Self::Narrow(_) => (1,1),
             Self::ArrayPut => (3,0),
+            Self::PrimitiveNew(_) => (1,1),
+            Self::PrimitiveAccess { kind, store: false } => (2,kind.width()),
+            Self::PrimitiveAccess { kind, store: true } => (2+kind.width(),0),
             Self::Cast(_)|Self::InstanceOf(_)|Self::ArrayNew|Self::StringArrayNew|Self::ArrayLength|Self::Negate => (1,1),
             Self::IntToLong => (1,2),
             Self::LongToInt => (2,1),
@@ -427,6 +439,23 @@ pub(crate) fn check_flow(ops: &[Op], max_stack: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primitive_array_stack_width_depends_on_element() {
+        use Primitive::{Long, Int};
+        let access = |kind, store| Op::PrimitiveAccess { kind, store };
+        let write = [
+            Op::Null, Op::Const(Literal::Integer(0)), Op::Const(Literal::Long(123)),
+            access(Long, true), Op::Return(Type::Void),
+        ];
+        assert!(check_flow(&write,4).is_ok());
+        assert!(check_flow(&write,3).is_err());
+        let read = |kind| [
+            Op::Null, Op::Const(Literal::Integer(0)), access(kind, false), Op::Return(Type::Long),
+        ];
+        assert!(check_flow(&read(Long),2).is_ok());
+        assert!(check_flow(&read(Int),2).is_err());
+    }
 
     #[test]
     fn wide_copies_shifts_and_comparisons_validate_the_slot_limit() {

@@ -18,19 +18,21 @@ def writeApi = tasks.register('writeApi') {
     }
 }
 
+def probeLevel = providers.gradleProperty('javaLevel').map { it as Integer }.orElse(17).get()
+def extraCases = probeLevel >= 21 ? 'modern' : 'legacy'
 sourceSets {
     contracts {
         java.srcDirs = [api, '../../mod-api/src']
     }
     main {
-        java.srcDirs = ['src', '../../mod-api/fixtures']
+        java.srcDirs = ['src', extraCases, '../../mod-api/fixtures']
         compileClasspath += contracts.output
     }
 }
 tasks.named('compileContractsJava') { dependsOn writeApi }
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
-    options.release.set(providers.gradleProperty('javaLevel').map { it as Integer }.orElse(17))
+    options.release.set(probeLevel)
     options.compilerArgs.add('-proc:none')
     if (providers.gradleProperty('probeJavac').isPresent()) {
         options.fork = true
@@ -52,6 +54,18 @@ def reference = tasks.register('valueReference', Exec) {
     inputs.file(javaExe)
     outputs.file(output)
     commandLine javaExe, '-cp', classes.asPath, 'probe.ValueReference', output.get().asFile
+}
+// Тот же обработчик завершения тика собираем как библиотеку без описания мода.
+def finishClass = 'probe/NamedEvents$Finish.class'
+def callbacks = tasks.register('callbackLibrary', Jar) {
+    dependsOn tasks.named('compileJava')
+    from(sourceSets.main.output.classesDirs) { spec -> spec.include(finishClass) }
+    destinationDirectory = layout.buildDirectory.dir('libraries')
+    archiveFileName.set('callbacks.jar')
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+    filePermissions { unix("0644") }
+    dirPermissions { unix("0755") }
 }
 def probes = tasks.register('probes') { dependsOn reference }
 [
@@ -80,6 +94,11 @@ def probes = tasks.register('probes') { dependsOn reference }
         dependsOn tasks.named('compileJava')
         from(sourceSets.main.output.classesDirs) { spec ->
             spec.include(files.collect { it + '.class' })
+            if (label == 'named') spec.exclude(finishClass)
+        }
+        if (label == 'named') {
+            dependsOn callbacks
+            from(callbacks.flatMap { it.archiveFile }) { spec -> spec.into('META-INF/jars') }
         }
         from("descriptors/" + label)
         destinationDirectory = layout.buildDirectory.dir('jars')

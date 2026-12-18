@@ -45,8 +45,11 @@ fn next_type(bytes: &mut &[u8]) -> Result<Type> {
         b'[' => match bytes.first() {
             Some(b'L') => next_type(bytes)?,
             Some(b'[') => return Err("многомерные массивы не поддерживаются".into()),
-            Some(b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z') =>
-                return Err("массивы примитивов не поддерживаются".into()),
+            Some(b'B' | b'C' | b'I' | b'J' | b'S' | b'Z') => {
+                *bytes = &bytes[1..];
+                Type::Ref
+            }
+            Some(b'F' | b'D') => return Err("массивы float и double не поддерживаются".into()),
             _ => return Err("неверный тип элемента массива".into()),
         },
         _ => return Err(format!("неподдерживаемый тип 0x{tag:02x}")),
@@ -580,16 +583,25 @@ mod tests {
         let ops = decode(&[0xbd, 0, 2, 0xbd, 0, 4]).unwrap();
         assert!(matches!(ops.as_slice(), [Op::StringArrayNew, Op::ArrayNew]));
         assert!(decode(&[0xbd, 0, 6]).unwrap_err().contains("многомерные"));
-        assert!(decode(&[0xc0, 0, 6]).unwrap_err().contains("примитивов"));
-        assert!(decode(&[0xbc, 10]).unwrap_err().contains("примитивов"));
+        assert!(matches!(decode(&[0xc0, 0, 6]).unwrap().as_slice(), [Op::Cast(ty)] if ty.as_ref() == "[I"));
+        use crate::arrays::Primitive::*;
+        for (code,kind) in [(4,Boolean), (5,Char), (8,Byte), (9,Short), (10,Int), (11,Long)] {
+            assert!(matches!(decode(&[0xbc, code]).unwrap().as_slice(), [Op::PrimitiveNew(k)] if *k == kind));
+        }
+        for code in [0, 3, 6, 7, 12, 255] { assert!(decode(&[0xbc, code]).is_err()); }
+        assert!(decode(&[0xbc]).is_err());
         assert!(decode(&[0xc5, 0, 6, 1]).unwrap_err().contains("многомерные"));
     }
 
     #[test]
-    fn array_descriptors_only_accept_one_reference_dimension() {
-        for desc in ["[I", "[B", "[J", "[C", "[Z", "[F", "[D", "[S"] {
-            assert!(field_type(desc).unwrap_err().contains("примитивов"));
+    fn array_descriptors_accept_one_dimension_of_supported_types() {
+        for desc in ["[I", "[B", "[J", "[C", "[Z", "[S"] {
+            assert_eq!(field_type(desc), Ok(Type::Ref));
         }
+        let sig = Signature::parse("([J[I[BLjava/lang/Object;)[C").unwrap();
+        assert_eq!(sig.args.as_ref(), [Type::Ref; 4]);
+        assert_eq!(sig.result, Type::Ref);
+        for desc in ["[F", "[D", "[", "[V", "[Q", "[II", "[[B"] { assert!(field_type(desc).is_err()); }
         assert!(Signature::parse("([[Ljava/lang/String;)V").unwrap_err().contains("многомерные"));
         assert_eq!(field_type("[Ljava/lang/Object;"), Ok(Type::Ref));
     }

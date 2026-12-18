@@ -46,11 +46,16 @@ declarations['net.fabricmc.loader.api.FabricLoader'] = '''public interface Fabri
 }'''
 declarations['net.fabricmc.loader.api.ModContainer'] = '''public interface ModContainer {
     net.fabricmc.loader.api.metadata.ModMetadata getMetadata();
+    java.util.Optional<ModContainer> getContainingMod();
+    java.util.Collection<ModContainer> getContainedMods();
 }'''
 declarations['net.fabricmc.loader.api.metadata.ModMetadata'] = '''public interface ModMetadata {
+    String getType();
     String getId();
+    java.util.Collection<String> getProvides();
     String getName();
     String getDescription();
+    java.util.Collection<String> getLicense();
     net.fabricmc.loader.api.Version getVersion();
 }'''
 declarations['net.fabricmc.loader.api.Version'] = 'public interface Version { String getFriendlyString(); }'

@@ -114,7 +114,8 @@ mod tests {
         Program {
             descriptor: crate::descriptor::Descriptor {
                 info: crate::Info { kind, name: "probe".into(), version: "1".into() },
-                display_name: "Probe".into(), description: None, permissions: Default::default(),
+                display_name: "Probe".into(), description: None, licenses: Default::default(),
+                provides: Default::default(), permissions: Default::default(),
                 entries: vec![], commands: vec![],
             },
             classes: Default::default(), bindings: Default::default(),
@@ -174,11 +175,47 @@ mod tests {
     }
 
     #[test]
+    fn shared_actor_handles_cannot_route_fabric_messages_through_bukkit() {
+        use crate::translate::Mode;
+        for kind in [Kind::Fabric, Kind::Bukkit] {
+            for (owner, name) in [
+                ("org/bukkit/command/CommandSender", "sendMessage"),
+                ("org/bukkit/entity/Player", "sendPlainMessage"),
+                ("org/bukkit/conversations/Conversable", "sendRawMessage"),
+            ] {
+                let key = Member { owner: owner.into(), name: name.into(), desc: "(Ljava/lang/String;)V".into() };
+                let mut program = program(kind);
+                assert!(api::resolve(&key, false, Mode::Special).is_none());
+                program.bindings.insert(key.clone(), api::resolve(&key, false, Mode::Virtual).unwrap());
+                let mut state = State::default();
+                let mut run = startup(&program, &mut state);
+                run.enabling = false;
+                run.input.actor = Some(Actor { name: "Проба".into(), kind: crate::ActorKind::Player("id".into()), level: 0 });
+                run.input.command = "test".into();
+                let serial = run.state.serial;
+                let msg = [Value::text("ответ").unwrap()];
+                for bad in [Handle::Source(serial), Handle::Actor(serial + 1), Handle::Event(serial)] {
+                    assert!(api::invoke(&mut run, &key, Some(Value::Host(bad)), &msg).is_err());
+                }
+                assert!(run.output.actions.is_empty());
+                let result = api::invoke(&mut run, &key, Some(Value::Host(Handle::Actor(serial))), &msg);
+                if kind == Kind::Bukkit {
+                    assert_eq!(result, Ok(None));
+                    assert_eq!(run.output.actions, [crate::Action::Reply("ответ".into())]);
+                } else {
+                    assert!(result.is_err());
+                    assert!(run.output.actions.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn casts_accept_exact_declared_event_types_and_reject_stale_snapshots() {
         let program = program(Kind::Fabric);
         let mut state = State::default();
         let mut run = startup(&program, &mut state);
-        run.input.actor = Some(Actor { name: "Проба".into(), uuid: Some("id".into()), level: 0 });
+        run.input.actor = Some(Actor { name: "Проба".into(), kind: crate::ActorKind::Player("id".into()), level: 0 });
         run.input.block = Some(Block { pos: [1, 2, 3], material: "CHEST".into(), has_entity: true });
         let id = run.state.serial;
         let event_type = "net/fabricmc/fabric/api/event/Event";

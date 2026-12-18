@@ -53,12 +53,20 @@ ext.signatures = [
         public abstract boolean isCancelled();
         public abstract String getMessage(); public abstract void setMessage(String message); public abstract void setCancelled(boolean flag);
     }''',
-    'org.bukkit.command.CommandSender': 'public interface CommandSender { String getName(); void sendMessage(String s); boolean isOp(); boolean hasPermission(String name); }',
-    'org.bukkit.entity.Player': 'public interface Player extends org.bukkit.command.CommandSender { java.util.UUID getUniqueId(); }',
+    'org.bukkit.permissions.Permissible': 'public interface Permissible { boolean hasPermission(String name); boolean isPermissionSet(String name); }',
+    'org.bukkit.command.CommandSender': '''public interface CommandSender extends org.bukkit.permissions.Permissible {
+        String getName(); void sendMessage(String s); void sendMessage(String... messages);
+        boolean isOp();
+    }''',
+    'org.bukkit.conversations.Conversable': 'public interface Conversable {}',
+    'org.bukkit.command.BlockCommandSender': 'public interface BlockCommandSender extends CommandSender {}',
+    'org.bukkit.command.ConsoleCommandSender': 'public interface ConsoleCommandSender extends CommandSender, org.bukkit.conversations.Conversable {}',
+    'org.bukkit.entity.Player': 'public interface Player extends org.bukkit.command.CommandSender, org.bukkit.conversations.Conversable { java.util.UUID getUniqueId(); }',
     'org.bukkit.command.Command': '''public abstract class Command {
         public abstract String getName();
         public abstract String getDescription();
         public abstract String getUsage();
+        public abstract java.util.List<String> getAliases();
         public abstract String getPermission();
         public abstract boolean testPermissionSilent(CommandSender sender);
     }''',
@@ -67,6 +75,7 @@ ext.signatures = [
     'org.bukkit.command.TabExecutor': 'public interface TabExecutor extends CommandExecutor, TabCompleter {}',
     'org.bukkit.command.PluginCommand': '''public abstract class PluginCommand extends Command {
         public abstract void setExecutor(CommandExecutor e);
+        public abstract CommandExecutor getExecutor();
         public abstract void setTabCompleter(TabCompleter t);
         public abstract TabCompleter getTabCompleter();
     }''',

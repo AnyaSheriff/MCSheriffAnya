@@ -1,12 +1,13 @@
 //! Только серверные точки входа. Неизвестные обязательные зависимости и
 //! преобразования чужих классов нельзя молча пропускать.
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use yaml_rust2::parser::{Event, Parser};
 
-use crate::{Jar, MAX_DESCRIPTOR, Result, resource};
+use crate::{Jar, MAX_DESCRIPTOR, Result, Text, resource};
 use crate::permissions::{Access, Permissions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +60,8 @@ pub(crate) struct Descriptor {
     pub info: Info,
     pub display_name: String,
     pub description: Option<String>,
+    pub licenses: Arc<[Text]>,
+    pub provides: Arc<[Text]>,
     pub permissions: Permissions,
     pub entries: Vec<(String, Init)>,
     pub commands: Vec<Command>,
@@ -180,7 +183,8 @@ fn bukkit(text: &str) -> Result<Descriptor> {
         }
     }
     let description = v.get("description").and_then(Value::as_str).map(str::to_owned);
-    Ok(Descriptor { info, display_name, description, permissions, entries, commands })
+    Ok(Descriptor { info, display_name, description, licenses: Arc::default(), provides: Arc::default(),
+        permissions, entries, commands })
 }
 
 // При обычном чтении в Value последнее из одноимённых полей побеждает.
@@ -223,43 +227,146 @@ impl<'de> Visitor<'de> for Json {
     }
 }
 
-fn fabric(text: &str) -> Result<Descriptor> {
-    let mut json = serde_json::Deserializer::from_str(text);
-    let v = Json(0).deserialize(&mut json).and_then(|v| json.end().map(|()| v))
-        .map_err(|e| format!("fabric.mod.json ({e})"))?;
-    if v["schemaVersion"].as_u64() != Some(1) { return Err("ожидается schemaVersion 1".into()); }
-    // Схема 1 https://wiki.fabricmc.net/documentation:fabric_mod_json_spec
-    // Имя мода проверяем без преобразования регистра, отдельно от команд Bukkit.
-    let name = scalar(&v, "id")?;
+// https://wiki.fabricmc.net/documentation:fabric_mod_json_spec
+// Сохраняем строки целиком, в порядке объявления. Отсутствие поля не
+// даёт права подставлять лицензию самого сервера.
+fn licenses(field: Option<&Value>) -> Result<Arc<[Text]>> {
+    let entries = match field {
+        None => return Ok(Arc::default()),
+        Some(s @ Value::String(_)) => std::slice::from_ref(s),
+        Some(Value::Array(items)) if items.len() <= crate::api::collections::LIMIT => items.as_slice(),
+        _ => return Err(format!("поле license должно содержать строку или до {} строк", crate::api::collections::LIMIT)),
+    };
+    entries.iter().map(|item| {
+        item.as_str().filter(|s| s.len() <= crate::runtime::MAX_STRING)
+            .map(Text::from).ok_or_else(|| "некорректная строка в поле license".to_string())
+    }).collect()
+}
+
+// https://wiki.fabricmc.net/documentation:fabric_mod_json_spec
+// Для id и provides действуют одни правила. Регистр не меняем.
+fn validate_fabric_id(name: &str) -> Result<()> {
     if !(2..=64).contains(&name.len()) || !name.as_bytes()[0].is_ascii_lowercase()
         || !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-')) {
         return Err("id мода Fabric должен начинаться с a-z и содержать 2–64 символа a-z, 0-9, _ или -".into());
     }
-    let info = Info { name, version: scalar(&v, "version")?, kind: Kind::Fabric };
-    // Псевдонимы требуют отдельной проверки конфликтов и поиска по каждому id.
-    if let Some(aliases) = v.get("provides")
-        && !matches!(aliases, Value::Array(names) if names.is_empty()) {
-        return Err("псевдонимы Fabric в поле provides пока не поддерживаются".into());
+    if matches!(name, "minecraft" | "java" | "fabricloader") {
+        return Err(format!("зарезервированный id Fabric ({name})"));
     }
+    Ok(())
+}
+
+// https://wiki.fabricmc.net/documentation:fabric_mod_json
+// Псевдонимы не дают моду права выдавать себя за API, которое поддерживает ядро.
+fn provides(field: Option<&Value>, primary: &str) -> Result<Arc<[Text]>> {
+    let Some(field) = field else { return Ok(Arc::default()); };
+    let limit = crate::api::collections::LIMIT;
+    let names = field.as_array().filter(|a| a.len() <= limit)
+        .ok_or_else(|| format!("поле provides должно содержать список до {limit} id"))?;
+    let mut ids = BTreeSet::new();
+    names.iter().map(|value| {
+        let name = value.as_str().ok_or("поле provides должно содержать только строки")?;
+        validate_fabric_id(name).map_err(|e| format!("provides — {e}"))?;
+        if crate::version::fabric_api_module(name) { return Err(format!("зарезервированный id в provides ({name})")); }
+        if name == primary || !ids.insert(name) { return Err(format!("повтор id в provides ({name})")); }
+        Ok(Text::from(name))
+    }).collect()
+}
+
+// https://wiki.fabricmc.net/documentation:fabric_mod_json_spec — NestedJarEntry.
+// Только явные относительные пути. Никакого поиска на диске или по суффиксу.
+fn libraries(field: Option<&Value>) -> Result<Vec<String>> {
+    let Some(field) = field else { return Ok(Vec::new()) };
+    let entries = field.as_array().ok_or("поле jars должно быть массивом")?;
+    if entries.len() > 16 { return Err("в поле jars больше 16 библиотек".into()); }
+    let mut paths = Vec::new();
+    for item in entries {
+        let entry = item.as_object().filter(|o| o.len() == 1)
+            .ok_or("ожидается объект jars с единственным полем file")?;
+        let name = entry.get("file").and_then(Value::as_str)
+            .ok_or("ожидается строка в jars[].file")?;
+        if name.len() > 256 || !name.ends_with(".jar") || name.rsplit('/').next() == Some(".jar")
+            || !name.split('/').all(|part| !matches!(part, "" | "." | "..")
+                && part.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'+'))) {
+            return Err("недопустимый относительный путь в jars[].file".into());
+        }
+        if paths.iter().any(|path| path == name) {
+            return Err(format!("повтор пути в jars ({name})"));
+        }
+        paths.push(name.to_owned());
+    }
+    Ok(paths)
+}
+
+// Fabric, схема 1. Строка или объект без environment относятся и к серверу.
+// Только явно клиентские настройки не нужны на выделенном сервере.
+// https://docs.fabricmc.net/1.21.11/develop/getting-started/project-structure
+fn check_mixins(field: Option<&Value>) -> Result<()> {
+    let Some(value) = field else { return Ok(()) };
+    let entries = value.as_array().ok_or("в fabric.mod.json поле mixins должно быть списком")?;
+    for (i, entry) in entries.iter().enumerate() {
+        let (config, environment) = match entry {
+            Value::String(path) => (path.as_str(), None),
+            Value::Object(fields) => {
+                if fields.keys().any(|key| !matches!(key.as_str(), "config" | "environment")) {
+                    return Err(format!("у mixins[{i}] допустимы только поля config и environment"));
+                }
+                let path = fields.get("config").and_then(Value::as_str)
+                    .ok_or_else(|| format!("в mixins[{i}].config требуется имя файла"))?;
+                (path, fields.get("environment"))
+            }
+            _ => return Err(format!("в mixins[{i}] требуется имя файла или объект с полем config")),
+        };
+        // Пути внутри мода задаются от его корня. Сам файл не открываем.
+        if config.contains(['\\', ':']) || config.chars().any(char::is_control)
+            || config.split('/').any(|s| matches!(s, "" | "." | "..") || s.trim() != s) {
+            return Err(format!("в mixins[{i}].config нужен относительный путь к файлу внутри мода"));
+        }
+        match environment {
+            Some(Value::String(s)) if s == "client" => (),
+            None => return Err(format!("mixins[{i}] без environment требует Mixin на сервере, это пока не поддерживается")),
+            Some(Value::String(s)) if matches!(s.as_str(), "*" | "server") =>
+                return Err(format!("mixins[{i}] требует Mixin на сервере, это пока не поддерживается")),
+            _ => return Err(format!("в mixins[{i}].environment ожидается строка client, server или *")),
+        }
+    }
+    Ok(())
+}
+
+fn fabric(text: &str) -> Result<(Descriptor, Vec<String>)> {
+    let mut json = serde_json::Deserializer::from_str(text);
+    let v = Json(0).deserialize(&mut json).and_then(|v| json.end().map(|()| v))
+        .map_err(|e| format!("fabric.mod.json ({e})"))?;
+    if v["schemaVersion"].as_u64() != Some(1) { return Err("ожидается schemaVersion 1".into()); }
+    let name = scalar(&v, "id")?;
+    validate_fabric_id(&name)?;
+    let provides = provides(v.get("provides"), &name)?;
+    let info = Info { name, version: scalar(&v, "version")?, kind: Kind::Fabric };
     match v.get("environment") {
         None => (),
         Some(e) if matches!(e.as_str(), Some("*" | "server")) => (),
-        _ => return Err("клиентский или неизвестный environment".into()),
+        Some(Value::String(e)) if e == "client" =>
+            return Err("клиентский мод Fabric (environment=client) не загружается на выделенном сервере".into()),
+        _ => return Err("неподдерживаемое поле environment мода Fabric".into()),
     }
-    for key in ["mixins","accessWidener","jars","languageAdapters","breaks"] {
-        if present(&v[key]) { return Err(format!("Fabric требует {key}, эта возможность не поддерживается")); }
+    let libraries = libraries(v.get("jars"))?;
+    check_mixins(v.get("mixins"))?;
+    // У accessWidener нет допустимой пустой формы. Для словарей разрешаем
+    // только отсутствие поля или пустой объект, без подмены на null и [].
+    if v.get("accessWidener").is_some() {
+        return Err("Fabric требует accessWidener, эта возможность не поддерживается".into());
+    }
+    for key in ["languageAdapters","breaks"] {
+        if let Some(field) = v.get(key) {
+            let map = field.as_object().ok_or_else(|| format!("поле {key} должно быть словарём"))?;
+            if !map.is_empty() { return Err(format!("Fabric требует {key}, эта возможность не поддерживается")); }
+        }
     }
     if let Some(requires) = v.get("depends") {
         for (name, value) in requires.as_object().ok_or("неверное поле depends")? {
-            let versions = strings(value)?;
-            let ok = match name.as_str() {
-                "minecraft" => versions.iter().any(|s| matches!(*s, "*" | "1.21.11" | "=1.21.11" | "~1.21.11" | "26.3" | "=26.3" | "~26.3")),
-                "java" => versions.iter().any(|s| matches!(*s, "*" | ">=17" | ">=21" | ">=25")),
-                "fabricloader" | "fabric-api" | "fabric-api-base" | "fabric-lifecycle-events-v1" | "fabric-entity-events-v1" |
-                "fabric-networking-api-v1" | "fabric-command-api-v2" | "fabric-events-interaction-v0" => versions.contains(&"*"),
-                _ => false,
-            };
-            if !ok { return Err(format!("неподдерживаемая зависимость Fabric {name} {value}")); }
+            if !crate::version::supports(name, value) {
+                return Err(format!("неподдерживаемая зависимость Fabric {name} {value}"));
+            }
         }
     }
     let table = v["entrypoints"].as_object().ok_or("отсутствуют точки входа Fabric")?;
@@ -286,11 +393,11 @@ fn fabric(text: &str) -> Result<Descriptor> {
         Some(_) => return Err("некорректное описание мода".into()),
         None => None,
     };
-    Ok(Descriptor { display_name, info, description,
-        permissions: Permissions::default(), entries, commands: vec![] })
+    Ok((Descriptor { display_name, info, description, licenses: licenses(v.get("license"))?, provides,
+        permissions: Permissions::default(), entries, commands: vec![] }, libraries))
 }
 
-pub(crate) fn read(jar: &mut Jar<'_>, kind: Kind) -> Result<Descriptor> {
+pub(crate) fn read(jar: &mut Jar<'_>, kind: Kind) -> Result<(Descriptor, Vec<String>)> {
     let b = jar.index_for_name("plugin.yml").is_some();
     let f = jar.index_for_name("fabric.mod.json").is_some();
     let name = match (kind, b, f) {
@@ -305,7 +412,7 @@ pub(crate) fn read(jar: &mut Jar<'_>, kind: Kind) -> Result<Descriptor> {
     let bytes = resource(jar, name, MAX_DESCRIPTOR)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| format!("{name} должен быть в UTF-8"))?;
     let text = text.trim_start_matches('\u{feff}');
-    match kind { Kind::Bukkit => bukkit(text), Kind::Fabric => fabric(text) }
+    match kind { Kind::Bukkit => Ok((bukkit(text)?, Vec::new())), Kind::Fabric => fabric(text) }
 }
 
 #[cfg(test)]
@@ -318,9 +425,83 @@ mod tests {
     }
 
     #[test]
+    fn client_mixins_leave_server_entrypoints_and_other_requirements_intact() {
+        let mut v = manifest("sample");
+        v["mixins"] = json!([]);
+        assert!(fabric(&v.to_string()).is_ok());
+        v["mixins"] = json!([
+            {"config": "sample.client.json", "environment": "client"},
+            {"config": "ui/screens.json", "environment": "client"}
+        ]);
+        for root in [None, Some("*"), Some("server")] {
+            if let Some(environment) = root { v["environment"] = json!(environment); }
+            let (d, _) = fabric(&v.to_string()).unwrap();
+            assert!(matches!(d.entries.as_slice(), [(name, Init::Main)] if name == "probe/Main"));
+        }
+        for (key, required) in [
+            ("accessWidener", json!("sample.accesswidener")),
+            ("accessWidener", Value::Null),
+            ("accessWidener", json!({})),
+            ("accessWidener", json!([])),
+            ("languageAdapters", json!({"other": "probe.Adapter"})),
+            ("languageAdapters", json!([])),
+            ("breaks", json!({"other": "*"})),
+            ("breaks", Value::Null),
+            ("jars", json!([{"file": "lib/../other.jar"}])),
+        ] {
+            let mut required_mod = v.clone();
+            required_mod[key] = required;
+            assert!(matches!(fabric(&required_mod.to_string()), Err(e) if e.contains(key)));
+        }
+        v["languageAdapters"] = json!({});
+        v["breaks"] = json!({});
+        assert!(fabric(&v.to_string()).is_ok());
+        v["environment"] = json!("client");
+        assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("environment=client")));
+        v["environment"] = json!("*");
+        v["entrypoints"] = json!({"client": ["probe.Screen"]});
+        assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("серверной точки входа")));
+    }
+
+    #[test]
+    fn every_mixin_must_be_explicitly_client_only() {
+        let mut v = manifest("sample");
+        for server in [
+            json!("sample.client.json"), json!({"config": "sample.json"}),
+            json!({"config": "sample.json", "environment": "server"}),
+            json!({"config": "sample.json", "environment": "*"}),
+        ] {
+            v["mixins"] = json!([{"config": "ui.json", "environment": "client"}, server]);
+            let error = fabric(&v.to_string()).err().unwrap();
+            assert!(error.contains("mixins[1]") && error.contains("на сервере"), "{error}");
+        }
+        for invalid in [Value::Null, json!({}), json!("mixins.json"), json!(false)] {
+            v["mixins"] = invalid;
+            assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("mixins")));
+        }
+        for invalid in [Value::Null, json!([]), json!({"environment": "client"}),
+            json!({"config": 1, "environment": "client"}),
+            json!({"config": "ui.json", "environment": "client", "side": "server"})] {
+            v["mixins"] = json!([invalid]);
+            assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("mixins[0]")));
+        }
+        for scope in [Value::Null, json!(false), json!(""), json!("Client"), json!("both"), json!(["client", "server"])] {
+            v["mixins"] = json!([{"config": "ui.json", "environment": scope}]);
+            assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("mixins[0].environment")));
+        }
+        for path in ["", " ", "/root", "../file", "dir/./file", "dir//file", "dir/", "C:/file", "a\\b", "a\0b"] {
+            v["mixins"] = json!([{"config": path, "environment": "client"}]);
+            assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("mixins[0].config")));
+        }
+        let repeated = r#"{"schemaVersion":1,"id":"sample","version":"1","entrypoints":{"main":["probe.Main"]},
+            "mixins":[{"config":"ui.json","environment":"server","\u0065nvironment":"client"}]}"#;
+        assert!(matches!(fabric(repeated), Err(e) if e.contains("повтор ключа")));
+    }
+
+    #[test]
     fn fabric_ids_follow_schema_one_without_bukkit_case_folding() {
         for name in ["a0", "valid-mod_2", &"z".repeat(64)] {
-            assert_eq!(fabric(&manifest(name).to_string()).unwrap().info.name, name);
+            assert_eq!(fabric(&manifest(name).to_string()).unwrap().0.info.name, name);
         }
         for name in ["", "a", "9a", "_a", "-a", "Ab", "aB", "a.b", "a b", "aб", &"z".repeat(65)] {
             assert!(fabric(&manifest(name).to_string()).is_err(), "{name:?}");
@@ -329,13 +510,121 @@ mod tests {
     }
 
     #[test]
-    fn fabric_aliases_cannot_be_silently_ignored() {
+    fn fabric_aliases_follow_id_rules_and_preserve_order() {
         let mut v = manifest("sample");
+        assert!(fabric(&v.to_string()).unwrap().0.provides.is_empty());
         v["provides"] = json!([]);
-        assert!(fabric(&v.to_string()).is_ok());
-        for aliases in [json!(["other"]), json!("other"), json!({}), Value::Null] {
+        assert!(fabric(&v.to_string()).unwrap().0.provides.is_empty());
+        let longest = "a".repeat(64);
+        v["provides"] = json!(["z2", "other-mod_3", longest.as_str()]);
+        let (d, _) = fabric(&v.to_string()).unwrap();
+        assert_eq!(d.provides.iter().map(|s| s.as_ref()).collect::<Vec<_>>(), ["z2", "other-mod_3", longest.as_str()]);
+        let limit = crate::api::collections::LIMIT;
+        let aliases: Vec<_> = (0..=limit).map(|i| format!("peer{i}")).collect();
+        v["provides"] = json!(&aliases[..limit]);
+        assert_eq!(fabric(&v.to_string()).unwrap().0.provides.len(), limit);
+        for aliases in [json!(aliases), json!("other"), json!({}), Value::Null, json!([null]), json!(["ok", 1]),
+                        json!([["nested"]]), json!(["sample"]), json!(["ok", "ok"]), json!([""]), json!(["a"]),
+                        json!(["9mod"]), json!(["Bad"]), json!(["two.words"]), json!(["a".repeat(65)])] {
             v["provides"] = aliases;
             assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("provides")));
+        }
+    }
+
+    #[test]
+    fn fabric_provides_cannot_impersonate_builtins_or_supported_dependencies() {
+        for name in ["minecraft", "java", "fabricloader", "fabric-api", "fabric-api-base", "fabric-lifecycle-events-v1",
+                     "fabric-entity-events-v1", "fabric-networking-api-v1", "fabric-command-api-v2", "fabric-events-interaction-v0"] {
+            let mut v = manifest("sample");
+            v["provides"] = json!([name]);
+            assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("provides")), "{name}");
+            let primary = fabric(&manifest(name).to_string());
+            assert_eq!(primary.is_err(), matches!(name, "minecraft" | "java" | "fabricloader"), "{name}");
+        }
+    }
+
+    #[test]
+    fn fabric_licenses_preserve_strings_and_reject_malformed_or_oversized_values() {
+        let mut v = manifest("sample");
+        assert!(fabric(&v.to_string()).unwrap().0.licenses.is_empty());
+        for (field, expected) in [
+            (json!([]), vec![]),
+            (json!("MIT OR Apache-2.0"), vec!["MIT OR Apache-2.0"]),
+            (json!(["MIT", "Условия автора", "MIT"]), vec!["MIT", "Условия автора", "MIT"]),
+        ] {
+            v["license"] = field;
+            let (d, _) = fabric(&v.to_string()).unwrap();
+            assert_eq!(d.licenses.iter().map(|s| s.as_ref()).collect::<Vec<_>>(), expected);
+        }
+        let limit = crate::api::collections::LIMIT;
+        v["license"] = json!(vec!["MIT"; limit]);
+        assert_eq!(fabric(&v.to_string()).unwrap().0.licenses.len(), limit);
+        v["license"] = json!("x".repeat(crate::runtime::MAX_STRING));
+        assert!(fabric(&v.to_string()).is_ok());
+        for bad in [Value::Null, json!(false), json!({}), json!(["MIT", 1]), json!([["MIT"]]),
+                    json!(vec!["MIT"; limit + 1]), json!("x".repeat(crate::runtime::MAX_STRING + 1))] {
+            v["license"] = bad;
+            assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("license")));
+        }
+    }
+
+    #[test]
+    fn fabric_library_paths_are_explicit_relative_unique_and_bounded() {
+        let mut v = manifest("sample");
+        v["jars"] = json!([]);
+        assert!(fabric(&v.to_string()).unwrap().1.is_empty());
+        v["jars"] = json!([{"file":"META-INF/jars/fine-1.0+build.jar"}, {"file":"local.jar"}]);
+        assert_eq!(fabric(&v.to_string()).unwrap().1, ["META-INF/jars/fine-1.0+build.jar", "local.jar"]);
+        for path in ["", ".jar", "lib/.jar", "lib.jar/", "bad.zip", "/abs.jar", "./lib.jar", "../lib.jar",
+                     "a/../lib.jar", "a//lib.jar", "a\\lib.jar", "C:/lib.jar", "https://a/b.jar", "a\0b.jar",
+                     "lib/%2e%2e/lib.jar", &format!("{}.jar", "a".repeat(253))] {
+            v["jars"] = json!([{"file":path}]);
+            assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("jars")), "{path:?}");
+        }
+        for jars in [json!([{"file":"one.jar"}, {"file":"one.jar"}]), json!([{"file":"ok.jar","other":1}]),
+                    json!([{"file":false}]), json!([{}]), json!(["lib.jar"]), json!({}), json!("child.jar"), Value::Null] {
+            v["jars"] = jars;
+            assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("jars")));
+        }
+        v["jars"] = Value::Array((0..17).map(|i| json!({"file":format!("{i}.jar")})).collect());
+        assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("16")));
+    }
+
+    #[test]
+    fn fabric_checks_hard_dependencies_separately_from_optional_metadata() {
+        let mut v = manifest("sample");
+        v["depends"] = json!({
+            "minecraft": ["~1.20", ">=1.21.11 <1.22"],
+            "java": ">=21 <26",
+            "fabricloader": "^0.16.0 >=0.18.4",
+            "fabric-api": "*"
+        });
+        v["recommends"] = json!({"optional": "1.0"});
+        v["suggests"] = json!({"extra": "*"});
+        let (d, _) = fabric(&v.to_string()).unwrap();
+        assert_eq!(d.info.name, "sample");
+        assert_eq!(d.info.version, "1");
+        assert!(matches!(d.entries.as_slice(), [(name, Init::Main)] if name == "probe/Main"));
+        v["breaks"] = json!({"optional": "*"});
+        assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("breaks")));
+    }
+
+    #[test]
+    fn fabric_rejects_each_unmet_or_malformed_hard_dependency() {
+        let mut v = manifest("sample");
+        for (name, value) in [
+            ("fabricloader", json!(">=0.18.5")),
+            ("minecraft", json!(">1.21.11 <26.3")),
+            ("java", json!(["25", ">=26-preview..1"])),
+            ("fabric-api", json!(["*", 1])),
+            ("unknown", json!("*")),
+        ] {
+            v["depends"] = json!({"fabric-api-base": "*", (name): value});
+            assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains(name)));
+        }
+        for bad in [json!([]), json!(null), json!("java")] {
+            v["depends"] = bad;
+            assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("depends")));
         }
     }
 

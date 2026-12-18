@@ -2,15 +2,18 @@
 #![forbid(unsafe_code)]
 
 mod descriptor;
+mod version;
+mod loader;
 mod permissions;
 mod class;
+mod arrays;
 mod translate;
 mod runtime;
 mod execute;
 mod api;
 #[cfg(test)]
 mod contracts;
-pub use runtime::{Actor, Action, Block, Output, Plugin, TickPart, check};
+pub use runtime::{Actor, ActorKind, Action, Block, Output, Plugin, TickPart, check};
 pub use runtime::bukkit::{BukkitEvent, Dispatch};
 pub use runtime::startup::{FabricPhase, FabricStartup};
 pub use class::Priority;
@@ -24,7 +27,7 @@ type Result<T> = std::result::Result<T, String>;
 type Text = std::sync::Arc<str>;
 type Jar<'a> = ZipArchive<Cursor<&'a [u8]>>;
 
-/// Ограничения относятся к одному файлу. На диск из JAR ничего не пишется.
+/// Размер внешнего файла. Записи и классы считаем вместе с библиотеками.
 pub const MAX_JAR: usize = 16 * 1024 * 1024;
 const MAX_DESCRIPTOR: usize = 32 * 1024;
 const MAX_CLASSES: usize = 128;
@@ -52,11 +55,12 @@ fn directory_count(bytes: &[u8]) -> Result<usize> {
     Ok(count)
 }
 
-fn archive(bytes: &[u8]) -> Result<Jar<'_>> {
+fn archive(bytes: &[u8], entries_left: usize) -> Result<Jar<'_>> {
     if bytes.len() > MAX_JAR {
         return Err("JAR больше 16 МиБ".into());
     }
     let count = directory_count(bytes)?;
+    if count > entries_left { return Err("слишком много записей в JAR вместе с библиотеками".into()); }
     let jar = ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("не читается JAR ({e})"))?;
     // Индекс zip адресует файлы по имени. Если две записи заняли одно
     // имя, разные загрузчики могли бы увидеть разные версии описания.
@@ -80,7 +84,8 @@ fn resource(jar: &mut Jar<'_>, name: &str, max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Для списка на диске и поиска по имени достаточно описания расширения.
+/// Для списка на диске проверяем описание и объявленные библиотеки без перевода кода.
 pub fn inspect(kind: Kind, bytes: &[u8]) -> Result<Info> {
-    Ok(descriptor::read(&mut archive(bytes)?, kind)?.info)
+    let (descriptor, _) = loader::read(kind, bytes, loader::Mode::Metadata)?;
+    Ok(descriptor.info)
 }

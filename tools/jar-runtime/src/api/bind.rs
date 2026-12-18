@@ -12,6 +12,7 @@ const COMMAND: &str = "org/bukkit/command/Command";
 const PLUGIN_COMMAND: &str = "org/bukkit/command/PluginCommand";
 const ACCOUNT: &str = "org/bukkit/command/CommandSender";
 const CONSOLE: &str = "org/bukkit/command/ConsoleCommandSender";
+const BLOCK_SENDER: &str = "org/bukkit/command/BlockCommandSender";
 const PLAYER: &str = "org/bukkit/entity/Player";
 const FABRIC_EVENT: &str = "Lnet/fabricmc/fabric/api/event/Event;";
 
@@ -30,11 +31,12 @@ pub(crate) fn constant(k: &Member) -> Option<Handle> {
 
 #[derive(Clone,Copy,Debug)]
 pub(crate) enum Builtin {
-    Constructor, Require, Text, StringOp, Boxing, Collection, Buffer, Print, Logger, Log,
+    Arrays(super::arrays::Method),
+    Constructor, Require, Text, StringOp, Boxing, Math, Collection, Buffer, Print, Logger, Log,
     PluginName, Server, Manager, Scheduler, Events, GetCommand, CommandName,
     Description, DescriptionField, Enabled, CommandField, CommandAllowed, PluginOwner, PlayerServer,
     TaskInfo, TaskQueue, CancelTaskId, CancelTasks, TabCompleter, FabricInfo,
-    Executor, Name, Op, UserId, Send, EventPlayer, Broadcast, Later, CancelTask,
+    Executor, CommandAliases, Name, Op, UserId, SendMessage, EventPlayer, Broadcast, Later, CancelTask,
     EventBlock, Coordinate(usize), Material, MaterialName,
     ChatMessage, ChatSet, Cancel, Cancelled, Loader, Environment, Development,
     Listen, CommandLiteral, Execute, Dispatch, Source, Player, GameText, SendText,
@@ -43,8 +45,10 @@ pub(crate) enum Builtin {
 
 pub(crate) fn resolve(key: &Member, subclass: bool, mode: Mode) -> Option<Builtin> {
     use Builtin::*;
+    if !subclass && let Some(op) = super::arrays::resolve(key, mode) { return Some(Arrays(op)); }
     if !subclass && super::strings::resolve(key, mode) { return Some(StringOp); }
     if !subclass && super::boxing::resolve(key, mode) { return Some(Boxing); }
+    if !subclass && super::math::resolve(key, mode) { return Some(Math); }
     if !subclass && super::fabric_metadata::resolve(key, mode) { return Some(FabricInfo); }
     if !subclass && super::collections::resolve(key, mode) { return Some(Collection); }
     let (owner,n,d) = (key.owner.as_ref(),key.name.as_ref(),key.desc.as_ref());
@@ -80,7 +84,7 @@ pub(crate) fn resolve(key: &Member, subclass: bool, mode: Mode) -> Option<Builti
         (JAVA_PLUGIN|"org/bukkit/plugin/Plugin","isEnabled","()Z") => Enabled,
         (DESCRIPTION,"getName"|"getFullName"|"getMain"|"getVersion"|"getDescription","()Ljava/lang/String;") => DescriptionField,
         (JAVA_PLUGIN|"org/bukkit/plugin/Plugin"|"org/bukkit/Bukkit","getServer","()Lorg/bukkit/Server;") => Server,
-        (ACCOUNT|CONSOLE|PLAYER|"org/bukkit/entity/Entity","getServer","()Lorg/bukkit/Server;") => PlayerServer,
+        (ACCOUNT|CONSOLE|BLOCK_SENDER|PLAYER|"org/bukkit/entity/Entity","getServer","()Lorg/bukkit/Server;") => PlayerServer,
         ("org/bukkit/Server"|"org/bukkit/Bukkit","getPluginManager","()Lorg/bukkit/plugin/PluginManager;") => Manager,
         ("org/bukkit/Server"|"org/bukkit/Bukkit","getScheduler","()Lorg/bukkit/scheduler/BukkitScheduler;") => Scheduler,
         ("org/bukkit/plugin/PluginManager","registerEvents","(Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V") => Events,
@@ -90,21 +94,25 @@ pub(crate) fn resolve(key: &Member, subclass: bool, mode: Mode) -> Option<Builti
         (COMMAND|PLUGIN_COMMAND,"testPermissionSilent","(Lorg/bukkit/command/CommandSender;)Z") => CommandAllowed,
         (PLUGIN_COMMAND,"getPlugin","()Lorg/bukkit/plugin/Plugin;") |
         ("org/bukkit/scheduler/BukkitTask","getOwner","()Lorg/bukkit/plugin/Plugin;") => PluginOwner,
-        (PLUGIN_COMMAND,"setExecutor","(Lorg/bukkit/command/CommandExecutor;)V") => Executor,
+        (COMMAND|PLUGIN_COMMAND,"getAliases","()Ljava/util/List;") if mode == Mode::Virtual => CommandAliases,
+        (PLUGIN_COMMAND,"getExecutor","()Lorg/bukkit/command/CommandExecutor;") |
+        (PLUGIN_COMMAND,"setExecutor","(Lorg/bukkit/command/CommandExecutor;)V") if mode == Mode::Virtual => Executor,
         (PLUGIN_COMMAND,"setTabCompleter","(Lorg/bukkit/command/TabCompleter;)V") |
         (PLUGIN_COMMAND,"getTabCompleter","()Lorg/bukkit/command/TabCompleter;") => TabCompleter,
-        (ACCOUNT|CONSOLE|PLAYER|"org/bukkit/OfflinePlayer","getName","()Ljava/lang/String;") |
+        (ACCOUNT|CONSOLE|BLOCK_SENDER|PLAYER|"org/bukkit/OfflinePlayer","getName","()Ljava/lang/String;") |
         ("ru/mcsa/modapi/Player","name","()Ljava/lang/String;") |
         ("ru/mcsa/modapi/ChatEvent","playerName","()Ljava/lang/String;") |
         ("ru/mcsa/modapi/CommandEvent","senderName","()Ljava/lang/String;") |
         ("net/minecraft/server/command/ServerCommandSource","getName","()Ljava/lang/String;") |
         ("net/minecraft/commands/CommandSourceStack","getTextName","()Ljava/lang/String;") => Name,
-        (ACCOUNT|CONSOLE|PLAYER|"org/bukkit/permissions/ServerOperator","isOp","()Z") |
-        (ACCOUNT|CONSOLE|PLAYER|"org/bukkit/permissions/Permissible","hasPermission","(Ljava/lang/String;)Z") => Op,
+        (ACCOUNT|CONSOLE|BLOCK_SENDER|PLAYER|"org/bukkit/permissions/ServerOperator","isOp","()Z") |
+        (ACCOUNT|CONSOLE|BLOCK_SENDER|PLAYER|"org/bukkit/permissions/Permissible",
+            "hasPermission"|"isPermissionSet","(Ljava/lang/String;)Z") if mode == Mode::Virtual => Op,
         (PLAYER|CONSOLE|"org/bukkit/conversations/Conversable","sendRawMessage","(Ljava/lang/String;)V") |
-        (PLAYER|ACCOUNT|CONSOLE,"sendPlainMessage","(Ljava/lang/String;)V") => Send,
+        (PLAYER|ACCOUNT|CONSOLE|BLOCK_SENDER,"sendPlainMessage","(Ljava/lang/String;)V") |
+        (ACCOUNT|CONSOLE|BLOCK_SENDER|PLAYER,"sendMessage","(Ljava/lang/String;)V"|"([Ljava/lang/String;)V")
+            if mode == Mode::Virtual => SendMessage,
         ("org/bukkit/entity/Player","getUniqueId","()Ljava/util/UUID;") => UserId,
-        ("org/bukkit/command/CommandSender"|"org/bukkit/entity/Player","sendMessage","(Ljava/lang/String;)V") => Send,
         ("org/bukkit/event/player/PlayerEvent"|"org/bukkit/event/player/PlayerJoinEvent"|
             "org/bukkit/event/player/PlayerQuitEvent"|"org/bukkit/event/player/AsyncPlayerChatEvent"|BUKKIT_BREAK,"getPlayer","()Lorg/bukkit/entity/Player;") => EventPlayer,
         (BUKKIT_BREAK|"org/bukkit/event/block/BlockEvent","getBlock","()Lorg/bukkit/block/Block;") => EventBlock,
@@ -169,6 +177,37 @@ pub(crate) fn resolve(key: &Member, subclass: bool, mode: Mode) -> Option<Builti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bukkit_sender_overloads_and_command_accessors_require_exact_virtual_calls() {
+        for (owner, name, desc) in [
+            (ACCOUNT, "sendMessage", "([Ljava/lang/String;)V"),
+            (BLOCK_SENDER, "sendMessage", "(Ljava/lang/String;)V"),
+            (BLOCK_SENDER, "sendMessage", "([Ljava/lang/String;)V"),
+            (CONSOLE, "sendMessage", "(Ljava/lang/String;)V"),
+            (CONSOLE, "sendMessage", "([Ljava/lang/String;)V"),
+            (PLAYER, "sendMessage", "([Ljava/lang/String;)V"),
+            (COMMAND, "getAliases", "()Ljava/util/List;"),
+            (PLUGIN_COMMAND, "getAliases", "()Ljava/util/List;"),
+            (PLUGIN_COMMAND, "getExecutor", "()Lorg/bukkit/command/CommandExecutor;"),
+            (PLUGIN_COMMAND, "setExecutor", "(Lorg/bukkit/command/CommandExecutor;)V"),
+        ] {
+            let key = Member { owner: owner.into(), name: name.into(), desc: desc.into() };
+            assert!(resolve(&key, false, Mode::Virtual).is_some(), "{key}");
+            assert!(resolve(&key, false, Mode::Special).is_none(), "{key}");
+            assert!(resolve(&key, false, Mode::Static).is_none(), "{key}");
+        }
+        for (owner, name, desc) in [
+            (ACCOUNT, "sendMessage", "([Ljava/lang/Object;)V"),
+            (PLAYER, "sendMessage", "(Ljava/lang/String;Ljava/lang/String;)V"),
+            (COMMAND, "getAliases", "()[Ljava/lang/String;"),
+            (COMMAND, "getExecutor", "()Lorg/bukkit/command/CommandExecutor;"),
+            (PLUGIN_COMMAND, "getExecutor", "()Lorg/bukkit/command/TabExecutor;"),
+        ] {
+            let key = Member { owner: owner.into(), name: name.into(), desc: desc.into() };
+            assert!(resolve(&key, false, Mode::Virtual).is_none(), "{key}");
+        }
+    }
 
     #[test]
     fn abstract_fabric_calls_require_virtual_dispatch() {

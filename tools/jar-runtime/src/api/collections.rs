@@ -4,7 +4,6 @@ use crate::Result;
 use crate::class::Member;
 use crate::runtime::{Handle, MAX_DEPTH, MAX_STRING, Object, Run, State, Value};
 use crate::translate::Mode;
-use super::fabric_metadata::View;
 
 const COLLECTION: &str = "java/util/Collection";
 const ITERABLE: &str = "java/lang/Iterable";
@@ -16,7 +15,7 @@ const SET: &str = "java/util/Set";
 const HASH_SET: &str = "java/util/HashSet";
 const MAP: &str = "java/util/Map";
 const HASH_MAP: &str = "java/util/HashMap";
-const LIMIT: usize = 256;
+pub(crate) const LIMIT: usize = 256;
 const INDEX: &str = "индекс за границами списка";
 const INVALID: &str = "недопустимый вызов метода коллекции";
 
@@ -174,7 +173,7 @@ pub(super) fn iterate(run: &mut Run<'_>, k: &Member, this: &Value, args: &[Value
     run.charge(1)?;
     if k.name.as_ref() == "iterator" {
         let revision = match this {
-            Value::Host(Handle::FabricInfo(view @ View::All(_))) if view.instance(&k.owner) => 0,
+            Value::Host(Handle::FabricInfo(view)) if view.instance(&k.owner) => 0,
             Value::Ref(_) => {
                 let Object::Collection(c) = run.state.get(this)? else { return Err(INVALID.into()) };
                 if !c.initialized || !c.instance(&k.owner) || c.revision == u64::MAX {
@@ -191,9 +190,9 @@ pub(super) fn iterate(run: &mut Run<'_>, k: &Member, this: &Value, args: &[Value
     let Object::Iterator { source, revision, index } = run.state.get(this)? else { return Err(INVALID.into()) };
     let check = k.name.as_ref() == "hasNext";
     let item = match source {
-        Value::Host(Handle::FabricInfo(View::All(all))) => {
-            if check { return Ok(flag(*index < all.len())); }
-            all.get(*index).map(|m| Value::Host(Handle::FabricInfo(View::Container(m.clone()))))
+        Value::Host(Handle::FabricInfo(view)) => {
+            if check { return Ok(flag(*index < view.collection_len()?)); }
+            view.element(*index)
         }
         _ => {
             let Object::Collection(c) = run.state.get(source)? else { return Err(INVALID.into()) };
@@ -208,6 +207,13 @@ pub(super) fn iterate(run: &mut Run<'_>, k: &Member, this: &Value, args: &[Value
 }
 
 impl Collection {
+    /// Снимок строк API без промежуточного массива в куче плагина.
+    pub(super) fn string_list<'a>(items: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let data = items.take(LIMIT + 1).map(Value::text).collect::<Result<Vec<_>>>()?;
+        if data.len() > LIMIT { return Err(format!("в списке больше {LIMIT} элементов")); }
+        Ok(Self { kind: Kind::ReadOnly { non_null: true }, initialized: true, revision: 0, data })
+    }
+
     pub(crate) fn new(owner: &str) -> Option<Self> {
         let kind = match owner {
             ARRAY_LIST => Kind::List,
@@ -512,7 +518,8 @@ mod tests {
         let program = crate::runtime::Program {
             descriptor: crate::descriptor::Descriptor {
                 info: crate::Info { name: "probe".into(), version: "1".into(), kind: crate::Kind::Bukkit },
-                display_name: "Probe".into(), description: None, permissions: Default::default(),
+                display_name: "Probe".into(), description: None, licenses: Default::default(),
+                provides: Default::default(), permissions: Default::default(),
                 entries: vec![], commands: vec![],
             },
             classes: Default::default(), bindings: Default::default(),

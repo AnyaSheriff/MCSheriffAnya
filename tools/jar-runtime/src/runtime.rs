@@ -9,21 +9,40 @@ mod completion;
 pub(crate) mod tasks;
 
 use crate::class::{Class, EventHandler, Literal, Member, Method, Priority, Type};
-use crate::descriptor::{self, Descriptor, Init};
+use crate::descriptor::{Descriptor, Init};
 use crate::translate::{Lambda, Mode, Op};
-use crate::{Command, Info, Kind, Result, Text, api, archive, class, resource};
+use crate::{Command, Info, Kind, Result, Text, api, loader};
 
 pub(crate) const MAX_VALUES: usize = 4096;
 const MAX_OBJECTS: usize = 1024;
 pub(crate) const MAX_STRING: usize = 4096;
 pub(crate) const MAX_CALLBACKS: usize = 128;
+pub(crate) const MAX_ACTIONS: usize = 64;
 pub(crate) const MAX_DEPTH: usize = 32;
+
+/// Вид исполнителя не зависит от того, чьи права использует команда.
+/// У консоли и командного блока нет UUID, но их интерфейсы различаются.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActorKind {
+    Player(String),
+    Console,
+    CommandBlock,
+}
 
 #[derive(Debug, Clone)]
 pub struct Actor {
     pub name: String,
-    pub uuid: Option<String>,
+    pub kind: ActorKind,
     pub level: u8,
+}
+
+impl Actor {
+    pub(crate) fn uuid(&self) -> Option<&str> {
+        match &self.kind {
+            ActorKind::Player(id) => Some(id),
+            ActorKind::Console | ActorKind::CommandBlock => None,
+        }
+    }
 }
 
 /// Снимок перед разрушением. Сам мир и содержимое контейнера сюда не попадают.
@@ -125,6 +144,7 @@ pub(crate) enum Object {
     Lambda { site: Lambda, captured: Vec<Value> },
     Array(Vec<Value>),
     StringArray(Vec<Value>),
+    PrimitiveArray(crate::arrays::PrimitiveArray),
     Collection(api::collections::Collection),
     Iterator { source: Value, revision: u64, index: usize },
     Buffer(String),
@@ -137,6 +157,7 @@ impl Object {
             Self::Instance { fields,.. } => fields.len(),
             Self::Lambda { captured,.. } => captured.len(),
             Self::Array(a)|Self::StringArray(a) => a.len(),
+            Self::PrimitiveArray(a) => a.data.len(),
             Self::Collection(c) => c.slots(),
             _ => 1,
         }
@@ -198,7 +219,7 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn check_capacity(&self, size: usize) -> Result<()> {
+    pub(crate) fn check_capacity(&self, size: usize) -> Result<()> {
         if size > MAX_VALUES - self.values { return Err("лимит полей и элементов массивов JAR".into()); }
         Ok(())
     }
@@ -322,34 +343,7 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Result<Info> {
 
 impl Program {
     fn read(kind: Kind, bytes: &[u8]) -> Result<Self> {
-        let mut jar = archive(bytes)?;
-        let descriptor = descriptor::read(&mut jar, kind)?;
-        let paths: Vec<_> = jar.file_names().filter(|s| s.ends_with(".class"))
-            .take(crate::MAX_CLASSES + 1).map(|s| {
-                if s.len() > 512 { return Err("слишком длинный путь класса"); }
-                Ok(s.to_owned())
-            }).collect::<std::result::Result<_, _>>()?;
-        if paths.is_empty() || paths.len() > crate::MAX_CLASSES { return Err("ожидается 1–128 классов".into()); }
-        let mut classes = BTreeMap::new();
-        let mut left = crate::MAX_CODE;
-        let mut ops = 65536;
-        for path in paths {
-            if path.starts_with('/') || path.contains("..") || path.contains('\\')
-                || path.chars().any(char::is_control)
-                || ["META-INF/","java/","javax/","jdk/","sun/","net/minecraft/","net/fabricmc/","org/bukkit/",
-                    "org/slf4j/","ru/mcsa/modapi/","com/mojang/"].iter().any(|prefix| path.starts_with(prefix)) {
-                return Err("переопределение API или недопустимое имя класса".into());
-            }
-            let bytes = resource(&mut jar,&path,left.min(crate::MAX_CLASS))?;
-            left -= bytes.len();
-            let class = class::parse(&bytes, &mut ops).map_err(|e| format!("{path} ({e})"))?;
-            if !matches!(class.parent.as_ref(), "java/lang/Object" | JAVA_PLUGIN) {
-                return Err(format!("неподдерживаемый родитель {}", class.parent));
-            }
-            if path.strip_suffix(".class") != Some(class.name.as_ref()) || classes.insert(class.name.clone(),class).is_some() {
-                return Err(format!("имя класса не совпадает с путём или повторяется ({path})"));
-            }
-        }
+        let (descriptor, classes) = loader::read(kind, bytes, loader::Mode::Translate)?;
         let mut program = Self { descriptor, classes, bindings: BTreeMap::new() };
         program.bindings = program.link()?;
         Ok(program)
@@ -445,6 +439,38 @@ pub struct Plugin {
     state: State,
 }
 
+// В лимит getAllMods входит и сам мод. При замене старый контейнер
+// с тем же id уступает ему место. Во входном списке все id должны быть разными.
+fn check_fabric_peers(peers: &[crate::FabricMod], current: &crate::FabricMod) -> Result<()> {
+    let limit = api::collections::LIMIT;
+    if peers.len() > limit || (peers.len() == limit && !peers.iter().any(|m| m.id() == current.id())) {
+        return Err(format!("в списке Fabric больше {limit} модов"));
+    }
+    let mut owners = BTreeMap::new();
+    for peer in peers {
+        for id in peer.ids() {
+            if let Some(owner) = owners.insert(id, peer.id()) {
+                return Err(format!("повтор id Fabric ({id}) у модов {owner} и {}", peer.id()));
+            }
+        }
+    }
+    // При замене можно оставить себе псевдонимы прежней версии.
+    // Занимать чужой основной id или псевдоним нельзя.
+    for id in current.ids() {
+        if let Some(&owner) = owners.get(id) && owner != current.id() {
+            return Err(format!("id Fabric ({id}) уже занят модом {owner}"));
+        }
+    }
+    Ok(())
+}
+
+fn initial_fabric_mods(current: crate::FabricMod, peers: &[crate::FabricMod]) -> Result<Arc<[crate::FabricMod]>> {
+    check_fabric_peers(peers, &current)?;
+    let mut mods: Vec<_> = peers.iter().filter(|m| m.id() != current.id()).cloned().collect();
+    mods.push(current);
+    Ok(mods.into())
+}
+
 impl Plugin {
     pub fn load(kind: Kind, bytes: &[u8], tick: u64, online: i32) -> Result<(Self,Output)> {
         Self::load_with_mods(kind, bytes, tick, online, &[])
@@ -462,9 +488,7 @@ impl Plugin {
         // Во время инициализации мод уже видит себя. В случае ошибки список
         // у остальных экземпляров не изменится.
         if let Some(current) = crate::FabricMod::from_descriptor(&program.descriptor) {
-            let mut mods: Vec<_> = peers.iter().filter(|m| m.id() != current.id()).cloned().collect();
-            mods.push(current);
-            state.fabric_mods = mods.into();
+            state.fabric_mods = initial_fabric_mods(current, peers)?;
         }
         Ok(Self { program, state })
     }
@@ -473,8 +497,15 @@ impl Plugin {
     pub fn fabric_mod(&self) -> Option<crate::FabricMod> {
         self.state.fabric_mods.iter().find(|m| m.id() == self.info().name).cloned()
     }
-    pub fn update_mods(&mut self, mods: Arc<[crate::FabricMod]>) {
-        if self.info().kind == Kind::Fabric { self.state.fabric_mods = mods; }
+    /// Новый снимок должен сохранить исходный контейнер этого экземпляра.
+    /// При отказе прежний снимок остаётся доступен без изменений.
+    pub fn update_mods(&mut self, mods: Arc<[crate::FabricMod]>) -> Result<()> {
+        if self.info().kind != Kind::Fabric { return Ok(()); }
+        let current = self.fabric_mod().ok_or("нет описания мода Fabric")?;
+        check_fabric_peers(&mods, &current)?;
+        if !mods.contains(&current) { return Err("нет текущего мода в списке".into()); }
+        self.state.fabric_mods = mods;
+        Ok(())
     }
     pub fn commands(&self) -> &[Command] { &self.state.commands }
     pub fn snapshot(&mut self, now: u64, online: i32) {
@@ -522,7 +553,7 @@ impl Plugin {
         budget.fuel = run.fuel;
         result?;
         budget.messages += run.output.actions.len();
-        if budget.messages > 64 { return Err("слишком много сообщений за вызов".into()); }
+        if budget.messages > MAX_ACTIONS { return Err("слишком много сообщений за вызов".into()); }
         Ok(run.output)
     }
 
@@ -654,7 +685,7 @@ impl Run<'_> {
 
     pub fn emit(&mut self, a: Action) -> Result<()> {
         if self.completing { return Err("подсказки не могут отправлять сообщения".into()); }
-        if self.output.actions.len() >= 64 { return Err("слишком много сообщений за вызов".into()); }
+        if self.output.actions.len() >= MAX_ACTIONS { return Err("слишком много сообщений за вызов".into()); }
         let text = match &a {
             Action::Log(s) | Action::Broadcast(s) | Action::Reply(s) | Action::Message { text: s, .. } => s,
         };
@@ -844,7 +875,8 @@ mod tests {
         };
         let descriptor = Descriptor {
             info: Info { name: "probe".into(), version: "1".into(), kind: Kind::Bukkit },
-            display_name: "Probe".into(), description: None, permissions: Default::default(),
+            display_name: "Probe".into(), description: None, licenses: Default::default(),
+            provides: Default::default(), permissions: Default::default(),
             entries: vec![], commands: vec![],
         };
         let mut program = Program {
@@ -859,6 +891,171 @@ mod tests {
             run.new_object(&"Probe".into(), 0)?;
             Ok(())
         })
+    }
+
+    #[test]
+    fn fabric_alias_collisions_reject_the_whole_snapshot_before_activation() {
+        let mut d = probe(false).program.descriptor;
+        d.info.kind = Kind::Fabric;
+        let mut make = |name: &str, aliases: &[&str]| {
+            d.info.name = name.to_owned();
+            d.provides = aliases.iter().copied().map(Text::from).collect();
+            crate::FabricMod::from_descriptor(&d).unwrap()
+        };
+        let old = make("probe", &["former", "retained"]);
+        let peer = make("other", &["claimed"]);
+        let before: Arc<[_]> = Arc::from([old.clone(), peer.clone()]);
+        let mut plugin = probe(false);
+        plugin.program.descriptor.info.kind = Kind::Fabric;
+        plugin.state.fabric_mods = before.clone();
+        for candidate in [make("claimed", &[]), make("third", &["other"]), make("third", &["claimed"])] {
+            assert!(initial_fabric_mods(candidate.clone(), &before).is_err());
+            for peers in [[candidate.clone(), old.clone(), peer.clone()], [peer.clone(), old.clone(), candidate]] {
+                assert!(plugin.update_mods(peers.into()).is_err());
+                assert!(Arc::ptr_eq(&plugin.state.fabric_mods, &before));
+            }
+        }
+        for alias in ["other", "claimed"] {
+            assert!(initial_fabric_mods(make("probe", &[alias]), &before).is_err());
+        }
+        let fresh = make("probe", &["retained", "added"]);
+        let after = initial_fabric_mods(fresh.clone(), &before).unwrap();
+        assert_eq!(after.as_ref(), [peer, fresh]);
+        assert!(initial_fabric_mods(make("former", &[]), &before).is_err());
+        assert!(initial_fabric_mods(make("former", &[]), &after).is_ok());
+        assert_eq!(plugin.fabric_mod(), Some(old));
+    }
+
+    #[test]
+    fn fabric_peer_limit_counts_self_once_even_during_replacement() {
+        let mut d = probe(false).program.descriptor;
+        d.info.kind = Kind::Fabric;
+        let own = crate::FabricMod::from_descriptor(&d).unwrap();
+        let old = crate::FabricMod::from_descriptor(&d).unwrap();
+        let limit = api::collections::LIMIT;
+        let mut peers: Vec<_> = (0..limit).map(|i| {
+            d.info.name = format!("peer{i}");
+            crate::FabricMod::from_descriptor(&d).unwrap()
+        }).collect();
+        let duplicate = [peers[0].clone(), peers[0].clone()];
+        assert!(initial_fabric_mods(own.clone(), &duplicate).is_err());
+        assert!(initial_fabric_mods(own.clone(), &peers).is_err());
+        let extra = peers.pop().unwrap();
+        let first = initial_fabric_mods(own.clone(), &peers).unwrap();
+        assert_eq!(first.len(), limit);
+        peers.push(old);
+        let replacement = initial_fabric_mods(own.clone(), &peers).unwrap();
+        assert_eq!(replacement, first);
+        peers.push(extra.clone());
+        assert!(initial_fabric_mods(own, &peers).is_err());
+
+        let mut plugin = probe(false);
+        plugin.program.descriptor.info.kind = Kind::Fabric;
+        plugin.state.fabric_mods = first;
+        plugin.update_mods(replacement.clone()).unwrap();
+        let duplicate = [replacement[0].clone(), replacement[0].clone(), plugin.fabric_mod().unwrap()];
+        assert!(plugin.update_mods(duplicate.into()).is_err());
+        assert!(Arc::ptr_eq(&plugin.state.fabric_mods, &replacement));
+        let mut too_many = replacement.to_vec();
+        too_many.push(extra);
+        assert!(plugin.update_mods(too_many.into()).is_err());
+        assert!(Arc::ptr_eq(&plugin.state.fabric_mods, &replacement));
+    }
+
+    #[test]
+    fn bukkit_message_batches_check_sender_type_and_preserve_earlier_actions_on_error() {
+        let mut plugin = probe(false);
+        let batch = |owner| key(owner, "sendMessage", "([Ljava/lang/String;)V");
+        let sender = batch("org/bukkit/command/CommandSender");
+        let console = batch("org/bukkit/command/ConsoleCommandSender");
+        let player = batch("org/bukkit/entity/Player");
+        for k in [&sender, &console, &player] {
+            plugin.program.bindings.insert(k.clone(), api::resolve(k, false, Mode::Virtual).unwrap());
+        }
+        let actor = Actor { name: "Player1".into(), kind: ActorKind::Player("example".into()), level: 0 };
+        let out = plugin.run(Input { actor: Some(actor), ..Input::default() }, |run| {
+            let id = run.state.serial;
+            let target = Value::Host(Handle::Actor(id));
+            let empty = run.state.allocate(Object::StringArray(vec![]))?;
+            for other in [Handle::Actor(id - 1), Handle::Event(id), Handle::Source(id)] {
+                assert!(api::invoke(run, &sender, Some(Value::Host(other)), std::slice::from_ref(&empty)).is_err());
+            }
+            assert!(api::invoke(run, &console, Some(target.clone()), std::slice::from_ref(&empty)).is_err());
+            api::invoke(run, &player, Some(target.clone()), &[empty])?;
+            let untyped = run.state.allocate(Object::Array(vec![Value::text("fake")?]))?;
+            let invalid = run.state.allocate(Object::StringArray(vec![Value::text("first")?, Value::Null]))?;
+            for bad in [Value::Null, untyped, invalid] {
+                assert!(api::invoke(run, &sender, Some(target.clone()), &[bad]).is_err());
+            }
+            assert!(run.output.actions.is_empty());
+            run.emit(Action::Log("ok".into()))?;
+            let full = run.state.allocate(Object::StringArray(vec![Value::text("x")?; MAX_ACTIONS]))?;
+            assert!(api::invoke(run, &sender, Some(target.clone()), &[full]).is_err());
+            let pair = run.state.allocate(Object::StringArray(vec![Value::text("abcdefgh")?, Value::text("12345678")?]))?;
+            // Две ссылки и только одна строка помещаются в остаток бюджета.
+            run.fuel = 3;
+            assert!(api::invoke(run, &sender, Some(target.clone()), std::slice::from_ref(&pair)).is_err());
+            assert_eq!(run.output.actions, [Action::Log("ok".into())]);
+            run.fuel = 4;
+            api::invoke(run, &player, Some(target), &[pair])?;
+            assert_eq!(run.fuel, 0);
+            Ok(())
+        }).unwrap();
+        assert_eq!(out.actions, [
+            Action::Log("ok".into()),
+            Action::Message { uuid: "example".into(), text: "abcdefgh".into() },
+            Action::Message { uuid: "example".into(), text: "12345678".into() },
+        ]);
+    }
+
+    #[test]
+    fn bukkit_alias_lists_and_executor_use_only_registered_primary_commands() {
+        let mut plugin = probe(false);
+        let class = plugin.program.classes.get_mut("Probe").unwrap();
+        class.parent = JAVA_PLUGIN.into();
+        class.methods.push(Method {
+            key: key("Probe", "onCommand", ON_COMMAND), signature: Signature::parse(ON_COMMAND).unwrap(),
+            public: true, static_: false, event: None, locals: 5, stack: 1,
+            ops: vec![Op::Const(Literal::Integer(1)), Op::Return(Type::Int)],
+        });
+        let root = Command::new("root").unwrap();
+        let mut zulu = root.clone();
+        zulu.name = "zulu".into();
+        let mut alpha = root.clone();
+        alpha.name = "alpha".into();
+        plugin.state.commands = vec![root, zulu, alpha, Command::new("other").unwrap()];
+        let aliases = key("org/bukkit/command/Command", "getAliases", "()Ljava/util/List;");
+        let get = key("org/bukkit/command/PluginCommand", "getExecutor", "()Lorg/bukkit/command/CommandExecutor;");
+        let set = key("org/bukkit/command/PluginCommand", "setExecutor", "(Lorg/bukkit/command/CommandExecutor;)V");
+        for k in [&aliases, &get, &set] {
+            plugin.program.bindings.insert(k.clone(), api::resolve(k, false, Mode::Virtual).unwrap());
+        }
+        plugin.run(Input::default(), |run| {
+            let cmd = Some(Value::Host(Handle::Command("root".into())));
+            assert!(api::invoke(run, &get, cmd.clone(), &[]).is_err());
+            let owner = run.state.allocate(Object::Instance { class: "Probe".into(), fields: BTreeMap::new() })?;
+            run.state.roots.push(owner.clone());
+            assert_eq!(api::invoke(run, &get, cmd.clone(), &[])?, Some(owner.clone()));
+            for k in [&aliases, &get] {
+                for bad in [Handle::Logger, Handle::Command("unknown".into()), Handle::Command("zulu".into())] {
+                    assert!(api::invoke(run, k, Some(Value::Host(bad)), &[]).is_err());
+                }
+            }
+            let list = api::invoke(run, &aliases, cmd.clone(), &[])?.unwrap();
+            let Object::Collection(c) = run.state.get(&list)? else { panic!() };
+            assert_eq!(c.list().unwrap(), [Value::text("zulu")?, Value::text("alpha")?]);
+            let clear = key("java/util/List", "clear", "()V");
+            assert!(run.state.collection(&list, &clear, &[]).is_err());
+            assert!(api::invoke(run, &set, cmd.clone(), &[Value::Null]).is_err());
+            run.enabling = true;
+            let custom = run.state.allocate(Object::Instance { class: "Probe".into(), fields: BTreeMap::new() })?;
+            api::invoke(run, &set, cmd.clone(), std::slice::from_ref(&custom))?;
+            assert!(api::invoke(run, &set, cmd.clone(), &[list]).is_err());
+            assert_eq!(api::invoke(run, &get, cmd.clone(), &[])?, Some(custom));
+            api::invoke(run, &set, cmd.clone(), &[Value::Null])?;
+            assert_eq!(api::invoke(run, &get, cmd, &[])?, Some(owner));
+            Ok(())
+        }).unwrap();
     }
 
     #[test]

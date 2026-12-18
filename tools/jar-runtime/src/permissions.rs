@@ -108,10 +108,15 @@ fn children(rules: &mut Rules, parent: &str, value: &Value) -> Result<()> {
     Ok(())
 }
 
+struct Assignment {
+    granted: Access,
+    denied: Access,
+}
+
 // В PluginDescriptionFile#getPermissions значение default=false означает
 // отсутствие назначения. Отрицательная связь children меняет знак назначения
 // предка. Несовместимые назначения не разрешаем порядком чтения YAML.
-fn resolve(rules: &Rules, name: &str) -> Result<Access> {
+fn resolve(rules: &Rules, name: &str) -> Result<Assignment> {
     let mut granted = Access::NONE;
     let mut denied = Access::NONE;
     let mut positive = true;
@@ -127,7 +132,7 @@ fn resolve(rules: &Rules, name: &str) -> Result<Access> {
             if (granted.player && denied.player) || (granted.operator && denied.operator) {
                 return Err(format!("у права {name} конфликт разрешения и запрета"));
             }
-            return Ok(granted);
+            return Ok(Assignment { granted, denied });
         };
         positive = positive == *same;
         current = parent;
@@ -136,7 +141,7 @@ fn resolve(rules: &Rules, name: &str) -> Result<Access> {
 }
 
 #[derive(Default)]
-pub(crate) struct Permissions(BTreeMap<String, Access>);
+pub(crate) struct Permissions(BTreeMap<String, Assignment>);
 
 impl Permissions {
     pub(crate) fn parse(plugin: &Value) -> Result<Self> {
@@ -172,11 +177,18 @@ impl Permissions {
     // доступно только оператору. Запись в children уже считается известной.
     fn lookup(&self, name: &str) -> Option<Access> {
         let name = key(name)?;
-        Some(self.0.get(&name).copied().unwrap_or(Access::OP))
+        Some(self.0.get(&name).map_or(Access::OP, |rule| rule.granted))
     }
 
     pub(crate) fn has(&self, name: &str, level: u8) -> bool {
         self.lookup(name).is_some_and(|access| access.allows(level))
+    }
+
+    // Унаследованный запрет тоже считается назначением. Для неизвестного
+    // имени у оператора есть запасное значение hasPermission, но нет назначения.
+    pub(crate) fn is_set(&self, name: &str, level: u8) -> bool {
+        key(name).and_then(|key| self.0.get(&key))
+            .is_some_and(|rule| rule.granted.allows(level) || rule.denied.allows(level))
     }
 
     pub(crate) fn command(&self, spec: &Value) -> Result<Access> {
@@ -250,6 +262,33 @@ mod tests {
         check(&perms, "read.more", true, true);
         check(&perms, "never", false, false);
         check(&perms, "staff.show", false, true);
+    }
+
+    #[test]
+    fn permission_presence_distinguishes_denial_no_assignment_and_operator_fallback() {
+        let perms = Permissions::parse(&json!({"default-permission": "notop", "permissions": {
+            "member": {"children": {"read": true, "denied": false}},
+            "denied": {"default": false, "children": {"again": false}},
+            "unused": {"default": false, "children": {"idle": false}},
+            "all": {"default": true},
+            "staff": {"default": "op"}
+        }})).unwrap();
+        let command = perms.command(&json!({"permission": "missing"})).unwrap();
+        for level in [0, 3, 4] {
+            for name in ["MEMBER", "Read", "again"] {
+                assert_eq!(perms.is_set(name, level), level < 4);
+                assert_eq!(perms.has(name, level), level < 4);
+            }
+            assert_eq!(perms.is_set("DENIED", level), level < 4);
+            assert!(!perms.has("denied", level));
+            assert!(perms.is_set("all", level));
+            assert_eq!(perms.is_set("staff", level), level >= 4);
+            assert_eq!(perms.has("missing", level), level >= 4);
+            assert_eq!(command.allows(level), level >= 4);
+            for name in ["missing", "idle", "unused", "bad..name", ""] {
+                assert!(!perms.is_set(name, level));
+            }
+        }
     }
 
     #[test]

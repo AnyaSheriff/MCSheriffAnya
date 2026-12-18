@@ -3,6 +3,10 @@
   "id": "named_events",
   "version": "1.0",
   "environment": "server",
+  "jars": [{"file": "META-INF/jars/callbacks.jar"}],
+  "mixins": [
+    { "config": "named_events.client.mixins.json", "environment": "client" }
+  ],
   "entrypoints": {
     "main": [
       "probe.NamedEvents"
@@ -12,9 +16,10 @@
     ]
   },
   "depends": {
-    "minecraft": "1.21.11",
+    "minecraft": ["~1.21.11", "26.3.x"],
     "fabric-api": "*",
     "fabric-entity-events-v1": "*",
-    "fabricloader": "*"
+    "fabricloader": ">=0.16.10 <0.19",
+    "java": ">=21"
   }
 }

@@ -8,6 +8,9 @@ import java.util.Map;
 import java.util.Set;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.command.ConsoleCommandSender;
+import org.bukkit.entity.Player;
+import org.bukkit.permissions.Permissible;
 import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitScheduler;
@@ -44,6 +47,14 @@ public final class AccessPlugin extends JavaPlugin {
     }
 
     @Override public boolean onCommand(CommandSender who, Command cmd, String label, String[] args) {
+        // Участник получает разрешение и запрет от одного родителя.
+        Permissible subject = who;
+        boolean denied = who instanceof Player
+                ? ((Player) who).isPermissionSet("PROBE.denied")
+                : who instanceof ConsoleCommandSender && ((ConsoleCommandSender) who).isPermissionSet("PROBE.denied");
+        if (!denied || subject.hasPermission("probe.denied") || !subject.isPermissionSet("probe.member")
+                || !who.isPermissionSet(cmd.getPermission()) || who.isPermissionSet("probe.blocked")
+                || who.isPermissionSet("probe.missing")) return false;
         String key = who.getName();
         int n = counts.getOrDefault(key, 0) + 1;
         counts.put(key, n);

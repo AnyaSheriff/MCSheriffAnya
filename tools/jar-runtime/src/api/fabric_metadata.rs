@@ -27,19 +27,45 @@ struct Details {
     name: Text,
     version: Text,
     description: Text,
+    licenses: Arc<[Text]>,
+    provides: Arc<[Text]>,
+    sorted_aliases: Vec<Text>,
 }
 
 impl FabricMod {
     pub(crate) fn from_descriptor(d: &Descriptor) -> Option<Self> {
-        (d.info.kind == Kind::Fabric).then(|| Self(Arc::new(Details {
+        if d.info.kind != Kind::Fabric { return None; }
+        // Порядок getProvides сохраняем. Для поиска по всем модам сортируем
+        // только ссылки один раз и делим индекс между снимками контейнера.
+        let mut sorted_aliases = d.provides.to_vec();
+        sorted_aliases.sort_unstable();
+        Some(Self(Arc::new(Details {
             id: d.info.name.as_str().into(),
             name: d.display_name.as_str().into(),
             version: d.info.version.as_str().into(),
             description: d.description.as_deref().unwrap_or_default().into(),
+            licenses: d.licenses.clone(),
+            provides: d.provides.clone(),
+            sorted_aliases,
         })))
     }
 
     pub fn id(&self) -> &str { &self.0.id }
+
+    /// Основной id и все его псевдонимы в порядке объявления.
+    pub fn ids(&self) -> impl Iterator<Item = &str> + Clone {
+        std::iter::once(self.id()).chain(self.0.provides.iter().map(|name| name.as_ref()))
+    }
+
+    fn matches_id(&self, id: &str) -> bool {
+        self.id() == id || self.0.sorted_aliases.binary_search_by(|name| name.as_ref().cmp(id)).is_ok()
+    }
+
+    fn lookup_cost(&self) -> usize {
+        let n = self.0.sorted_aliases.len();
+        let comparisons = if n == 0 { 1 } else { 2 + n.next_power_of_two().ilog2() as usize };
+        4 * comparisons
+    }
 }
 
 // Повторная загрузка под тем же id создаёт новый контейнер. Сохранённая ранее
@@ -57,6 +83,8 @@ pub(crate) enum View {
     Metadata(FabricMod),
     Version(FabricMod),
     All(Arc<[FabricMod]>),
+    Licenses(FabricMod),
+    Provides(FabricMod),
 }
 
 impl View {
@@ -67,8 +95,35 @@ impl View {
             (Self::Container(_), CONTAINER) |
             (Self::Metadata(_), METADATA) |
             (Self::Version(_), VERSION | "java/lang/Comparable") |
-            (Self::All(_), COLLECTION | "java/lang/Iterable")
+            (Self::All(_) | Self::Licenses(_) | Self::Provides(_), COLLECTION | "java/lang/Iterable")
         )
+    }
+
+    pub(super) fn collection_len(&self) -> Result<usize> {
+        match self {
+            Self::All(mods) => Ok(mods.len()),
+            Self::Licenses(m) => Ok(m.0.licenses.len()),
+            Self::Provides(m) => Ok(m.0.provides.len()),
+            _ => Err(INVALID.into()),
+        }
+    }
+
+    pub(super) fn element(&self, index: usize) -> Option<Value> {
+        match self {
+            Self::All(mods) => mods.get(index).map(|m| Self::Container(m.clone()).value()),
+            Self::Licenses(m) => m.0.licenses.get(index).cloned().map(Value::Str),
+            Self::Provides(m) => m.0.provides.get(index).cloned().map(Value::Str),
+            _ => None,
+        }
+    }
+
+    fn contains(&self, value: &Value) -> bool {
+        match (self, value) {
+            (Self::All(mods), Value::Host(Handle::FabricInfo(Self::Container(m)))) => mods.contains(m),
+            (Self::Licenses(m), Value::Str(s)) => m.0.licenses.contains(s),
+            (Self::Provides(m), Value::Str(s)) => m.0.provides.contains(s),
+            _ => false,
+        }
     }
 
     fn value(self) -> Value { Value::Host(Handle::FabricInfo(self)) }
@@ -80,7 +135,10 @@ pub(super) fn resolve(k: &Member, mode: Mode) -> bool {
         (LOADER, "getModContainer", "(Ljava/lang/String;)Ljava/util/Optional;") |
         (LOADER, "getAllMods", "()Ljava/util/Collection;") |
         (CONTAINER, "getMetadata", "()Lnet/fabricmc/loader/api/metadata/ModMetadata;") |
-        (METADATA, "getId" | "getName" | "getDescription", "()Ljava/lang/String;") |
+        (CONTAINER, "getContainingMod", "()Ljava/util/Optional;") |
+        (CONTAINER, "getContainedMods", "()Ljava/util/Collection;") |
+        (METADATA, "getId" | "getName" | "getDescription" | "getType", "()Ljava/lang/String;") |
+        (METADATA, "getLicense" | "getProvides", "()Ljava/util/Collection;") |
         (METADATA, "getVersion", "()Lnet/fabricmc/loader/api/Version;") |
         (VERSION, "getFriendlyString", "()Ljava/lang/String;") |
         (OPTIONAL, "isPresent" | "isEmpty", "()Z") |
@@ -98,7 +156,7 @@ fn read(mods: &Arc<[FabricMod]>, k: &Member, this: &Value, args: &[Value]) -> Re
         return match (name, args) {
             ("getAllMods", []) => Ok(View::All(mods.clone()).value()),
             ("isModLoaded" | "getModContainer", [Value::Str(id)]) => {
-                let found = mods.iter().find(|m| m.id() == id.as_ref());
+                let found = mods.iter().find(|m| m.matches_id(id));
                 Ok(if name == "isModLoaded" { flag(found.is_some()) }
                     else { View::Optional(found.cloned()).value() })
             }
@@ -108,6 +166,14 @@ fn read(mods: &Arc<[FabricMod]>, k: &Member, this: &Value, args: &[Value]) -> Re
 
     let Value::Host(Handle::FabricInfo(view)) = this else { return Err(INVALID.into()) };
     if !view.instance(owner) { return Err(INVALID.into()); }
+    if owner == COLLECTION {
+        return match (name, args) {
+            ("size", []) => Ok(Value::Int(i32::try_from(view.collection_len()?).map_err(|_| INVALID)?)),
+            ("isEmpty", []) => Ok(flag(view.collection_len()? == 0)),
+            ("contains", [value]) => Ok(flag(view.contains(value))),
+            _ => Err("коллекция Fabric доступна только для чтения".into()),
+        };
+    }
     match (view, name, args) {
         (View::Optional(m), "isPresent", []) => Ok(flag(m.is_some())),
         (View::Optional(m), "isEmpty", []) => Ok(flag(m.is_none())),
@@ -116,26 +182,36 @@ fn read(mods: &Arc<[FabricMod]>, k: &Member, this: &Value, args: &[Value]) -> Re
         (View::Optional(None), "orElse", [fallback]) => Ok(fallback.clone()),
         (View::Optional(None), "get" | "orElseThrow", []) => Err("мод отсутствует в Optional".into()),
         (View::Container(m), "getMetadata", []) => Ok(View::Metadata(m.clone()).value()),
+        // Создаём контейнеры только для самостоятельных модов из fabric.mod.json.
+        // В поле jars разрешены только библиотеки без описаний модов.
+        (View::Container(_), "getContainingMod", []) => Ok(View::Optional(None).value()),
+        (View::Container(_), "getContainedMods", []) => Ok(View::All(Arc::default()).value()),
+        (View::Metadata(_), "getType", []) => Value::text("fabric"),
+        (View::Metadata(m), "getLicense", []) => Ok(View::Licenses(m.clone()).value()),
+        (View::Metadata(m), "getProvides", []) => Ok(View::Provides(m.clone()).value()),
         (View::Metadata(m), "getId", []) => Value::text(m.0.id.clone()),
         (View::Metadata(m), "getName", []) => Value::text(m.0.name.clone()),
         (View::Metadata(m), "getDescription", []) => Value::text(m.0.description.clone()),
         (View::Metadata(m), "getVersion", []) => Ok(View::Version(m.clone()).value()),
         (View::Version(m), "getFriendlyString", []) => Value::text(m.0.version.clone()),
-        (View::All(all), "size", []) => Ok(Value::Int(i32::try_from(all.len()).map_err(|_| INVALID)?)),
-        (View::All(all), "isEmpty", []) => Ok(flag(all.is_empty())),
-        (View::All(all), "contains", [value]) => Ok(flag(matches!(value,
-            Value::Host(Handle::FabricInfo(View::Container(m))) if all.contains(m)))),
-        (View::All(_), _, _) => Err("список модов Fabric доступен только для чтения".into()),
         _ => Err(INVALID.into()),
     }
 }
 
 pub(super) fn apply(run: &mut Run<'_>, k: &Member, this: &Value, args: &[Value]) -> Result<Option<Value>> {
-    // Поиск линейный. Один id занимает не более 64 байт.
+    // В каждом моде сверяем основной id и ищем псевдоним двоичным поиском.
+    // Один id занимает не более 64 байт.
     let cost = match (this, k.name.as_ref()) {
         (Value::Host(Handle::Loader), "isModLoaded" | "getModContainer") =>
-            run.state.fabric_mods.len().saturating_mul(4),
+            run.state.fabric_mods.iter().map(FabricMod::lookup_cost).sum(),
         (Value::Host(Handle::FabricInfo(View::All(all))), "contains") => all.len(),
+        (Value::Host(Handle::FabricInfo(View::Provides(m))), "contains") => 4 * m.0.provides.len(),
+        (Value::Host(Handle::FabricInfo(View::Licenses(m))), "contains") => {
+            // Суммарная длина всех строк ограничена размером описания мода.
+            let n = m.0.licenses.len();
+            let bytes = match args { [Value::Str(s)] => s.len(), _ => 0 };
+            n + n.saturating_mul(bytes).min(crate::MAX_DESCRIPTOR) / 16
+        }
         _ => 0,
     };
     run.charge(cost)?;
@@ -145,6 +221,8 @@ pub(super) fn apply(run: &mut Run<'_>, k: &Member, this: &Value, args: &[Value])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::collections::iterate;
+    use crate::runtime::{Program, State};
 
     fn key(owner: &str, name: &str, desc: &str) -> Member {
         Member { owner: owner.into(), name: name.into(), desc: desc.into() }
@@ -153,8 +231,20 @@ mod tests {
     fn descriptor(kind: Kind) -> Descriptor {
         Descriptor {
             info: crate::Info { kind, name: "sample".into(), version: "1.0".into() },
-            display_name: "Проба".into(), description: None, permissions: Default::default(),
-            entries: vec![], commands: vec![],
+            display_name: "Проба".into(), description: None, licenses: Default::default(),
+            provides: Default::default(),
+            permissions: Default::default(), entries: vec![], commands: vec![],
+        }
+    }
+
+    fn program() -> Program {
+        Program { descriptor: descriptor(Kind::Fabric), classes: Default::default(), bindings: Default::default() }
+    }
+
+    fn session<'a>(program: &'a Program, state: &'a mut State) -> Run<'a> {
+        Run {
+            program, state, input: Default::default(), output: Default::default(),
+            fuel: 64, enabling: false, completing: false,
         }
     }
 
@@ -175,16 +265,9 @@ mod tests {
 
     #[test]
     fn iterators_keep_their_original_mod_snapshot_after_replacement() {
-        use crate::api::collections::iterate;
-        let program = crate::runtime::Program {
-            descriptor: descriptor(Kind::Fabric),
-            classes: Default::default(), bindings: Default::default(),
-        };
-        let mut state = crate::runtime::State::default();
-        let mut run = Run {
-            program: &program, state: &mut state, input: Default::default(),
-            output: Default::default(), fuel: 64, enabling: false, completing: false,
-        };
+        let program = program();
+        let mut state = State::default();
+        let mut run = session(&program, &mut state);
         let first = FabricMod::from_descriptor(&program.descriptor).unwrap();
         let second = FabricMod::from_descriptor(&program.descriptor).unwrap();
         run.state.fabric_mods = Arc::from([first.clone()]);
@@ -206,6 +289,148 @@ mod tests {
         }
         let wrong = key("java/util/List", "iterator", "()Ljava/util/Iterator;");
         assert!(iterate(&mut run, &wrong, &all, &[]).is_err());
+    }
+
+    #[test]
+    fn container_and_metadata_calls_require_exact_virtual_signatures() {
+        for (owner, name, desc) in [
+            (CONTAINER, "getContainingMod", "()Ljava/util/Optional;"),
+            (CONTAINER, "getContainedMods", "()Ljava/util/Collection;"),
+            (METADATA, "getLicense", "()Ljava/util/Collection;"),
+            (METADATA, "getProvides", "()Ljava/util/Collection;"),
+            (METADATA, "getType", "()Ljava/lang/String;"),
+        ] {
+            let k = key(owner, name, desc);
+            assert!(resolve(&k, Mode::Virtual));
+            assert!(!resolve(&k, Mode::Special));
+            assert!(!resolve(&k, Mode::Static));
+            assert!(!resolve(&key(owner, name, "()Ljava/lang/Object;"), Mode::Virtual));
+        }
+        assert!(!resolve(&key(METADATA, "getProvides", "()Ljava/util/List;"), Mode::Virtual));
+    }
+
+    #[test]
+    fn top_level_mod_has_no_parent_children_or_implicit_license() {
+        let program = program();
+        let mut state = State::default();
+        let mut run = session(&program, &mut state);
+        let own = FabricMod::from_descriptor(&program.descriptor).unwrap();
+        let mut peer = descriptor(Kind::Fabric);
+        peer.info.name = "peer".into();
+        let mods = Arc::from([own.clone(), FabricMod::from_descriptor(&peer).unwrap()]);
+        let container = View::Container(own.clone()).value();
+        let metadata = View::Metadata(own).value();
+        let parent = key(CONTAINER, "getContainingMod", "()Ljava/util/Optional;");
+        let absent = read(&mods, &parent, &container, &[]).unwrap();
+        assert_eq!(read(&mods, &key(OPTIONAL, "isPresent", "()Z"), &absent, &[]), Ok(flag(false)));
+        assert!(read(&mods, &parent, &metadata, &[]).is_err());
+        assert_eq!(read(&mods, &key(METADATA, "getType", "()Ljava/lang/String;"), &metadata, &[]),
+                   Value::text("fabric"));
+        let children = key(CONTAINER, "getContainedMods", "()Ljava/util/Collection;");
+        let licenses = key(METADATA, "getLicense", "()Ljava/util/Collection;");
+        let aliases = key(METADATA, "getProvides", "()Ljava/util/Collection;");
+        for view in [read(&mods, &children, &container, &[]).unwrap(), read(&mods, &licenses, &metadata, &[]).unwrap(),
+                     read(&mods, &aliases, &metadata, &[]).unwrap()] {
+            assert_eq!(read(&mods, &key(COLLECTION, "size", "()I"), &view, &[]), Ok(Value::Int(0)));
+            assert_eq!(read(&mods, &key(COLLECTION, "isEmpty", "()Z"), &view, &[]), Ok(flag(true)));
+            let contains = key(COLLECTION, "contains", "(Ljava/lang/Object;)Z");
+            assert_eq!(read(&mods, &contains, &view, std::slice::from_ref(&container)), Ok(flag(false)));
+            assert!(read(&mods, &key(COLLECTION, "clear", "()V"), &view, &[]).is_err());
+            let start = key(COLLECTION, "iterator", "()Ljava/util/Iterator;");
+            let it = iterate(&mut run, &start, &view, &[]).unwrap().unwrap();
+            let has_next = key("java/util/Iterator", "hasNext", "()Z");
+            assert_eq!(iterate(&mut run, &has_next, &it, &[]), Ok(Some(flag(false))));
+        }
+    }
+
+    #[test]
+    fn aliases_resolve_the_same_container_without_changing_snapshot_or_collection_size() {
+        let mut program = program();
+        program.descriptor.provides = Arc::from([Text::from("xx"), Text::from("aa")]);
+        let m = FabricMod::from_descriptor(&program.descriptor).unwrap();
+        assert_eq!(m.ids().collect::<Vec<_>>(), ["sample", "xx", "aa"]);
+        let metadata = View::Metadata(m.clone()).value();
+        let mut state = State::default();
+        let mut run = session(&program, &mut state);
+        run.state.fabric_mods = Arc::from([m.clone()]);
+        let loader = Value::Host(Handle::Loader);
+        let lookup = key(LOADER, "getModContainer", "(Ljava/lang/String;)Ljava/util/Optional;");
+        let loaded = key(LOADER, "isModLoaded", "(Ljava/lang/String;)Z");
+        let all = key(LOADER, "getAllMods", "()Ljava/util/Collection;");
+        let list = read(&run.state.fabric_mods, &all, &loader, &[]).unwrap();
+        let size = key(COLLECTION, "size", "()I");
+        assert_eq!(read(&run.state.fabric_mods, &size, &list, &[]), Ok(Value::Int(1)));
+        for id in ["sample", "aa", "xx"] {
+            let args = [Value::text(id).unwrap()];
+            assert_eq!(read(&run.state.fabric_mods, &loaded, &loader, &args), Ok(flag(true)));
+            assert_eq!(read(&run.state.fabric_mods, &lookup, &loader, &args), Ok(View::Optional(Some(m.clone())).value()));
+        }
+        let get = key(METADATA, "getProvides", "()Ljava/util/Collection;");
+        let view = apply(&mut run, &get, &metadata, &[]).unwrap().unwrap();
+        let alias = [Value::text("aa").unwrap()];
+        for name in ["add", "remove"] {
+            let edit = key(COLLECTION, name, "(Ljava/lang/Object;)Z");
+            assert!(apply(&mut run, &edit, &view, &alias).is_err());
+        }
+        let contains = key(COLLECTION, "contains", "(Ljava/lang/Object;)Z");
+        run.fuel = 7;
+        assert!(apply(&mut run, &contains, &view, &alias).is_err());
+        run.fuel = 8;
+        assert_eq!(apply(&mut run, &contains, &view, &alias), Ok(Some(flag(true))));
+        assert_eq!(run.fuel, 0);
+        run.fuel = 11;
+        assert!(apply(&mut run, &lookup, &loader, &alias).is_err());
+        run.fuel = 12;
+        assert_eq!(apply(&mut run, &lookup, &loader, &alias), Ok(Some(View::Optional(Some(m)).value())));
+        assert_eq!(run.fuel, 0);
+        run.fuel = 32;
+        let start = key("java/lang/Iterable", "iterator", "()Ljava/util/Iterator;");
+        let it = iterate(&mut run, &start, &view, &[]).unwrap().unwrap();
+        let replacement = FabricMod::from_descriptor(&descriptor(Kind::Fabric)).unwrap();
+        run.state.fabric_mods = Arc::from([replacement]);
+        assert_eq!(apply(&mut run, &loaded, &loader, &alias), Ok(Some(flag(false))));
+        assert_eq!(apply(&mut run, &lookup, &loader, &alias), Ok(Some(View::Optional(None).value())));
+        let next = key("java/util/Iterator", "next", "()Ljava/lang/Object;");
+        for id in ["xx", "aa"] {
+            assert_eq!(iterate(&mut run, &next, &it, &[]), Ok(Some(Value::Str(id.into()))));
+        }
+        assert!(iterate(&mut run, &next, &it, &[]).is_err());
+    }
+
+    #[test]
+    fn license_iteration_preserves_snapshot_and_charges_for_membership() {
+        let mut program = program();
+        program.descriptor.licenses = Arc::from([Text::from("MIT"), Text::from("Apache-2.0")]);
+        let mut state = State::default();
+        let mut run = session(&program, &mut state);
+        let first = FabricMod::from_descriptor(&program.descriptor).unwrap();
+        let metadata = View::Metadata(first.clone()).value();
+        run.state.fabric_mods = Arc::from([first]);
+        let get = key(METADATA, "getLicense", "()Ljava/util/Collection;");
+        let licenses = apply(&mut run, &get, &metadata, &[]).unwrap().unwrap();
+        let start = key("java/lang/Iterable", "iterator", "()Ljava/util/Iterator;");
+        let it = iterate(&mut run, &start, &licenses, &[]).unwrap().unwrap();
+        let replacement = FabricMod::from_descriptor(&descriptor(Kind::Fabric)).unwrap();
+        run.state.fabric_mods = Arc::from([replacement]);
+        let next = key("java/util/Iterator", "next", "()Ljava/lang/Object;");
+        for expected in ["MIT", "Apache-2.0"] {
+            assert_eq!(iterate(&mut run, &next, &it, &[]), Ok(Some(Value::Str(expected.into()))));
+        }
+        assert!(iterate(&mut run, &next, &it, &[]).is_err());
+        let contains = key(COLLECTION, "contains", "(Ljava/lang/Object;)Z");
+        for wrong in [Value::Null, metadata, Value::Str("mit".into())] {
+            assert_eq!(apply(&mut run, &contains, &licenses, &[wrong]), Ok(Some(flag(false))));
+        }
+        for method in ["add", "remove"] {
+            let write = key(COLLECTION, method, "(Ljava/lang/Object;)Z");
+            assert!(apply(&mut run, &write, &licenses, &[Value::Str("MIT".into())]).is_err());
+        }
+        let query = [Value::Str("MIT".into())];
+        run.fuel = 1;
+        assert!(apply(&mut run, &contains, &licenses, &query).is_err());
+        run.fuel = 2;
+        assert_eq!(apply(&mut run, &contains, &licenses, &query), Ok(Some(flag(true))));
+        assert_eq!(run.fuel, 0);
     }
 
     #[test]

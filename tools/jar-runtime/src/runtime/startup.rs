@@ -28,14 +28,9 @@ impl FabricStartup {
         Ok(Self { plugin, container, budget: Budget::default(), next: 0, pending: vec![] })
     }
 
+    pub fn into_info(self) -> crate::Info { self.plugin.program.descriptor.info }
     pub fn container(&self) -> &FabricMod { &self.container }
     pub fn commands(&self) -> &[crate::Command] { self.plugin.commands() }
-
-    fn set_peers(&mut self, peers: Arc<[FabricMod]>) -> Result<()> {
-        if !peers.contains(&self.container) { return Err("нет текущего мода в списке".into()); }
-        self.plugin.update_mods(peers);
-        Ok(())
-    }
 
     /// До мира хозяину отдаются только записи журнала. Сообщения игрокам
     /// останутся отложенными до успешного запуска и проверки команд.
@@ -43,7 +38,7 @@ impl FabricStartup {
         if FabricPhase::BEFORE_WORLD.get(self.next) != Some(&phase) {
             return Err("нарушен порядок запуска мода".into());
         }
-        self.set_peers(peers)?;
+        self.plugin.update_mods(peers)?;
         let next = self.next + 1;
         self.next = usize::MAX;
         let output = self.plugin.run_part(Input::default(), &mut self.budget, |run| {
@@ -70,7 +65,7 @@ impl FabricStartup {
         if self.next != FabricPhase::BEFORE_WORLD.len() {
             return Err("мод ещё не прошёл ранние этапы запуска".into());
         }
-        self.set_peers(peers)?;
+        self.plugin.update_mods(peers)?;
         let mut output = self.plugin.run_part(Input::default(), &mut self.budget, |run| {
             run.enabling = true;
             run.fire(Hook::Start)?;

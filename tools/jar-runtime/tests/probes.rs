@@ -1,6 +1,6 @@
 //! Внешние пробы из собственных исходников Gradle. Для обычных тестов
 //! библиотеки JDK и файлы JAR не нужны.
-use mcsa_jar::{Action, Actor, Block, BukkitEvent, Dispatch, FabricPhase, FabricStartup,
+use mcsa_jar::{Action, Actor, ActorKind, Block, BukkitEvent, Dispatch, FabricPhase, FabricStartup,
     Kind, Plugin, Priority, check, inspect};
 
 fn jar(name: &str) -> Vec<u8> {
@@ -9,11 +9,11 @@ fn jar(name: &str) -> Vec<u8> {
 }
 
 fn player() -> Actor {
-    Actor { name: "Player1".into(), uuid: Some("example".into()), level: 0 }
+    Actor { name: "Player1".into(), kind: ActorKind::Player("example".into()), level: 0 }
 }
 
 fn console() -> Actor {
-    Actor { name: "Console".into(), uuid: None, level: 4 }
+    Actor { name: "Console".into(), kind: ActorKind::Console, level: 4 }
 }
 
 fn log(s: &str) -> Action { Action::Log(s.into()) }
@@ -168,6 +168,8 @@ fn fabric_bootstrap_shares_metadata_and_separates_entrypoints_from_world_events(
         let peers: std::sync::Arc<[_]> = mods.iter().map(|m| m.container().clone()).collect();
         assert!(mods[0].advance(Server, peers.clone()).is_err());
         assert!(mods[0].advance(Main, std::sync::Arc::from([])).is_err());
+        let duplicate = [peers[0].clone(), peers[0].clone()];
+        assert!(mods[0].advance(Main, duplicate.into()).is_err());
         for phase in FabricPhase::BEFORE_WORLD {
             let mut messages = Vec::new();
             for m in &mut mods { messages.extend(m.advance(phase, peers.clone()).unwrap()); }
@@ -194,6 +196,12 @@ fn fabric_bootstrap_shares_metadata_and_separates_entrypoints_from_world_events(
     let m = FabricStartup::translate(&jar("named")).unwrap();
     let container = m.container().clone();
     assert!(m.finish(std::sync::Arc::from([container])).is_err());
+    let mut m = FabricStartup::translate(&jar("named")).unwrap();
+    let own = m.container().clone();
+    for phase in FabricPhase::BEFORE_WORLD {
+        m.advance(phase, std::sync::Arc::from([own.clone()])).unwrap();
+    }
+    assert!(m.finish(std::sync::Arc::from([own.clone(), own])).is_err());
 }
 
 #[test]
@@ -208,19 +216,28 @@ fn fabric_visible_metadata_tracks_load_and_unload_and_retains_identity() {
     let iter1 = "mods iter/1/1/0/6";
     let iter2 = "mods iter/2/1/1/6";
     assert_eq!(init.actions, [log(description), log(solo), log(iter1)]);
-    let (bukkit, _) = Plugin::load(Kind::Bukkit, &jar("bukkit"), 0, 0).unwrap();
-    assert!(bukkit.fabric_mod().is_none());
     let own = p.fabric_mod().unwrap();
+    let duplicate = [own.clone(), own.clone()];
+    let (mut bukkit, _) = Plugin::load_with_mods(Kind::Bukkit, &jar("bukkit"), 0, 0, &duplicate).unwrap();
+    bukkit.update_mods(duplicate.clone().into()).unwrap();
+    assert!(bukkit.fabric_mod().is_none());
+    assert!(Plugin::load_with_mods(Kind::Fabric, &bytes, 0, 0, &duplicate).is_err());
     let (tunnels, _) = Plugin::load_with_mods(Kind::Fabric, &jar("fabric"), 0, 0, std::slice::from_ref(&own)).unwrap();
     let other = tunnels.fabric_mod().unwrap();
-    p.update_mods(vec![other.clone(), own.clone()].into());
+    p.update_mods(vec![other.clone(), own.clone()].into()).unwrap();
     assert_eq!(p.join(player()).unwrap().actions, [log(both), log(iter2), log(peer)]);
     assert_eq!(p.fabric_mod().unwrap(), own);
-    p.update_mods(vec![own.clone()].into());
+    p.update_mods(vec![own.clone()].into()).unwrap();
     assert_eq!(p.join(player()).unwrap().actions, [log(solo), log(iter1)]);
     let (replacement, out) = Plugin::load_with_mods(Kind::Fabric, &bytes, 1, 0, &[own.clone(), other]).unwrap();
     assert_eq!(out.actions, [log(description), log(both), log(iter2), log(peer)]);
-    assert_ne!(replacement.fabric_mod().unwrap(), own);
+    let fresh = replacement.fabric_mod().unwrap();
+    assert_ne!(fresh, own);
+    for invalid in [vec![], vec![fresh.clone()], vec![fresh.clone(), own.clone()], vec![own.clone(), fresh]] {
+        assert!(p.update_mods(invalid.into()).is_err());
+        assert_eq!(p.fabric_mod().unwrap(), own);
+        assert_eq!(p.join(player()).unwrap().actions, [log(solo), log(iter1)]);
+    }
 }
 
 #[test]
@@ -252,7 +269,28 @@ fn bukkit_tab_handlers_alias_permissions_executor_and_fallback() {
     assert_eq!(p.command(player(), "hx", &[]).unwrap().actions, [reply("ran-hx")]);
     assert_eq!(p.command(player(), "Hx", &[]).unwrap().actions, [reply("ran-Hx")]);
     assert_eq!(p.command(player(), "hintplain", &[]).unwrap().actions, [reply("ran-hintplain")]);
-    for arg in ["badtext", "baditem", "emit", "task"] {
+    let batch = ["batch".to_string(), "строка".to_string(), String::new()];
+    let source = ["source".to_string()];
+    for (actor, expected) in [
+        (player(), "sender/false/false/true/true/false"),
+        (console(), "sender/true/false/false/true/true"),
+        (Actor { name: "Console".into(), kind: ActorKind::CommandBlock, level: 2 },
+         "sender/false/true/false/false/false"),
+        (Actor { level: 4, ..player() }, "sender/false/false/true/true/true"),
+        (Actor { level: 0, ..console() }, "sender/true/false/false/true/false"),
+    ] {
+        assert_eq!(p.command(actor, "hx", &source).unwrap().actions, [reply(expected)]);
+    }
+    assert_eq!(p.command(player(), "Hx", &batch).unwrap().actions,
+        [reply("hints"), reply("hx"), reply("Hx"), reply("batch"), reply("строка"), reply("")]);
+    assert_eq!(p.command(console(), "hints", &batch).unwrap().actions,
+        [reply("hints"), reply("hx"), reply("hints"), reply("console"), reply("batch"), reply("строка"), reply("")]);
+    assert!(!p.command(player(), "hxo", &batch).unwrap().success);
+    for arg in ["null-array", "null-item"] {
+        let (mut p, _) = Plugin::load(Kind::Bukkit, &jar("hints"), 0, 0).unwrap();
+        assert!(p.command(player(), "hx", &[arg.into()]).is_err(), "{arg}");
+    }
+    for arg in ["badtext", "baditem", "emit", "emit-array", "task"] {
         let (mut p, _) = Plugin::load(Kind::Bukkit, &jar("hints"), 0, 0).unwrap();
         assert!(p.complete(player(), "hx", &[arg.into()]).is_err(), "{arg}");
         assert!(!p.wants_tick(u64::MAX));
@@ -315,7 +353,7 @@ fn bukkit_permissions_aliases_metadata_and_persistent_collections() {
     assert!(first.success);
     assert_eq!(first.actions, [reply("visits/vis/Player1/1/vis/1/1/true/true/false"),
                                reply("Counter /<command> 255 🚀")]);
-    let other = Actor { name: "Player2".into(), uuid: Some("two".into()), level: 1 };
+    let other = Actor { name: "Player2".into(), kind: ActorKind::Player("two".into()), level: 1 };
     assert_eq!(p.command(other, "visits", &[]).unwrap().actions,
                [reply("visits/visits/Player2/1/vis/2/2/true/true/false")]);
     assert_eq!(p.command(player(), "visits", &[]).unwrap().actions,

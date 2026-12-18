@@ -1,16 +1,18 @@
 //! Узкий интерфейс ядра. Список поддерживаемых сигнатур в bind.
 //! Нет JNI, доступа к диску, сети, процессам, рефлексии и чужим объектам.
 mod bind;
+mod arrays;
 mod boxing;
 pub(crate) mod collections;
 pub(crate) mod fabric;
 pub(crate) mod fabric_metadata;
+mod math;
 mod strings;
 pub(crate) use bind::{Builtin, constant, resolve};
 
 use crate::class::Member;
-use crate::runtime::{Action, Callback, Handle, Hook, JAVA_PLUGIN, MAX_STRING, ON_COMMAND, Object, Run, Value};
-use crate::{Command, Result};
+use crate::runtime::{Action, Callback, Handle, Hook, JAVA_PLUGIN, MAX_ACTIONS, MAX_STRING, ON_COMMAND, Object, Run, Value};
+use crate::{ActorKind, Command, Result};
 
 fn current(run: &Run<'_>, value: &Value) -> Result<()> {
     match value {
@@ -20,8 +22,14 @@ fn current(run: &Run<'_>, value: &Value) -> Result<()> {
     }
 }
 
-fn player(run: &Run<'_>) -> bool {
-    run.input.actor.as_ref().is_some_and(|p| p.uuid.is_some())
+fn bukkit_sender<'a>(run: &'a Run<'_>, value: &Value, owner: &str) -> Result<&'a crate::Actor> {
+    // У события и отправителя один номер вызова, но права есть только у отправителя.
+    // instance проверяет также срок действия ссылки и различает игрока, консоль и командный блок.
+    if run.program.descriptor.info.kind != crate::Kind::Bukkit
+        || !matches!(value, Value::Host(Handle::Actor(_))) || !instance(run, value, owner)? {
+        return Err("ожидается действующий отправитель команды Bukkit".into());
+    }
+    run.input.actor.as_ref().ok_or_else(|| "нет отправителя".into())
 }
 
 // TabExecutor объединяет исполнителя команды и обработчик подсказок.
@@ -46,6 +54,18 @@ fn string_array_type(ty: &str) -> bool {
 pub(crate) fn instance(run: &Run<'_>, v: &Value, ty: &str) -> Result<bool> {
     if *v == Value::Null { return Ok(false); }
     if ty == "java/lang/Object" { return Ok(true); }
+    // У объектов ядра нет типа массива. Прежде чем вернуть false,
+    // проверяем, что снимок относится к текущему вызову.
+    if let Value::Host(handle) = v && arrays::supported_type(ty) {
+        match handle {
+            Handle::Actor(_) | Handle::Event(_) | Handle::Connection(_) | Handle::Source(_) => current(run, v)?,
+            Handle::World(id) | Handle::Block(id) | Handle::BlockState(id) | Handle::BlockEntity(id)
+                if *id != run.state.serial || run.input.block.is_none() =>
+                    return Err("снимок блока уже недействителен".into()),
+            _ => (),
+        }
+        return Ok(false);
+    }
     Ok(match v {
         Value::Str(_) => string_type(ty),
         Value::Host(Handle::Logger | Handle::ServerLogger | Handle::NamedLogger(_)) => ty == "java/util/logging/Logger",
@@ -60,13 +80,16 @@ pub(crate) fn instance(run: &Run<'_>, v: &Value, ty: &str) -> Result<bool> {
         Value::Host(h @ (Handle::BoxedInt(_)|Handle::BoxedLong(_)|Handle::BoxedBool(_))) => boxing::instance(h, ty),
         Value::Host(Handle::Actor(_)) => {
             current(run,v)?;
+            let kind = &run.input.actor.as_ref().ok_or("нет отправителя")?.kind;
             match ty {
                 "org/bukkit/entity/Player"|"net/minecraft/server/network/ServerPlayerEntity"|
-                "net/minecraft/server/level/ServerPlayer"|"net/minecraft/world/entity/player/Player" => player(run),
+                "net/minecraft/server/level/ServerPlayer"|"net/minecraft/world/entity/player/Player" => matches!(kind, ActorKind::Player(_)),
                 "org/bukkit/command/CommandSender" => true,
-                "org/bukkit/command/ConsoleCommandSender" => !player(run),
+                "org/bukkit/conversations/Conversable" => !matches!(kind, ActorKind::CommandBlock),
+                "org/bukkit/command/ConsoleCommandSender" => matches!(kind, ActorKind::Console),
+                "org/bukkit/command/BlockCommandSender" => matches!(kind, ActorKind::CommandBlock),
                 "org/bukkit/permissions/Permissible"|"org/bukkit/permissions/ServerOperator" => true,
-                "org/bukkit/OfflinePlayer"|"org/bukkit/entity/Entity" => player(run),
+                "org/bukkit/OfflinePlayer"|"org/bukkit/entity/Entity" => matches!(kind, ActorKind::Player(_)),
                 _ => return Err(format!("неподдерживаемая проверка типа {ty}")),
             }
         }
@@ -87,6 +110,7 @@ pub(crate) fn instance(run: &Run<'_>, v: &Value, ty: &str) -> Result<bool> {
             Object::Literal { .. } => matches!(ty, "com/mojang/brigadier/builder/LiteralArgumentBuilder"|"com/mojang/brigadier/builder/ArgumentBuilder"),
             Object::Array(_) => matches!(ty, "[Ljava/lang/Object;"|"java/lang/Cloneable"|"java/io/Serializable"),
             Object::StringArray(_) => string_array_type(ty),
+            Object::PrimitiveArray(a) => a.instance(ty),
             Object::Collection(c) => c.instance(ty),
             Object::Iterator { .. } => ty == "java/util/Iterator",
         }
@@ -127,8 +151,79 @@ fn send(run: &mut Run<'_>, recipient: &Value, s: &str) -> Result<()> {
     let actor = run.input.actor.as_ref().ok_or("нет отправителя")?;
     let text = s.to_string();
     if !run.input.command.is_empty() { run.emit(Action::Reply(text)) }
-    else if let Some(uuid) = &actor.uuid { run.emit(Action::Message { uuid: uuid.clone(), text }) }
+    else if let Some(uuid) = actor.uuid() { run.emit(Action::Message { uuid: uuid.to_string(), text }) }
     else { Err("нет игрока для сообщения".into()) }
+}
+
+// CommandSender.sendMessage(String...) принимает именно String[], в том
+// числе пустой. В обоих вариантах проверяем тип и срок жизни отправителя.
+fn send_message(run: &mut Run<'_>, key: &Member, recipient: &Value, value: &Value) -> Result<()> {
+    bukkit_sender(run, recipient, &key.owner)?;
+    if key.desc.as_ref() == "(Ljava/lang/String;)V" { return send(run, recipient, value.string()?); }
+    let Object::StringArray(items) = run.state.get(value)? else {
+        return Err("sendMessage ожидает String[]".into());
+    };
+    let before = run.output.actions.len();
+    if items.len() > MAX_ACTIONS.saturating_sub(before) {
+        return Err("слишком много сообщений за вызов".into());
+    }
+    // Копируем только ссылки. Весь массив проверяется до первой отправки.
+    let messages = items.iter().map(|item| match item {
+        Value::Str(s) => Ok(s.clone()),
+        _ => Err("sendMessage ожидает строки без null".to_owned()),
+    }).collect::<Result<Vec<_>>>()?;
+    run.charge(messages.len())?;
+    for message in messages {
+        if let Err(error) = send(run, recipient, &message) {
+            run.output.actions.truncate(before);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn check_plugin_command(run: &mut Run<'_>, name: &str) -> Result<()> {
+    run.charge(run.state.commands.len())?;
+    if run.program.descriptor.info.kind != crate::Kind::Bukkit
+        || !run.state.commands.iter().any(|c| c.primary == name && c.name == name) {
+        return Err("команда не зарегистрирована".into());
+    }
+    Ok(())
+}
+
+fn executor(run: &mut Run<'_>, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    const EXECUTOR: &str = "org/bukkit/command/CommandExecutor";
+    check_plugin_command(run, name)?;
+    if args.is_empty() {
+        // До завершения onEnable основной обработчик ещё не попал в таблицу.
+        // После setExecutor(null) владельца также видно сразу.
+        let receiver = run.state.executors.get(name).map(|cb| &cb.receiver)
+            .or_else(|| run.state.roots.first()).ok_or("нет владельца команды")?;
+        if !instance(run, receiver, EXECUTOR)? { return Err("ожидается CommandExecutor".into()); }
+        return Ok(Some(receiver.clone()));
+    }
+    if !run.enabling || run.completing { return Err("setExecutor доступен при включении".into()); }
+    let [receiver] = args else { return Err("setExecutor ожидает один аргумент".into()) };
+    if *receiver == Value::Null {
+        run.state.executors.remove(name);
+        return Ok(None);
+    }
+    if !instance(run, receiver, EXECUTOR)? { return Err("ожидается CommandExecutor".into()); }
+    let callback = match run.state.get(receiver)? {
+        Object::Instance { class, .. } => {
+            let key = Member { owner: class.clone(), name: "onCommand".into(), desc: ON_COMMAND.into() };
+            if run.program.method(&key).is_none_or(|method| !method.public || method.static_) {
+                return Err("нет метода экземпляра onCommand".into());
+            }
+            Callback { receiver: receiver.clone(), method: Some(key) }
+        }
+        Object::Lambda { site, .. } if site.interface.as_ref() == EXECUTOR
+            && site.name.as_ref() == "onCommand" && site.descriptor.as_ref() == ON_COMMAND
+            && site.params == 4 && site.target.member.desc.ends_with(")Z") => Callback::function(receiver),
+        _ => return Err("неверный обработчик onCommand".into()),
+    };
+    run.state.executors.insert(name.to_owned(), callback);
+    Ok(None)
 }
 
 pub(crate) fn stringify(run: &mut Run<'_>, v: &Value, kind: u8) -> Result<String> {
@@ -171,6 +266,8 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
             text(&value)
         }
         Boxing => Ok(Some(boxing::apply(k, &this, a)?)),
+        Arrays(op) => arrays::invoke(run, k, op, &this, a),
+        Math => math::apply(k, a).map(Some),
         FabricInfo => fabric_metadata::apply(run, k, &this, a),
         Collection if this == Value::Null => Ok(Some(collections::factory(run, k, a)?)),
         Collection if matches!(k.name.as_ref(), "iterator" | "hasNext" | "next") =>
@@ -248,7 +345,7 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
         }
         PluginOwner => Ok(Some(run.state.roots.first().cloned().ok_or("нет владельца")?)),
         Server => host(Handle::Server),
-        PlayerServer => { current(run, &this)?; host(Handle::Server) }
+        PlayerServer => { bukkit_sender(run, &this, &k.owner)?; host(Handle::Server) }
         Manager => host(Handle::Manager),
         Scheduler => host(Handle::Scheduler),
         Events => { listen(run,&a[0])?; void }
@@ -268,8 +365,8 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
                 "getUsage" => text(&spec.usage),
                 "getPermission" => spec.permission.as_deref().map_or(Ok(Some(Value::Null)), text),
                 "testPermissionSilent" => {
-                    current(run, &a[0])?;
-                    bool_value(spec.allows(actor()?.level))
+                    let [who] = a else { return Err("нужен один отправитель".into()) };
+                    bool_value(spec.allows(bukkit_sender(run, who, "org/bukkit/command/CommandSender")?.level))
                 }
                 _ => Err("неизвестное поле команды".into()),
             }
@@ -279,40 +376,34 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
             run.set_tab_completer(command()?, &a[0])?;
             void
         }
-        Executor => {
-            if !run.enabling { return Err("setExecutor доступен при включении".into()); }
-            if a[0] == Value::Null {
-                // После onEnable для команды без своего исполнителя включится
-                // onCommand главного класса плагина.
-                run.state.executors.remove(command()?);
-                return void;
-            }
-            let cb = match run.state.get(&a[0])? {
-                Object::Instance { class,.. } => {
-                    let key = Member { owner: class.clone(), name: "onCommand".into(), desc: ON_COMMAND.into() };
-                    if run.program.method(&key).is_none() { return Err("нет onCommand".into()); }
-                    Callback { receiver: a[0].clone(), method: Some(key) }
-                }
-                _ => lambda(run,&a[0],4)?,
-            };
-            run.state.executors.insert(command()?.to_string(),cb);
-            void
+        CommandAliases => {
+            let name = command()?;
+            check_plugin_command(run, name)?;
+            run.charge(run.state.commands.len())?;
+            let aliases = run.state.commands.iter().filter(|c| c.primary == name && c.name != name)
+                .map(|c| c.name.as_str());
+            let list = collections::Collection::string_list(aliases)?;
+            Ok(Some(run.state.allocate(Object::Collection(list))?))
         }
+        Executor => executor(run, command()?, a),
+        Name if k.owner.starts_with("org/bukkit/") => text(&bukkit_sender(run, &this, &k.owner)?.name),
         Name => { current(run,&this)?; text(&actor()?.name) }
         Op => {
-            current(run,&this)?;
-            let level = actor()?.level;
-            bool_value(match a.first() {
-                Some(name) => run.program.descriptor.permissions.has(name.string()?, level),
-                None => level >= 4,
+            let level = bukkit_sender(run, &this, &k.owner)?.level;
+            let permissions = &run.program.descriptor.permissions;
+            bool_value(match (k.name.as_ref(), a) {
+                ("isOp", []) => level >= 4,
+                ("hasPermission", [name]) => permissions.has(name.string()?, level),
+                ("isPermissionSet", [name]) => permissions.is_set(name.string()?, level),
+                _ => return Err("неверный вызов проверки права".into()),
             })
         }
         UserId|SdkUuid => {
             current(run,&this)?;
-            let s = actor()?.uuid.as_deref().ok_or("нет UUID игрока")?;
+            let s = actor()?.uuid().ok_or("нет UUID игрока")?;
             if matches!(builtin,UserId) { host(Handle::Uuid(s.into())) } else { text(s) }
         }
-        Send => { send(run,&this,a[0].string()?)?; void }
+        SendMessage => { send_message(run, k, &this, &a[0])?; void }
         EventPlayer|Player => { current(run,&this)?; host(Handle::Actor(id)) }
         EventBlock => {
             current(run,&this)?;
@@ -442,6 +533,80 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
         }
         SdkLabel => { current(run,&this)?; text(&run.input.command) }
     }
+}
+
+#[test]
+fn permission_checks_require_the_current_sender_of_the_declared_type() -> Result<()> {
+    use crate::descriptor::Descriptor;
+    use crate::permissions::Permissions;
+    use crate::runtime::{Input, Program, State};
+    use crate::translate::Mode;
+
+    let permissions = Permissions::parse(&serde_json::json!({"permissions": {
+        "root": {"default": true, "children": {"denied": false}}
+    }}))?;
+    let mut program = Program {
+        descriptor: Descriptor {
+            info: crate::Info { name: "probe".into(), version: "1".into(), kind: crate::Kind::Bukkit },
+            display_name: "Probe".into(), description: None, licenses: Default::default(),
+            provides: Default::default(), permissions,
+            entries: vec![], commands: vec![],
+        },
+        classes: Default::default(), bindings: Default::default(),
+    };
+    let mut keys = Vec::new();
+    for owner in ["org/bukkit/command/CommandSender", "org/bukkit/permissions/Permissible",
+        "org/bukkit/command/ConsoleCommandSender", "org/bukkit/entity/Player"] {
+        for name in ["isPermissionSet", "hasPermission"] {
+            let key = Member { owner: owner.into(), name: name.into(), desc: "(Ljava/lang/String;)Z".into() };
+            assert!(resolve(&key, false, Mode::Static).is_none());
+            assert!(resolve(&key, false, Mode::Special).is_none());
+            let object = Member { desc: "(Lorg/bukkit/permissions/Permission;)Z".into(), ..key.clone() };
+            assert!(resolve(&object, false, Mode::Virtual).is_none());
+            program.bindings.insert(key.clone(), resolve(&key, false, Mode::Virtual).unwrap());
+            keys.push(key);
+        }
+    }
+    let test = Member { owner: "org/bukkit/command/Command".into(), name: "testPermissionSilent".into(),
+        desc: "(Lorg/bukkit/command/CommandSender;)Z".into() };
+    program.bindings.insert(test.clone(), resolve(&test, false, Mode::Virtual).unwrap());
+    let mut state = State::default();
+    state.commands.push(Command::new("probe")?);
+    let serial = state.serial;
+    let sender = Value::Host(Handle::Actor(serial));
+    let cmd = Value::Host(Handle::Command("probe".into()));
+    let invalid = [Value::Null, Value::Host(Handle::Actor(serial + 1)), Value::Host(Handle::Event(serial)),
+        Value::Host(Handle::Connection(serial)), Value::Host(Handle::Source(serial))];
+    for is_player in [false, true] {
+        let kind = if is_player { ActorKind::Player("player".into()) } else { ActorKind::Console };
+        let actor = crate::Actor { name: "test".into(), kind, level: 4 };
+        let mut run = Run {
+            program: &program, state: &mut state, input: Input { actor: Some(actor), ..Default::default() },
+            output: Default::default(), fuel: 500, enabling: false, completing: false,
+        };
+        for key in &keys {
+            let args = [Value::text("denied")?];
+            for bad in &invalid {
+                assert!(invoke(&mut run, key, Some(bad.clone()), &args).is_err());
+            }
+            let result = invoke(&mut run, key, Some(sender.clone()), &args);
+            if matches!((key.owner.as_ref(), is_player),
+                ("org/bukkit/entity/Player", false) | ("org/bukkit/command/ConsoleCommandSender", true)) {
+                assert!(result.is_err());
+            } else {
+                let expected = i32::from(key.name.as_ref() == "isPermissionSet");
+                assert_eq!(result?, Some(Value::Int(expected)));
+                assert!(invoke(&mut run, key, Some(sender.clone()), &[Value::Null]).is_err());
+            }
+        }
+        for bad in &invalid {
+            assert!(invoke(&mut run, &test, Some(cmd.clone()), std::slice::from_ref(bad)).is_err());
+        }
+        assert_eq!(invoke(&mut run, &test, Some(cmd.clone()), std::slice::from_ref(&sender))?, Some(Value::Int(1)));
+        run.input.actor = None;
+        assert!(invoke(&mut run, &test, Some(cmd.clone()), std::slice::from_ref(&sender)).is_err());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

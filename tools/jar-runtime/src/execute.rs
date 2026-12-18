@@ -2,6 +2,7 @@
 //! события общий счётчик работы и фиксированная граница глубины.
 use std::collections::BTreeMap;
 
+use crate::arrays::{MAX_LENGTH, PrimitiveArray};
 use crate::class::{Class, Member, Method, Type};
 use crate::runtime::{Callback, Initialization, MAX_DEPTH, MAX_STRING, Object, Run, Value};
 use crate::translate::{Call, Condition, Math, Mode, Op, Test};
@@ -364,21 +365,31 @@ impl Run<'_> {
                     let a = pop(&mut stack)?.long()?;
                     stack.push(Value::Int(a as i32));
                 }
-                Op::ArrayNew|Op::StringArrayNew => {
-                    let n = pop(&mut stack)?.int()?;
-                    if !(0..=256).contains(&n) { return Err("неверный размер массива".into()); }
-                    self.charge(n as usize)?;
-                    let values = vec![Value::Null; n as usize];
-                    let array = if matches!(op, Op::StringArrayNew) { Object::StringArray(values) }
-                        else { Object::Array(values) };
+                Op::ArrayNew|Op::StringArrayNew|Op::PrimitiveNew(_) => {
+                    let n = pop(&mut stack)?.int()? as usize;
+                    if n > MAX_LENGTH { return Err("неверный размер массива".into()); }
+                    self.charge(n)?;
+                    self.state.check_capacity(n)?;
+                    let array = match op {
+                        Op::PrimitiveNew(kind) => Object::PrimitiveArray(PrimitiveArray::new(*kind, n)?),
+                        Op::StringArrayNew => Object::StringArray(vec![Value::Null; n]),
+                        _ => Object::Array(vec![Value::Null; n]),
+                    };
                     stack.push(self.state.allocate(array)?);
                 }
                 Op::ArrayLength => {
                     let array = pop(&mut stack)?;
-                    let (Object::Array(a) | Object::StringArray(a)) = self.state.get(&array)? else {
-                        return Err("ожидается массив".into());
+                    let len = self.state.get(&array)?.array_len()?;
+                    stack.push(Value::Int(len as i32));
+                }
+                Op::PrimitiveAccess { kind, store } => {
+                    let value = if *store { Some(pop(&mut stack)?) } else { None };
+                    let at = pop(&mut stack)?.int()? as usize;
+                    let array = pop(&mut stack)?;
+                    let Object::PrimitiveArray(a) = self.state.get_mut(&array)? else {
+                        return Err("ожидается массив примитивов".into());
                     };
-                    stack.push(Value::Int(a.len() as i32));
+                    if let Some(v) = a.access(*kind, at, value)? { stack.push(v); }
                 }
                 Op::ArrayGet|Op::ArrayPut => {
                     let value = if matches!(op,Op::ArrayPut) { Some(pop(&mut stack)?) } else { None };
@@ -483,7 +494,8 @@ mod tests {
         Program {
             descriptor: crate::descriptor::Descriptor {
                 info: crate::Info { name: "probe".into(), version: "1".into(), kind: crate::Kind::Fabric },
-                display_name: "Probe".into(), description: None, permissions: Default::default(),
+                display_name: "Probe".into(), description: None, licenses: Default::default(),
+                provides: Default::default(), permissions: Default::default(),
                 entries: vec![], commands: vec![],
             },
             classes: BTreeMap::new(),
@@ -496,6 +508,146 @@ mod tests {
     fn test_run<'a>(program: &'a Program, state: &'a mut State) -> Run<'a> {
         Run { program, state, input: Default::default(), output: Default::default(),
             fuel: 50_000, enabling: false, completing: false }
+    }
+
+    #[test]
+    fn array_type_checks_reject_stale_handles_and_return_false_for_live_hosts() {
+        for kind in [crate::Kind::Bukkit, crate::Kind::Fabric] {
+            let mut program = program_with(&[]);
+            program.descriptor.info.kind = kind;
+            let mut state = State::default();
+            let mut run = test_run(&program, &mut state);
+            let id = run.state.serial;
+            let mut snapshots = vec![Handle::Actor(id), Handle::Event(id), Handle::Block(id)];
+            if kind == crate::Kind::Fabric {
+                snapshots.extend([Handle::Source(id), Handle::Connection(id), Handle::World(id),
+                    Handle::BlockState(id), Handle::BlockEntity(id)]);
+            }
+            let snapshots: Vec<_> = snapshots.into_iter().map(Value::Host).collect();
+            for value in &snapshots {
+                assert!(api::instance(&run, value, "[I").is_err());
+            }
+            run.input.actor = Some(crate::Actor { name: "Проба".into(), kind: crate::ActorKind::Player("id".into()), level: 0 });
+            run.input.command = "probe".into();
+            run.input.block = Some(crate::Block { pos: [1, 2, 3], material: "CHEST".into(), has_entity: true });
+            for ty in ["[I", "[Z", "[Ljava/lang/Object;", "[Ljava/lang/CharSequence;"] {
+                for value in &snapshots {
+                    assert_eq!(api::instance(&run, value, ty), Ok(false));
+                }
+                assert_eq!(api::instance(&run, &Value::Host(Handle::Server), ty), Ok(false));
+            }
+            run.state.serial += 1;
+            for value in &snapshots {
+                assert!(api::instance(&run, value, "[Ljava/lang/String;").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn clone_through_a_string_array_supertype_preserves_the_allocated_component() -> Result<()> {
+        let clone = |owner: &str| builtin(owner, "clone", "()Ljava/lang/Object;", Mode::Virtual);
+        for owner in ["java/lang/Object", "java/lang/Cloneable", "java/io/Serializable", "[Ljava/lang/Integer;", "[[I", "[D"] {
+            assert!(api::resolve(&clone(owner).member, false, Mode::Virtual).is_none());
+        }
+        for ty in ["java/lang/String", "java/lang/Object", "java/lang/CharSequence", "java/lang/Comparable",
+            "java/io/Serializable", "java/lang/constant/Constable", "java/lang/constant/ConstantDesc"] {
+            let call = clone(&format!("[L{ty};"));
+            assert!(api::resolve(&call.member, false, Mode::Static).is_none());
+            let program = program_with(&[&call]);
+            let mut state = State::default();
+            let mut run = test_run(&program, &mut state);
+            let item = Value::text("пример")?;
+            let original = run.state.allocate(Object::StringArray(vec![item.clone()]))?;
+            let copy = run.call(&call, vec![original.clone()], 0)?.unwrap();
+            assert_ne!(copy, original);
+            assert!(api::instance(&run, &copy, "[Ljava/lang/String;")?);
+            assert_eq!(array_access(run.state.get_mut(&copy)?, 0, None)?, Some(item.clone()));
+            assert!(array_access(run.state.get_mut(&copy)?, 0, Some(original.clone())).is_err());
+            assert_eq!(array_access(run.state.get_mut(&copy)?, 0, Some(Value::Null))?, None);
+            assert_eq!(array_access(run.state.get_mut(&original)?, 0, None)?, Some(item));
+            if ty != "java/lang/Object" {
+                let wrong = run.state.allocate(Object::Array(vec![]))?;
+                assert!(run.call(&call, vec![wrong], 0).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copying_arrays_checks_bounds_types_and_fuel_before_writing() {
+        use Value::{Int, Long, Null};
+        let call = builtin("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V", Mode::Static);
+        let program = program_with(&[&call]);
+        let mut state = State::default();
+        let initial = Value::text("x").unwrap();
+        let s = state.allocate(Object::StringArray(vec![initial.clone(), Null])).unwrap();
+        let obj = state.allocate(Object::Array(vec![Null, s.clone()])).unwrap();
+        let ints = state.allocate(Object::PrimitiveArray(PrimitiveArray::new(crate::arrays::Primitive::Int, 2).unwrap())).unwrap();
+        let mut run = test_run(&program, &mut state);
+        for values in [
+            vec![s.clone(), Int(-1), s.clone(), Int(0), Int(1)],
+            vec![s.clone(), Int(1), s.clone(), Int(0), Int(2)],
+            vec![s.clone(), Int(1), s.clone(), Int(i32::MAX), Int(1)],
+            vec![s.clone(), Int(0), s.clone(), Int(0), Int(-1)],
+            vec![s.clone(), Int(0), ints.clone(), Int(0), Int(0)],
+            vec![ints.clone(), Int(0), s.clone(), Int(0), Int(0)],
+            vec![s.clone(), Int(0), s.clone(), Int(0), Long(1)],
+            vec![Null, Int(0), s.clone(), Int(0), Int(0)],
+        ] {
+            assert!(run.call(&call, values, 0).is_err());
+        }
+        let copy = vec![obj, Int(0), s.clone(), Int(0), Int(2)];
+        run.fuel = 4 + copy.len() + 1;
+        assert!(run.call(&call, copy.clone(), 0).unwrap_err().contains("лимит"));
+        assert!(matches!(run.state.get(&s), Ok(Object::StringArray(a)) if a[0] == initial && a[1] == Null));
+        run.fuel = 100;
+        // null совместим со String, а вторая ссылка указывает на массив.
+        assert!(run.call(&call, copy, 0).unwrap_err().contains("тип элемента"));
+        assert!(matches!(run.state.get(&s), Ok(Object::StringArray(a)) if a == &[Null, Null]));
+        assert_eq!(run.call(&call, vec![s.clone(), Int(2), s, Int(2), Int(0)], 0), Ok(None));
+    }
+
+    #[test]
+    fn primitive_arrays_are_typed_and_clone_respects_the_heap_limit() {
+        use crate::arrays::Primitive::{Byte, Int};
+        let mut state = State::default();
+        let clone = builtin("[I", "clone", "()Ljava/lang/Object;", Mode::Virtual);
+        let copy = builtin("java/util/Arrays", "copyOfRange", "([III)[I", Mode::Static);
+        let fill = builtin("java/util/Arrays", "fill", "([IIII)V", Mode::Static);
+        let program = program_with(&[&clone, &copy, &fill]);
+        let a = state.allocate(Object::PrimitiveArray(PrimitiveArray::new(Int, 2).unwrap())).unwrap();
+        let b = state.allocate(Object::PrimitiveArray(PrimitiveArray::new(Byte, 2).unwrap())).unwrap();
+        let mut run = test_run(&program, &mut state);
+        assert!(run.call(&clone, vec![b.clone()], 0).is_err());
+        for (arr, start, end) in [(b, 0, 0), (a.clone(), 1, 0), (a.clone(), -1, 1), (a.clone(), 0, 3)] {
+            assert!(run.call(&fill, vec![arr, Value::Int(start), Value::Int(end), Value::Int(5)], 0).is_err());
+        }
+        for (start,end) in [(3,3), (0,257), (1,0), (-1,0), (0,i32::MAX)] {
+            assert!(run.call(&copy, vec![a.clone(), Value::Int(start), Value::Int(end)], 0).is_err());
+        }
+        assert!(matches!(run.state.get(&a), Ok(Object::PrimitiveArray(array)) if array.data.as_ref() == [0,0]));
+        run.state.allocate(Object::Array(vec![Value::Null; crate::runtime::MAX_VALUES - 5])).unwrap();
+        assert!(run.call(&clone, vec![a.clone()], 0).unwrap_err().contains("лимит"));
+        let one = run.call(&copy, vec![a, Value::Int(2), Value::Int(3)], 0).unwrap().unwrap();
+        assert!(matches!(run.state.get(&one), Ok(Object::PrimitiveArray(array)) if array.data.as_ref() == [0]));
+    }
+
+    #[test]
+    fn utf16_array_ranges_validate_the_destination_and_surrogate_pairs() {
+        use Value::Int;
+        let to_chars = builtin("java/lang/String", "toCharArray", "()[C", Mode::Virtual);
+        let get = builtin("java/lang/String", "getChars", "(II[CI)V", Mode::Virtual);
+        let of = builtin("java/lang/String", "valueOf", "([CII)Ljava/lang/String;", Mode::Static);
+        let program = program_with(&[&to_chars, &get, &of]);
+        let mut state = State::default();
+        let mut run = test_run(&program, &mut state);
+        let source = Value::text("а🚀я").unwrap();
+        let array = run.call(&to_chars, vec![source.clone()], 0).unwrap().unwrap();
+        assert!(run.call(&to_chars, vec![Value::text("🚀".repeat(129)).unwrap()], 0).is_err());
+        assert!(run.call(&get, vec![source.clone(), Int(0), Int(3), array.clone(), Int(2)], 0).is_err());
+        assert!(run.call(&get, vec![source.clone(), Int(3), Int(1), array.clone(), Int(0)], 0).is_err());
+        assert!(run.call(&of, vec![array.clone(), Int(1), Int(1)], 0).unwrap_err().contains("суррогат"));
+        assert_eq!(run.call(&of, vec![array, Int(0), Int(4)], 0), Ok(Some(source)));
     }
 
     #[test]
