@@ -61,11 +61,13 @@ pub(crate) fn resolve(key: &Member, subclass: bool, mode: Mode) -> Option<Builti
         ("java/util/Objects","requireNonNull","(Ljava/lang/Object;)Ljava/lang/Object;") => Require,
         ("java/lang/String","valueOf","(I)Ljava/lang/String;"|"(J)Ljava/lang/String;"|"(Z)Ljava/lang/String;"|
             "(C)Ljava/lang/String;"|"(Ljava/lang/Object;)Ljava/lang/String;") => Text,
-        ("java/lang/StringBuilder","<init>","()V"|"(Ljava/lang/String;)V") |
+        ("java/lang/StringBuilder","<init>","()V"|"(I)V"|"(Ljava/lang/String;)V"|
+            "(Ljava/lang/CharSequence;)V") if mode == Mode::Special => Buffer,
         ("java/lang/StringBuilder","append","(I)Ljava/lang/StringBuilder;"|"(J)Ljava/lang/StringBuilder;"|
             "(Ljava/lang/String;)Ljava/lang/StringBuilder;"|"(Ljava/lang/Object;)Ljava/lang/StringBuilder;"|
+            "(Ljava/lang/CharSequence;)Ljava/lang/StringBuilder;"|"(Ljava/lang/CharSequence;II)Ljava/lang/StringBuilder;"|
             "(Z)Ljava/lang/StringBuilder;"|"(C)Ljava/lang/StringBuilder;") |
-        ("java/lang/StringBuilder","toString","()Ljava/lang/String;") => Buffer,
+        ("java/lang/StringBuilder","toString","()Ljava/lang/String;") if mode == Mode::Virtual => Buffer,
         ("java/io/PrintStream","println","(Ljava/lang/String;)V"|"(I)V"|"(Z)V"|"()V"|"(Ljava/lang/Object;)V") => Print,
         ("java/util/logging/Logger","getLogger","(Ljava/lang/String;)Ljava/util/logging/Logger;") |
         ("org/slf4j/LoggerFactory","getLogger","(Ljava/lang/String;)Lorg/slf4j/Logger;") |

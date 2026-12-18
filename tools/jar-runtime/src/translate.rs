@@ -60,6 +60,12 @@ impl Condition {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Math { Add, Sub, Mul, Div, Rem, Shl, Shr, UnsignedShr, And, Or, Xor }
 
+impl Math {
+    pub fn is_shift(self) -> bool {
+        matches!(self, Self::Shl | Self::Shr | Self::UnsignedShr)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Op {
     Null,
@@ -67,12 +73,16 @@ pub(crate) enum Op {
     Load(usize, Type),
     Store(usize, Type),
     Increment(usize, i32),
-    Duplicate,
+    Duplicate { slots: usize, under: usize },
     Drop,
     DropTwo,
     Swap,
     Math(Math),
+    LongMath(Math),
     Negate,
+    LongNegate,
+    LongCompare,
+    Narrow(u8),
     IntToLong,
     LongToInt,
     ArrayLength,
@@ -234,20 +244,36 @@ pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budge
             0x53 => Op::ArrayPut,
             0x57 => Op::Drop,
             0x58 => Op::DropTwo,
-            0x59 => Op::Duplicate,
+            // JVMS §6.5. dup, dup_x1, dup_x2 и те же три варианта для двух слотов.
+            0x59..=0x5e => {
+                let form = usize::from(byte - 0x59);
+                Op::Duplicate { slots: 1 + form / 3, under: form % 3 }
+            }
             0x5f => Op::Swap,
             0x60 => Op::Math(Math::Add),
+            0x61 => Op::LongMath(Math::Add),
             0x64 => Op::Math(Math::Sub),
+            0x65 => Op::LongMath(Math::Sub),
             0x68 => Op::Math(Math::Mul),
+            0x69 => Op::LongMath(Math::Mul),
             0x6c => Op::Math(Math::Div),
+            0x6d => Op::LongMath(Math::Div),
             0x70 => Op::Math(Math::Rem),
+            0x71 => Op::LongMath(Math::Rem),
             0x74 => Op::Negate,
+            0x75 => Op::LongNegate,
             0x78 => Op::Math(Math::Shl),
+            0x79 => Op::LongMath(Math::Shl),
             0x7a => Op::Math(Math::Shr),
+            0x7b => Op::LongMath(Math::Shr),
             0x7c => Op::Math(Math::UnsignedShr),
+            0x7d => Op::LongMath(Math::UnsignedShr),
             0x7e => Op::Math(Math::And),
+            0x7f => Op::LongMath(Math::And),
             0x80 => Op::Math(Math::Or),
+            0x81 => Op::LongMath(Math::Or),
             0x82 => Op::Math(Math::Xor),
+            0x83 => Op::LongMath(Math::Xor),
             0x84 => {
                 let idx = usize::from(r.u8()?);
                 if idx >= locals { return Err("iinc за пределами кадра".into()); }
@@ -255,6 +281,10 @@ pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budge
             }
             0x85 => Op::IntToLong,
             0x88 => Op::LongToInt,
+            0x91 => Op::Narrow(b'B'),
+            0x92 => Op::Narrow(b'C'),
+            0x93 => Op::Narrow(b'S'),
+            0x94 => Op::LongCompare,
             0x99..=0xa7|0xc6|0xc7 => {
                 let tests = [Test::Eq,Test::Ne,Test::Lt,Test::Ge,Test::Gt,Test::Le];
                 let cond = match byte {
@@ -339,9 +369,13 @@ impl Op {
             Self::Drop|Self::Switch(..) => (1,0),
             Self::DropTwo => (2,0),
             Self::Increment(..) => (0,0),
-            Self::Duplicate => (1,2),
+            Self::Duplicate { slots, under } => (slots + under, 2 * slots + under),
             Self::Swap => (2,2),
             Self::Math(_)|Self::ArrayGet => (2,1),
+            Self::LongMath(op) => (if op.is_shift() { 3 } else { 4 }, 2),
+            Self::LongNegate => (2,2),
+            Self::LongCompare => (4,1),
+            Self::Narrow(_) => (1,1),
             Self::ArrayPut => (3,0),
             Self::Cast(_)|Self::InstanceOf(_)|Self::ArrayNew|Self::StringArrayNew|Self::ArrayLength|Self::Negate => (1,1),
             Self::IntToLong => (1,2),
@@ -393,6 +427,31 @@ pub(crate) fn check_flow(ops: &[Op], max_stack: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_copies_shifts_and_comparisons_validate_the_slot_limit() {
+        let shifted = [
+            Op::Const(Literal::Long(2)), Op::Const(Literal::Integer(3)),
+            Op::LongMath(Math::Shl), Op::Return(Type::Long),
+        ];
+        assert!(check_flow(&shifted, 3).is_ok());
+        assert!(check_flow(&shifted, 2).is_err());
+        let compared = [
+            Op::Const(Literal::Long(2)), Op::Duplicate { slots: 2, under: 0 },
+            Op::LongNegate, Op::LongCompare, Op::Return(Type::Int),
+        ];
+        assert!(check_flow(&compared, 4).is_ok());
+        assert!(check_flow(&compared, 3).is_err());
+        let short = [
+            Op::Const(Literal::Long(2)), Op::Const(Literal::Integer(3)),
+            Op::LongMath(Math::Add), Op::Return(Type::Long),
+        ];
+        assert!(check_flow(&short, 4).is_err());
+        let missing = [Op::Const(Literal::Long(2)), Op::Duplicate { slots: 2, under: 1 },
+            Op::DropTwo, Op::Return(Type::Long)];
+        assert!(check_flow(&missing, 5).is_err());
+    }
+
     #[test]
     fn wide_operands_count_as_two_stack_slots() {
         let ops = [Op::Const(Literal::Long(1)), Op::Return(Type::Long)];

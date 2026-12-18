@@ -22,6 +22,23 @@ fn message(s: &str) -> Action { Action::Message { uuid: "example".into(), text: 
 
 #[test]
 #[ignore = "Gradle probes"]
+fn translated_values_match_the_same_class_on_java() {
+    let dir = std::env::var_os("MCSA_PROBE_JARS").expect("задайте MCSA_PROBE_JARS");
+    let expected = std::fs::read_to_string(std::path::PathBuf::from(dir).join("values.tsv")).unwrap();
+    assert_eq!(expected.lines().count(), 256);
+    let (mut plugin, _) = Plugin::load(Kind::Bukkit, &jar("values"), 0, 0).unwrap();
+    for (i, row) in expected.lines().enumerate() {
+        let (index, text) = row.split_once('\t').unwrap();
+        assert_eq!(index, i.to_string());
+        let result = plugin.command(console(), "valprobe", &[index.to_owned()])
+            .unwrap_or_else(|e| panic!("проба {index}: {e}"));
+        assert!(result.success, "проба {i}");
+        assert_eq!(result.actions, [reply(text)], "проба {i}");
+    }
+}
+
+#[test]
+#[ignore = "Gradle probes"]
 fn bukkit_priority_order_and_cancellation_cross_plugin_boundaries() {
     for order in [["order-a", "order-b"], ["order-b", "order-a"]] {
         let mut plugins = order.map(|name| Plugin::load(Kind::Bukkit, &jar(name), 0, 0).unwrap().0);

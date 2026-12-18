@@ -2,7 +2,7 @@
 //! Поиск линейный, без вызова кода плагина из equals или hashCode.
 use crate::Result;
 use crate::class::Member;
-use crate::runtime::{Handle, Object, Run, State, Value};
+use crate::runtime::{Handle, MAX_DEPTH, MAX_STRING, Object, Run, State, Value};
 use crate::translate::Mode;
 use super::fabric_metadata::View;
 
@@ -124,6 +124,48 @@ fn scalar(value: &Value) -> Result<()> {
 }
 
 fn flag(value: bool) -> Option<Value> { Some(Value::Int(i32::from(value))) }
+
+// Формат AbstractCollection.toString и AbstractMap.toString. Вложенные
+// значения пишем в общий буфер без вызова произвольного кода плагина.
+pub(crate) fn render(state: &State, value: &Value, fuel: &mut usize) -> Result<String> {
+    fn append(out: &mut String, s: &str) -> Result<()> {
+        if s.len() > MAX_STRING - out.len() { return Err("слишком длинная строка".into()); }
+        out.push_str(s);
+        Ok(())
+    }
+
+    fn visit(state: &State, value: &Value, fuel: &mut usize, path: &mut Vec<usize>, out: &mut String) -> Result<()> {
+        let Value::Ref(id) = value else {
+            return match value {
+                Value::Str(s) | Value::Host(Handle::Uuid(s) | Handle::GameText(s) | Handle::Material(s)) => append(out, s),
+                _ => append(out, &value.display()?),
+            };
+        };
+        let collection = match state.get(value)? {
+            Object::Buffer(s) => return append(out, s),
+            Object::Collection(c) if c.initialized => c,
+            _ => return Err("неподдерживаемое преобразование объекта в строку".into()),
+        };
+        if path.len() >= MAX_DEPTH { return Err("слишком глубокая вложенность коллекций".into()); }
+        if path.contains(id) { return Err("цикл при преобразовании коллекции в строку".into()); }
+        path.push(*id);
+        let map = collection.kind == Kind::Map;
+        let (open, close, direct) = if map { ("{", "}", "(this Map)") } else { ("[", "]", "(this Collection)") };
+        append(out, open)?;
+        for (i, item) in collection.values().iter().enumerate() {
+            *fuel = fuel.checked_sub(1).ok_or("превышен лимит операций JAR")?;
+            if i != 0 { append(out, if map && i % 2 == 1 { "=" } else { ", " })?; }
+            if item == value { append(out, direct)?; }
+            else { visit(state, item, fuel, path, out)?; }
+        }
+        path.pop();
+        append(out, close)
+    }
+
+    let mut out = String::new();
+    visit(state, value, fuel, &mut Vec::new(), &mut out)?;
+    Ok(out)
+}
 
 // Итератор занимает один слот. Для Java удерживаем ссылку на исходную
 // коллекцию, для Fabric — уже выданный неизменяемый снимок без копии списка.
@@ -409,6 +451,62 @@ mod tests {
     }
 
     fn text(s: &str) -> Value { Value::text(s).unwrap() }
+
+    #[test]
+    fn render_handles_shared_values_and_charges_each_visit() {
+        with_run(|run| {
+            let list = run.state.allocate(Object::Collection(empty(ARRAY_LIST))).unwrap();
+            let map = run.state.allocate(Object::Collection(empty(HASH_MAP))).unwrap();
+            let set = run.state.allocate(Object::Collection(empty(HASH_SET))).unwrap();
+            let buffer = run.state.allocate(Object::Buffer("текст".into())).unwrap();
+            run.state.collection(&map, &member(MAP, "put", TWO_OBJ), &[text("v"), buffer]).unwrap();
+            run.state.collection(&set, &member(SET, "add", OBJ_BOOL), &[Host(Handle::BoxedBool(true))]).unwrap();
+            let readonly = factory(run, &member(LIST, "of", "(Ljava/lang/Object;)Ljava/util/List;"), &[set]).unwrap();
+            for item in [text("A"), Null, map.clone(), map, readonly] {
+                run.state.collection(&list, &member(LIST, "add", OBJ_BOOL), &[item]).unwrap();
+            }
+            let mut fuel = 11;
+            assert_eq!(render(run.state, &list, &mut fuel).unwrap(), "[A, null, {v=текст}, {v=текст}, [[true]]]");
+            assert_eq!(fuel, 0);
+            assert!(render(run.state, &list, &mut fuel).is_err());
+        });
+    }
+
+    #[test]
+    fn render_marks_direct_self_and_rejects_indirect_cycles_and_unknown_objects() {
+        let mut state = State::default();
+        let mut fuel = 100;
+        let list = state.allocate(Object::Collection(empty(ARRAY_LIST))).unwrap();
+        let map = state.allocate(Object::Collection(empty(HASH_MAP))).unwrap();
+        let add = member(LIST, "add", OBJ_BOOL);
+        let put = member(MAP, "put", TWO_OBJ);
+        state.collection(&list, &add, std::slice::from_ref(&list)).unwrap();
+        state.collection(&map, &put, &[Null, map.clone()]).unwrap();
+        assert_eq!(render(&state, &list, &mut fuel).unwrap(), "[(this Collection)]");
+        assert_eq!(render(&state, &map, &mut fuel).unwrap(), "{null=(this Map)}");
+        state.collection(&map, &put, &[Null, list.clone()]).unwrap();
+        state.collection(&list, &add, &[map]).unwrap();
+        assert!(render(&state, &list, &mut fuel).is_err());
+        let array = state.allocate(Object::Array(vec![])).unwrap();
+        assert!(render(&state, &array, &mut fuel).is_err());
+    }
+
+    #[test]
+    fn render_bounds_utf8_bytes_and_collection_depth() {
+        with_run(|run| {
+            let single = member(COLLECTIONS, "singletonList", "(Ljava/lang/Object;)Ljava/util/List;");
+            let mut fuel = 1000;
+            let full = factory(run, &single, &[text(&"я".repeat((MAX_STRING - 2) / 2))]).unwrap();
+            assert_eq!(render(run.state, &full, &mut fuel).unwrap().len(), MAX_STRING);
+            let long = factory(run, &single, &[text(&"x".repeat(MAX_STRING - 1))]).unwrap();
+            assert!(render(run.state, &long, &mut fuel).is_err());
+            let mut nested = Null;
+            for _ in 0..MAX_DEPTH { nested = factory(run, &single, &[nested]).unwrap(); }
+            assert!(render(run.state, &nested, &mut fuel).is_ok());
+            let too_deep = factory(run, &single, &[nested]).unwrap();
+            assert!(render(run.state, &too_deep, &mut fuel).is_err());
+        });
+    }
 
     fn with_run(test: impl FnOnce(&mut Run<'_>)) {
         let program = crate::runtime::Program {

@@ -64,7 +64,7 @@ fn public_api_sample() {
     assert_eq!(bukkit, (101, 7, 272));
     assert_eq!(fabric, (13, 16, 107));
     assert_eq!(fields, (15, 0, 61));
-    assert_eq!(java, (98, 0, 98));
+    assert_eq!(java, (115, 0, 115));
     assert_eq!(collections, (108, 0, 108));
     assert_eq!(optional, (5, 0, 5));
 }

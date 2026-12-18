@@ -826,7 +826,7 @@ mod tests {
         let builder = "java/lang/StringBuilder";
         let constructor = Call::new(key(builder, "<init>", "()V"), Mode::Special).unwrap();
         let mut ops = vec![
-            Op::New(builder.into()), Op::Duplicate, Op::Call(Box::new(constructor)),
+            Op::New(builder.into()), Op::Duplicate { slots: 1, under: 0 }, Op::Call(Box::new(constructor)),
             Op::Field { key: field.clone(), write: true, static_: true },
         ];
         if fail {

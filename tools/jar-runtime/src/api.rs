@@ -131,10 +131,11 @@ fn send(run: &mut Run<'_>, recipient: &Value, s: &str) -> Result<()> {
     else { Err("нет игрока для сообщения".into()) }
 }
 
-pub(crate) fn stringify(v: &Value, kind: u8) -> Result<String> {
+pub(crate) fn stringify(run: &mut Run<'_>, v: &Value, kind: u8) -> Result<String> {
     match kind {
         b'Z' => Ok((v.int()? != 0).to_string()),
         b'C' => char::from_u32(u32::from(v.int()? as u16)).map(|c| c.to_string()).ok_or_else(|| "непарный суррогат".into()),
+        b'L' | b'[' if matches!(v, Value::Ref(_)) => collections::render(run.state, v, &mut run.fuel),
         _ => v.display(),
     }
 }
@@ -148,7 +149,13 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
     let host = |h| Ok(Some(Value::Host(h)));
     let text = |s: &str| Value::text(s).map(Some);
     let bool_value = |value| Ok(Some(Value::Int(i32::from(value))));
-    let kind = || k.desc.as_bytes()[1];
+    let first_text = |run: &mut Run<'_>, value: &Value| {
+        // append(String) и println(String) не вызывают toString у других объектов.
+        if k.desc.starts_with("(Ljava/lang/String;") && !matches!(value, Value::Str(_) | Value::Null) {
+            return Err("ожидается строка или null".into());
+        }
+        stringify(run, value, k.desc.as_bytes()[1])
+    };
     let actor = || run.input.actor.as_ref().ok_or_else(|| "нет отправителя".to_string());
     let command = || match &this {
         Value::Host(Handle::Command(name)) => Ok(name.as_ref()),
@@ -159,7 +166,7 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
         Require if a[0] == Value::Null => Err("requireNonNull получил null".into()),
         Require => Ok(Some(a[0].clone())),
         Text => {
-            let value = stringify(&a[0],kind())?;
+            let value = first_text(run, &a[0])?;
             run.charge(value.len() / 8)?;
             text(&value)
         }
@@ -175,28 +182,33 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
             run.state.collection(&this, k, a)
         }
         StringOp => {
-            run.charge(strings::cost(&this, a))?;
-            Ok(Some(strings::apply(k, &this, a)?))
+            run.charge(strings::cost(run.state, k, &this, a)?)?;
+            Ok(Some(strings::apply(run.state, k, &this, a)?))
         }
         Buffer => {
+            let Object::Buffer(buffer) = run.state.get(&this)? else { return Err("ожидается StringBuilder".into()) };
+            if k.desc.as_ref() == "(I)V" {
+                // Начальная ёмкость не задаёт длину и не требует немедленного выделения памяти.
+                if a[0].int()? < 0 { return Err("отрицательная ёмкость StringBuilder".into()); }
+                return void;
+            }
             // В отличие от append(String), конструктор не принимает null.
             if k.name.as_ref() == "<init>" && matches!(a, [Value::Null]) {
                 return Err("конструктор StringBuilder не принимает null".into());
             }
             if k.name.as_ref() == "toString" {
-                let Object::Buffer(s) = run.state.get(&this)? else { return Err("ожидается StringBuilder".into()) };
-                let value = Value::text(s.as_str())?;
-                run.charge(s.len() / 8)?;
+                let value = Value::text(buffer.as_str())?;
+                run.charge(buffer.len() / 8)?;
                 return Ok(Some(value));
             }
-            if let Some(value) = a.first() {
-                let suffix = stringify(value,kind())?;
-                run.charge(suffix.len() / 8)?;
+            if let [value, rest @ ..] = a {
+                let (suffix, scan) = if k.desc.starts_with("(Ljava/lang/CharSequence;") {
+                    strings::append_sequence(run.state, value, rest)?
+                } else { (first_text(run, value)?, 0) };
+                run.charge(scan + suffix.len() / 8)?;
                 let Object::Buffer(s) = run.state.get_mut(&this)? else { return Err("ожидается StringBuilder".into()) };
                 if s.len() + suffix.len() > MAX_STRING { return Err("слишком длинная строка".into()); }
                 s.push_str(&suffix);
-            } else if !matches!(run.state.get(&this)?, Object::Buffer(_)) {
-                return Err("ожидается StringBuilder".into());
             }
             if k.name.as_ref() == "<init>" { void } else { Ok(Some(this)) }
         }
@@ -210,8 +222,12 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
             _ => Err("getLogger ожидает имя журнала, получен null или неверный тип".into()),
         },
         Log|Print => {
-            let mut s = a.first().map(|v| stringify(v,kind())).transpose()?.unwrap_or_default();
-            if let Some(value) = a.get(1) { s = s.replacen("{}",&value.display()?,1); }
+            let mut s = a.first().map(|v| first_text(run, v)).transpose()?.unwrap_or_default();
+            if let Some(value) = a.get(1) && let Some(at) = s.find("{}") {
+                let replacement = stringify(run, value, b'L')?;
+                if s.len() - 2 + replacement.len() > MAX_STRING { return Err("слишком длинное сообщение JAR".into()); }
+                s.replace_range(at..at + 2, &replacement);
+            }
             run.emit(Action::Log(s))?;
             void
         }

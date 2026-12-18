@@ -3,10 +3,12 @@
 //! суррогат, но charAt и поиск по числовому коду различают обе части пары.
 use crate::Result;
 use crate::class::Member;
-use crate::runtime::{Handle, MAX_STRING, Value};
+use crate::runtime::{Handle, MAX_STRING, Object, State, Value};
 use crate::translate::Mode;
 
 const STRING: &str = "java/lang/String";
+const BUILDER: &str = "java/lang/StringBuilder";
+const SEQUENCE: &str = "java/lang/CharSequence";
 const UUID: &str = "java/util/UUID";
 const INTEGER: &str = "java/lang/Integer";
 const LONG: &str = "java/lang/Long";
@@ -19,9 +21,11 @@ pub(super) fn resolve(k: &Member, mode: Mode) -> bool {
     let (owner, name, desc) = (k.owner.as_ref(), k.name.as_ref(), k.desc.as_ref());
     match mode {
         Mode::Virtual => matches!((owner, name, desc),
-            (STRING | UUID, "toString", "()Ljava/lang/String;") |
-            (STRING, "isEmpty" | "isBlank", "()Z") |
-            (STRING, "length" | "hashCode", "()I") |
+            (STRING | SEQUENCE | UUID, "toString", "()Ljava/lang/String;") |
+            (STRING | BUILDER | SEQUENCE, "isEmpty", "()Z") |
+            (STRING | BUILDER | SEQUENCE, "length", "()I") |
+            (STRING, "isBlank", "()Z") |
+            (STRING, "hashCode", "()I") |
             (STRING, "equals", "(Ljava/lang/Object;)Z") |
             (STRING, "contains", "(Ljava/lang/CharSequence;)Z") |
             (STRING, "equalsIgnoreCase" | "startsWith" | "endsWith", "(Ljava/lang/String;)Z") |
@@ -30,9 +34,10 @@ pub(super) fn resolve(k: &Member, mode: Mode) -> bool {
             (STRING, "trim" | "strip" | "stripLeading" | "stripTrailing" |
                 "toLowerCase" | "toUpperCase", "()Ljava/lang/String;") |
             (STRING, "concat", "(Ljava/lang/String;)Ljava/lang/String;") |
-            (STRING, "charAt", "(I)C") |
-            (STRING, "codePointAt", "(I)I") |
-            (STRING, "substring", "(I)Ljava/lang/String;" | "(II)Ljava/lang/String;") |
+            (STRING | BUILDER | SEQUENCE, "charAt", "(I)C") |
+            (STRING | BUILDER, "codePointAt", "(I)I") |
+            (STRING | BUILDER, "substring", "(I)Ljava/lang/String;" | "(II)Ljava/lang/String;") |
+            (STRING | BUILDER | SEQUENCE, "subSequence", "(II)Ljava/lang/CharSequence;") |
             (STRING, "indexOf" | "lastIndexOf", "(I)I" | "(II)I" |
                 "(Ljava/lang/String;)I" | "(Ljava/lang/String;I)I") |
             (STRING, "replace", "(CC)Ljava/lang/String;" |
@@ -54,16 +59,50 @@ pub(super) fn resolve(k: &Member, mode: Mode) -> bool {
     }
 }
 
-pub(super) fn cost(this: &Value, args: &[Value]) -> usize {
-    let len = |v: &Value| v.string().map_or(0, str::len);
-    // Даже при коротком шаблоне учитываем возможное расширение при replace.
-    let growth = match args {
-        [Value::Str(from), Value::Str(to)] if to.len() > from.len() => {
-            (1 + len(this) / from.len().max(1)).saturating_mul(to.len()).min(MAX_STRING)
-        }
-        _ => 0,
+// В перегрузках с CharSequence читаем текущее содержимое StringBuilder
+// без копии и вызова гостевого кода. String.equals(Object) сюда не попадает.
+fn sequence<'a>(state: &'a State, value: &'a Value) -> Result<&'a str> {
+    let s = if let Value::Str(s) = value {
+        s.as_ref()
+    } else {
+        let Object::Buffer(s) = state.get(value)? else {
+            return Err("ожидается строка или StringBuilder".into());
+        };
+        s.as_str()
     };
-    (len(this) + args.iter().map(len).sum::<usize>() + growth) / 16
+    if s.len() > MAX_STRING { return Err(TOO_LONG.into()); }
+    Ok(s)
+}
+
+pub(super) fn append_sequence(state: &State, source: &Value, range: &[Value]) -> Result<(String, usize)> {
+    let s = if *source == Value::Null { "null" } else { sequence(state, source)? };
+    match range {
+        [] => Ok((s.to_owned(), 0)),
+        [start, end] => {
+            // Срез в единицах UTF-16 читается до изменения приёмника, в том числе при append(this, ...).
+            let part = substring(s, start.int()?, Some(end.int()?))?;
+            Ok((part.string()?.to_owned(), s.len() / 16))
+        }
+        _ => Err("неверные границы append".into()),
+    }
+}
+
+pub(super) fn cost(state: &State, k: &Member, this: &Value, args: &[Value]) -> Result<usize> {
+    let n = match k.owner.as_ref() {
+        BUILDER | SEQUENCE => sequence(state, this)?.len(),
+        _ => this.string().map_or(0, str::len),
+    };
+    if k.desc.starts_with("(Ljava/lang/CharSequence;") {
+        let [first, rest @ ..] = args else { return Err("нет аргумента CharSequence".into()) };
+        let from = sequence(state, first)?.len();
+        let to = rest.first().map(|v| sequence(state, v)).transpose()?.map_or(0, str::len);
+        // Пустой шаблон допускает вставку и в конце строки.
+        let growth = if to > from {
+            ((1 + n / from.max(1)) * to).min(MAX_STRING)
+        } else { 0 };
+        return Ok((n + from + to + growth) / 16);
+    }
+    Ok((n + args.iter().map(|v| v.string().map_or(0, str::len)).sum::<usize>()) / 16)
 }
 
 fn whitespace(c: char) -> bool {
@@ -233,7 +272,7 @@ fn number(name: &str, value: &Value, radix: i32) -> Result<Value> {
 
 fn boolean(b: bool) -> Value { Value::Int(i32::from(b)) }
 
-pub(super) fn apply(k: &Member, this: &Value, args: &[Value]) -> Result<Value> {
+pub(super) fn apply(state: &State, k: &Member, this: &Value, args: &[Value]) -> Result<Value> {
     let name = k.name.as_ref();
     match (k.owner.as_ref(), name, args) {
         (UUID, "toString", []) => return match this {
@@ -248,12 +287,17 @@ pub(super) fn apply(k: &Member, this: &Value, args: &[Value]) -> Result<Value> {
             return if name.starts_with("parse") { parse(name, a.string()?, radix) }
             else { number(name, a, radix) };
         }
-        (STRING, _, _) => (),
+        (STRING | BUILDER | SEQUENCE, _, _) => (),
         _ => return Err("неизвестная операция Java".into()),
     }
-    let s = this.string()?;
+    let s = match k.owner.as_ref() {
+        STRING => this.string()?,
+        BUILDER if !matches!(this, Value::Ref(_)) => return Err("ожидается StringBuilder".into()),
+        _ => sequence(state, this)?,
+    };
     match (name, args) {
-        ("toString", []) => Ok(this.clone()),
+        ("toString", []) if matches!(this, Value::Str(_)) => Ok(this.clone()),
+        ("toString", []) => Value::text(s),
         ("equals", [a]) => Ok(boolean(this == a)),
         ("equalsIgnoreCase", [a]) => Ok(boolean(matches!(a, Value::Str(t) if
             t.encode_utf16().count() == s.encode_utf16().count() && s.chars().map(fold).eq(t.chars().map(fold))))),
@@ -266,7 +310,7 @@ pub(super) fn apply(k: &Member, this: &Value, args: &[Value]) -> Result<Value> {
             Ok(boolean(prefix.encode_utf16().all(|c| chars.next() == Some(c))))
         }
         ("endsWith", [a]) => Ok(boolean(s.ends_with(a.string()?))),
-        ("contains", [a]) => Ok(boolean(s.contains(a.string()?))),
+        ("contains", [a]) => Ok(boolean(s.contains(sequence(state, a)?))),
         ("trim", []) => Value::text(s.trim_matches(|c| c <= '\u{20}')),
         ("strip", []) => Value::text(s.trim_matches(whitespace)),
         ("stripLeading", []) => Value::text(s.trim_start_matches(whitespace)),
@@ -292,14 +336,14 @@ pub(super) fn apply(k: &Member, this: &Value, args: &[Value]) -> Result<Value> {
             let c = char::decode_utf16(s.encode_utf16().skip(i)).next().ok_or(INDEX)?;
             Ok(Value::Int(c.map_or_else(|e| i32::from(e.unpaired_surrogate()), |c| c as i32)))
         }
-        ("substring", [a, rest @ ..]) => substring(s, a.int()?, rest.first().map(Value::int).transpose()?),
+        ("substring" | "subSequence", [a, rest @ ..]) => substring(s, a.int()?, rest.first().map(Value::int).transpose()?),
         ("indexOf" | "lastIndexOf", [a, rest @ ..]) => {
             let from = rest.first().map(Value::int).transpose()?;
             Ok(Value::Int(search(s, a, from, name == "lastIndexOf")?))
         }
         ("replace", [Value::Int(from), Value::Int(to)]) => from_units(s.encode_utf16().map(|u|
             if u == *from as u16 { *to as u16 } else { u })),
-        ("replace", [a, b]) => replace(s, a.string()?, b.string()?),
+        ("replace", [a, b]) => replace(s, sequence(state, a)?, sequence(state, b)?),
         _ => Err("неизвестная строковая операция".into()),
     }
 }
@@ -314,7 +358,7 @@ mod tests {
 
     fn call(s: &str, name: &str, args: &[Value]) -> Result<Value> {
         let k = Member { owner: STRING.into(), name: name.into(), desc: "".into() };
-        apply(&k, &text(s), args)
+        apply(&State::default(), &k, &text(s), args)
     }
 
     #[test]
@@ -341,8 +385,10 @@ mod tests {
             let sig = Signature::parse(&k.desc).unwrap();
             if !resolve(&k, mode) { continue; }
             assert!(!resolve(&k, Mode::Special));
+            let mut state = State::default();
             let receiver = match k.owner.as_ref() {
-                STRING => text("Аня"),
+                STRING | SEQUENCE => text("Аня"),
+                BUILDER => state.allocate(Object::Buffer("Аня".into())).unwrap(),
                 UUID => Value::Host(Handle::Uuid("00000000-0000-0000-0000-000000000001".into())),
                 _ => Null,
             };
@@ -352,7 +398,7 @@ mod tests {
                 Type::Ref => text("11"),
                 Type::Void => unreachable!(),
             }).collect();
-            let value = apply(&k, &receiver, &args).unwrap_or_else(|e| panic!("{k} {e}"));
+            let value = apply(&state, &k, &receiver, &args).unwrap_or_else(|e| panic!("{k} {e}"));
             value.check(sig.result).unwrap();
         }
         let unsupported = Member {
@@ -422,7 +468,9 @@ mod tests {
         assert!(replace(&full, "", &full).is_err());
         assert!(call(&full, "replace", &[Int(120), Int(0x43f)]).is_err());
         assert!(call(&full, "concat", &[text("x")]).is_err());
-        assert!(cost(&text("x"), &[text("x"), text(&full)]) >= MAX_STRING / 16);
+        let key = Member { owner: STRING.into(), name: "replace".into(),
+            desc: "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;".into() };
+        assert!(cost(&State::default(), &key, &text("x"), &[text("x"), text(&full)]).unwrap() >= MAX_STRING / 16);
     }
 
     #[test]
@@ -476,7 +524,7 @@ mod tests {
             owner: BOOLEAN.into(), name: "parseBoolean".into(), desc: "(Ljava/lang/String;)Z".into(),
         };
         for (input, output) in [(Null, 0), (text("TrUe"), 1), (text(" true"), 0), (text("1"), 0)] {
-            assert_eq!(apply(&k, &Null, &[input]), Ok(Int(output)));
+            assert_eq!(apply(&State::default(), &k, &Null, &[input]), Ok(Int(output)));
         }
     }
 }

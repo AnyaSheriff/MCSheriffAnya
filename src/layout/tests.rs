@@ -189,19 +189,25 @@ fn redirected_writes_are_rejected_before_startup_in_both_layouts() {
         }
         for path in files {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let rejected = || {
+            let rejected = |prefix: &str, suffix: &str| {
                 let err = layout.check(&dir.0, &Dimension::ALL).unwrap_err();
-                assert!(err.to_string().contains(&path.display().to_string()), "{err}");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+                // На Windows read_dir добавляет обратную косую черту перед именем
+                // файла, даже если исходный путь содержал прямые разделители.
+                let message = err.to_string();
+                let reported = message.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix))
+                    .unwrap_or_else(|| panic!("{err}"));
+                assert_eq!(Path::new(reported), path.as_path(), "{err}");
                 assert_eq!(fs::read(&target).unwrap(), b"preserve");
                 fs::remove_file(&path).unwrap();
             };
             #[cfg(unix)]
             {
                 std::os::unix::fs::symlink(&target, &path).unwrap();
-                rejected();
+                rejected("ожидался обычный файл ", "");
             }
             fs::hard_link(&target, &path).unwrap();
-            rejected();
+            rejected("у файла ", " несколько жёстких ссылок");
         }
         layout.check(&dir.0, &Dimension::ALL).unwrap();
     }

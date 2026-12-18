@@ -1,0 +1,7 @@
+name: ValuesProbe
+version: '1.0'
+main: probe.ValuePlugin
+api-version: '1.21'
+commands:
+  valprobe:
+    description: Java value check

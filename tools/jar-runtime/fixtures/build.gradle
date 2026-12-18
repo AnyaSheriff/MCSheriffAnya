@@ -38,9 +38,25 @@ tasks.withType(JavaCompile).configureEach {
     }
 }
 
-def probes = tasks.register('probes')
+// Эталон получается из того же класса, который попадёт в плагин.
+// Нужна только среда Java выбранного компилятора, без классов сервера и API.
+def reference = tasks.register('valueReference', Exec) {
+    dependsOn tasks.named('compileJava')
+    def classes = sourceSets.main.output.classesDirs
+    def output = layout.buildDirectory.file('jars/values.tsv')
+    def bin = providers.gradleProperty('probeJavac').isPresent()
+        ? file(providers.gradleProperty('probeJavac').get()).parentFile
+        : new File(System.getProperty('java.home'), 'bin')
+    def javaExe = new File(bin, 'java.exe').isFile() ? new File(bin, 'java.exe') : new File(bin, 'java')
+    inputs.files(classes)
+    inputs.file(javaExe)
+    outputs.file(output)
+    commandLine javaExe, '-cp', classes.asPath, 'probe.ValueReference', output.get().asFile
+}
+def probes = tasks.register('probes') { dependsOn reference }
 [
     'bukkit': ['probe/WelcomePlugin*'],
+    'values': ['probe/ValueCases*', 'probe/ValuePlugin*'],
     'order-a': ['probe/OrderA*'],
     'order-b': ['probe/OrderB*'],
     'access': ['probe/AccessPlugin*'],

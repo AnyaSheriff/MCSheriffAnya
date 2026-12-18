@@ -23,6 +23,26 @@ fn pop_two(stack: &mut Vec<Value>) -> Result<()> {
     Ok(())
 }
 
+// JVMS §6.5. dup2_x2 допускает четыре формы. Каждая из двух групп
+// может содержать один long или два обычных значения. Разрезать long нельзя.
+fn duplicate(stack: &mut Vec<Value>, slots: usize, under: usize) -> Result<()> {
+    fn start(values: &[Value], mut slots: usize) -> Result<usize> {
+        let mut i = values.len();
+        while slots != 0 {
+            i = i.checked_sub(1).ok_or("слишком мало значений для dup")?;
+            let width = if matches!(values[i], Value::Long(_)) { 2 } else { 1 };
+            slots = slots.checked_sub(width).ok_or("dup не может разделить long")?;
+        }
+        Ok(i)
+    }
+    let from = start(stack, slots)?;
+    let to = start(&stack[..from], under)?;
+    let count = stack.len() - from;
+    stack.extend_from_within(from..);
+    if under != 0 { stack[to..].rotate_right(count); }
+    Ok(())
+}
+
 // JVMS §2.6.1. Запись поверх старшей по индексу части long
 // делает предыдущее значение недоступным. Второе место нового long пусто.
 fn store_local(locals: &mut [Option<Value>], i: usize, v: Value) -> Result<()> {
@@ -37,13 +57,17 @@ fn store_local(locals: &mut [Option<Value>], i: usize, v: Value) -> Result<()> {
 // JVMS §6.5. putfield, putstatic и ireturn сужают int до объявленного типа.
 fn narrow(v: Value, descriptor: &str) -> Value {
     let Value::Int(i) = v else { return v };
-    Value::Int(match descriptor.as_bytes().last() {
-        Some(b'Z') => i & 1,
-        Some(b'B') => i32::from(i as i8),
-        Some(b'C') => i32::from(i as u16),
-        Some(b'S') => i32::from(i as i16),
+    Value::Int(narrow_int(i, descriptor.as_bytes().last().copied().unwrap_or(b'I')))
+}
+
+fn narrow_int(i: i32, tag: u8) -> i32 {
+    match tag {
+        b'Z' => i & 1,
+        b'B' => i32::from(i as i8),
+        b'C' => i32::from(i as u16),
+        b'S' => i32::from(i as i16),
         _ => i,
-    })
+    }
 }
 
 fn last(s: &mut Vec<Value>, count: usize) -> Result<Vec<Value>> {
@@ -61,6 +85,25 @@ fn int_math(kind: Math, a: i32, b: i32) -> Result<i32> {
         Math::Shl => a.wrapping_shl(b as u32),
         Math::Shr => a.wrapping_shr(b as u32),
         Math::UnsignedShr => (a as u32).wrapping_shr(b as u32) as i32,
+        Math::And => a & b,
+        Math::Or => a | b,
+        Math::Xor => a ^ b,
+    })
+}
+
+// JVMS §6.5. Сдвиг long использует младшие 6 бит int, деление MIN / -1
+// возвращает MIN. Делитель 0 прерывает обработчик.
+fn long_math(kind: Math, a: i64, b: i64) -> Result<i64> {
+    Ok(match kind {
+        Math::Add => a.wrapping_add(b),
+        Math::Sub => a.wrapping_sub(b),
+        Math::Mul => a.wrapping_mul(b),
+        Math::Div|Math::Rem if b == 0 => return Err("деление на нуль".into()),
+        Math::Div => a.wrapping_div(b),
+        Math::Rem => a.wrapping_rem(b),
+        Math::Shl => a.wrapping_shl(b as u32),
+        Math::Shr => a.wrapping_shr(b as u32),
+        Math::UnsignedShr => (a as u64).wrapping_shr(b as u32) as i64,
         Math::And => a & b,
         Math::Or => a | b,
         Math::Xor => a ^ b,
@@ -277,10 +320,7 @@ impl Run<'_> {
                     let n = locals[*i].as_ref().ok_or("iinc без начального значения")?.int()?;
                     locals[*i] = Some(Value::Int(n.wrapping_add(*delta)));
                 }
-                Op::Duplicate => {
-                    let v = pop_one(&mut stack)?;
-                    stack.extend([v.clone(), v]);
-                }
+                Op::Duplicate { slots, under } => duplicate(&mut stack, *slots, *under)?,
                 Op::Drop => { pop_one(&mut stack)?; }
                 Op::DropTwo => pop_two(&mut stack)?,
                 Op::Swap => {
@@ -293,9 +333,28 @@ impl Run<'_> {
                     let a = pop(&mut stack)?.int()?;
                     stack.push(Value::Int(int_math(*op,a,b)?));
                 }
+                Op::LongMath(op) => {
+                    let rhs = pop(&mut stack)?;
+                    let b = if op.is_shift() { i64::from(rhs.int()?) } else { rhs.long()? };
+                    let a = pop(&mut stack)?.long()?;
+                    stack.push(Value::Long(long_math(*op, a, b)?));
+                }
                 Op::Negate => {
                     let a = pop(&mut stack)?.int()?;
                     stack.push(Value::Int(a.wrapping_neg()));
+                }
+                Op::LongNegate => {
+                    let a = pop(&mut stack)?.long()?;
+                    stack.push(Value::Long(a.wrapping_neg()));
+                }
+                Op::LongCompare => {
+                    let b = pop(&mut stack)?.long()?;
+                    let a = pop(&mut stack)?.long()?;
+                    stack.push(Value::Int(a.cmp(&b) as i32));
+                }
+                Op::Narrow(tag) => {
+                    let a = pop(&mut stack)?.int()?;
+                    stack.push(Value::Int(narrow_int(a, *tag)));
                 }
                 Op::IntToLong => {
                     let a = pop(&mut stack)?.int()?;
@@ -377,16 +436,20 @@ impl Run<'_> {
                     let mut constants = site.constants.iter();
                     let mut text = String::new();
                     for c in site.recipe.chars() {
-                        match c {
+                        let rendered;
+                        let mut buf = [0; 4];
+                        let part: &str = match c {
                             '\u{1}' => {
                                 let ((v,t),tag) = args.next().ok_or("нет аргумента конкатенации")?;
                                 v.check(*t)?;
-                                text.push_str(&api::stringify(v,*tag)?);
+                                rendered = api::stringify(self, v, *tag)?;
+                                &rendered
                             }
-                            '\u{2}' => text.push_str(constants.next().ok_or("нет константы строки")?),
-                            _ => text.push(c),
-                        }
-                        if text.len() > MAX_STRING { return Err("слишком длинная строка".into()); }
+                            '\u{2}' => constants.next().ok_or("нет константы строки")?,
+                            _ => c.encode_utf8(&mut buf),
+                        };
+                        if part.len() > MAX_STRING - text.len() { return Err("слишком длинная строка".into()); }
+                        text.push_str(part);
                     }
                     self.charge(text.len() / 8)?;
                     stack.push(Value::text(text)?);
@@ -410,33 +473,114 @@ fn class_type(v: &Value) -> Type {
 mod tests {
     use super::*;
 
-    #[test]
-    fn builder_constructor_and_bound_references_distinguish_null_and_void() {
-        use crate::runtime::{Program, State};
-        use crate::translate::Lambda;
+    use crate::runtime::{Action, Handle, Program, State};
 
-        let owner: Text = "java/lang/StringBuilder".into();
-        let method = |name: &str, desc: &str, mode| {
-            Call::new(Member { owner: owner.clone(), name: name.into(), desc: desc.into() }, mode).unwrap()
-        };
-        let init = method("<init>", "(Ljava/lang/String;)V", Mode::Special);
-        let append = method("append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", Mode::Virtual);
-        let program = Program {
+    fn builtin(owner: &str, name: &str, desc: &str, mode: Mode) -> Call {
+        Call::new(Member { owner: owner.into(), name: name.into(), desc: desc.into() }, mode).unwrap()
+    }
+
+    fn program_with(calls: &[&Call]) -> Program {
+        Program {
             descriptor: crate::descriptor::Descriptor {
                 info: crate::Info { name: "probe".into(), version: "1".into(), kind: crate::Kind::Fabric },
                 display_name: "Probe".into(), description: None, permissions: Default::default(),
                 entries: vec![], commands: vec![],
             },
             classes: BTreeMap::new(),
-            bindings: [&init, &append].into_iter().map(|call| {
+            bindings: calls.iter().map(|call| {
                 (call.member.clone(), api::resolve(&call.member, false, call.mode).unwrap())
             }).collect(),
-        };
+        }
+    }
+
+    fn test_run<'a>(program: &'a Program, state: &'a mut State) -> Run<'a> {
+        Run { program, state, input: Default::default(), output: Default::default(),
+            fuel: 50_000, enabling: false, completing: false }
+    }
+
+    #[test]
+    fn builder_sequences_borrow_text_only_for_char_sequence_calls() {
+        let string = |name, desc| builtin("java/lang/String", name, desc, Mode::Virtual);
+        let contains = string("contains", "(Ljava/lang/CharSequence;)Z");
+        let replace = string("replace", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;");
+        let equals = string("equals", "(Ljava/lang/Object;)Z");
+        let program = program_with(&[&contains, &replace, &equals]);
         let mut state = State::default();
-        let mut run = Run {
-            program: &program, state: &mut state, input: Default::default(), output: Default::default(),
-            fuel: 50_000, enabling: false, completing: false,
-        };
+        let mut run = test_run(&program, &mut state);
+        let needle = run.state.allocate(Object::Buffer("a".into())).unwrap();
+        let replacement = run.state.allocate(Object::Buffer("X".into())).unwrap();
+        let input = Value::text("aba").unwrap();
+        assert_eq!(run.call(&contains, vec![input.clone(), needle.clone()], 0), Ok(Some(Value::Int(1))));
+        assert_eq!(run.call(&replace, vec![input.clone(), needle.clone(), replacement], 0), Value::text("XbX").map(Some));
+        assert_eq!(run.call(&equals, vec![Value::text("a").unwrap(), needle.clone()], 0), Ok(Some(Value::Int(0))));
+        let array = run.state.allocate(Object::StringArray(vec![])).unwrap();
+        assert!(run.call(&contains, vec![input.clone(), array], 0).is_err());
+        let large = run.state.allocate(Object::Buffer("x".repeat(MAX_STRING))).unwrap();
+        assert!(run.call(&replace, vec![input.clone(), needle, large.clone()], 0).is_err());
+        run.fuel = 16;
+        let error = run.call(&contains, vec![input, large], 0).unwrap_err();
+        assert!(error.contains("лимит операций"), "{error}");
+    }
+
+    #[test]
+    fn builder_slice_uses_utf16_and_checks_the_range_before_mutation() {
+        let owner = "java/lang/StringBuilder";
+        let init = builtin(owner, "<init>", "(I)V", Mode::Special);
+        let append = builtin(owner, "append", "(Ljava/lang/CharSequence;II)Ljava/lang/StringBuilder;", Mode::Virtual);
+        let len = builtin("java/lang/CharSequence", "length", "()I", Mode::Virtual);
+        let program = program_with(&[&init, &append, &len]);
+        let mut state = State::default();
+        let mut run = test_run(&program, &mut state);
+        let builder = run.state.allocate(Object::Buffer(String::new())).unwrap();
+        assert!(run.call(&init, vec![builder.clone(), Value::Int(-1)], 0).is_err());
+        assert_eq!(run.call(&init, vec![builder.clone(), Value::Int(16)], 0), Ok(None));
+        assert_eq!(run.call(&len, vec![builder.clone()], 0), Ok(Some(Value::Int(0))));
+        let input = Value::text("a🚀b").unwrap();
+        for (start, end) in [(-1, 0), (1, 5), (3, 2), (1, 2), (2, 3)] {
+            assert!(run.call(&append, vec![builder.clone(), input.clone(), Value::Int(start), Value::Int(end)], 0).is_err());
+        }
+        assert_eq!(run.call(&len, vec![builder.clone()], 0), Ok(Some(Value::Int(0))));
+        for (s, a, b) in [(input, 1, 3), (builder.clone(), 0, 2), (Value::Null, 1, 3)] {
+            assert_eq!(run.call(&append, vec![builder.clone(), s, Value::Int(a), Value::Int(b)], 0),
+                Ok(Some(builder.clone())));
+        }
+        assert_eq!(run.call(&len, vec![builder.clone()], 0), Ok(Some(Value::Int(6))));
+        assert!(matches!(run.state.get(&builder).unwrap(), Object::Buffer(s) if s == "🚀🚀ul"));
+    }
+
+    #[test]
+    fn object_conversion_renders_builders_before_mutation_and_obeys_limits() {
+        let value_of = builtin("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;", Mode::Static);
+        let append = builtin("java/lang/StringBuilder", "append", "(Ljava/lang/Object;)Ljava/lang/StringBuilder;", Mode::Virtual);
+        let print = builtin("java/io/PrintStream", "println", "(Ljava/lang/Object;)V", Mode::Virtual);
+        let log = builtin("org/slf4j/Logger", "info", "(Ljava/lang/String;Ljava/lang/Object;)V", Mode::Virtual);
+        let program = program_with(&[&value_of, &append, &print, &log]);
+        let mut state = State::default();
+        let mut run = test_run(&program, &mut state);
+        let b = run.state.allocate(Object::Buffer("ok".into())).unwrap();
+        assert_eq!(run.call(&value_of, vec![b.clone()], 0), Value::text("ok").map(Some));
+        assert_eq!(run.call(&append, vec![b.clone(), b.clone()], 0), Ok(Some(b.clone())));
+        assert_eq!(run.call(&print, vec![Value::Host(Handle::Print), b.clone()], 0), Ok(None));
+        let logger = Value::Host(Handle::Slf4jLogger("probe".into()));
+        assert_eq!(run.call(&log, vec![logger, Value::text("a={}").unwrap(), b.clone()], 0), Ok(None));
+        assert_eq!(run.output.actions, [Action::Log("okok".into()), Action::Log("a=okok".into())]);
+        assert_eq!(api::stringify(&mut run, &Value::Int(1), b'Z').unwrap(), "true");
+        assert_eq!(api::stringify(&mut run, &Value::Int(65), b'C').unwrap(), "A");
+        let full = run.state.allocate(Object::Buffer("x".repeat(MAX_STRING))).unwrap();
+        assert!(run.call(&append, vec![b.clone(), full], 0).is_err());
+        assert_eq!(run.call(&value_of, vec![b], 0), Value::text("okok").map(Some));
+    }
+
+    #[test]
+    fn builder_constructor_and_bound_references_distinguish_null_and_void() {
+        use crate::translate::Lambda;
+
+        let owner: Text = "java/lang/StringBuilder".into();
+        let init = builtin(&owner, "<init>", "(Ljava/lang/String;)V", Mode::Special);
+        let append = builtin(&owner, "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", Mode::Virtual);
+        let program = program_with(&[&init, &append]);
+        let mut state = State::default();
+        let mut run = test_run(&program, &mut state);
         let bad = run.new_object(&owner, 0).unwrap();
         assert!(run.call(&init, vec![bad, Value::Null], 0).is_err());
         let builder = run.new_object(&owner, 0).unwrap();
@@ -521,10 +665,39 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_preserves_each_category_and_the_insertion_point() {
+        use Value::{Int, Long, Null};
+        for (slots, top) in [(1, vec![Int(7)]), (2, vec![Int(7), Int(8)]), (2, vec![Long(9)])] {
+            for (under, rest) in [(0, vec![]), (1, vec![Null]), (2, vec![Null, Int(3)]), (2, vec![Long(4)])] {
+                let mut stack = [vec![Int(0)], rest.clone(), top.clone()].concat();
+                duplicate(&mut stack, slots, under).unwrap();
+                assert_eq!(stack, [vec![Int(0)], top.clone(), rest, top.clone()].concat());
+            }
+        }
+        for (slots, under, mut stack) in [
+            (1, 0, vec![Long(2)]), (2, 0, vec![Long(1), Null]),
+            (2, 1, vec![Long(1), Long(2)]), (1, 2, vec![Long(1), Int(2), Int(3)]),
+            (2, 2, vec![Null, Long(4)]), (1, 0, vec![]),
+        ] {
+            let before = stack.clone();
+            assert!(duplicate(&mut stack, slots, under).is_err());
+            assert_eq!(stack, before);
+        }
+    }
+
+    #[test]
     fn arithmetic_matches_java_overflow_and_shift_width() {
         assert_eq!(int_math(Math::Add,i32::MAX,1).unwrap(),i32::MIN);
         assert_eq!(int_math(Math::Div,i32::MIN,-1).unwrap(),i32::MIN);
         assert_eq!(int_math(Math::UnsignedShr,-1,33).unwrap(),i32::MAX);
         assert!(int_math(Math::Rem,2,0).is_err());
+        assert_eq!(long_math(Math::Add, i64::MAX, 1), Ok(i64::MIN));
+        assert_eq!(long_math(Math::Div, i64::MIN, -1), Ok(i64::MIN));
+        assert_eq!(long_math(Math::Rem, i64::MIN, -1), Ok(0));
+        assert_eq!(long_math(Math::UnsignedShr, -1, 65), Ok(i64::MAX));
+        assert_eq!(long_math(Math::Shl, 1, -1), Ok(i64::MIN));
+        assert_eq!(long_math(Math::Shr, i64::MIN, -1), Ok(-1));
+        assert!(long_math(Math::Div, 1, 0).is_err());
+        assert!(long_math(Math::Rem, 1, 0).is_err());
     }
 }
