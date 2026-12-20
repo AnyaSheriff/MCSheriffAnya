@@ -10,6 +10,7 @@ export MCSA_JDK_BIN="$JAVA_HOME/bin"
 export PATH="$MCSA_JDK_BIN:$PATH"
 export PYTHONDONTWRITEBYTECODE=1
 test -f "$out/jvm/libs/jvm-probe.jar"
+test -x "$out/hosting-core"
 
 # Загрузка разрешённых таблиц по зафиксированному размеру и SHA-256.
 python3 - "$out" <<'PY'
@@ -36,7 +37,7 @@ check_plugins() {
 }
 
 # Тестируем даже при отсутствии Java в PATH дочернего процесса ядра.
-check_plugins --binary target/release/mcsheriffanya --first 774 --modes mixed \
+check_plugins --binary "$out/hosting-core" --first 774 --modes mixed \
   --output "$out/hosting-glibc" --port 27001
 python3 "$translator/build-fixtures.py"
 root="$PWD"
@@ -44,7 +45,7 @@ mkdir -p tmp/java-test
 for fixture in command bossbar; do
     (cd tmp/java-test && java -jar "$launcher/dist/server.jar" --prepare-bukkit "$translator/target/$fixture.jar" "$root")
 done
-python3 "$launcher/check_prepared.py" --binary target/release/mcsheriffanya --port 27002 \
+python3 "$launcher/check_prepared.py" --binary "$out/hosting-core" --port 27002 \
   --prepared tmp/java-test/plugins/java-command "${schemas[@]}" --output "$out/hosting-prepared"
 python3 "$translator/bossbar_ci.py" runtime --output "$out/hosting-bossbar" || {
     tail -n 40 "$out/hosting-bossbar"/runtime-*.log
