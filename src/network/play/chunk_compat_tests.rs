@@ -445,8 +445,18 @@ async fn check_generated_palettes(radius: i32, export: Option<&std::path::Path>)
                                 }
                             }
                             let bytes = mcsa_protocol::chunk_sections::encode(*version, &translated, registry.count as u32).unwrap();
-                            assert_eq!(mcsa_protocol::chunk_sections::decode(*version, &bytes,
-                                world::SECTIONS as usize, registry.count as u32).unwrap(), translated);
+                            let decoded = mcsa_protocol::chunk_sections::decode(*version, &bytes,
+                                world::SECTIONS as usize, registry.count as u32).unwrap();
+                            assert_eq!(decoded.len(), translated.len());
+                            for (i, (actual, mut expected)) in decoded.into_iter().zip(translated).enumerate() {
+                                // В 1.21.x отдельного счётчика жидкости на проводе ещё нет.
+                                if version.protocol() < JavaVersion::V26_1_2.protocol() {
+                                    expected.fluids_present = 0;
+                                }
+                                assert!(actual == expected,
+                                    "seed{seed} dim{dimension} chunk{x},{z} section{i} client{version:?} blocks {}/{} fluids {}/{}",
+                                    actual.blocks_present, expected.blocks_present, actual.fluids_present, expected.fluids_present);
+                            }
                         }
                     }
                     sections_checked += sections.len();

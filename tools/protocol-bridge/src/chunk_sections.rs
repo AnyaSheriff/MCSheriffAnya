@@ -163,6 +163,26 @@ mod tests {
     use JavaVersion::{V26_1_2 as OLD, V26_3 as NEW};
     fn section(values: Vec<u32>) -> Section { Section { blocks_present: 4096, fluids_present: 0, blocks: values, biomes: (0..64).map(|i| i % 9).collect() } }
     #[test]
+    fn fluid_count_wire_boundary_between_774_and_775() {
+        // Искусственный счётчик отличается от числа блоков. Обе палитры одиночные.
+        let mut sample = section(vec![1; 4096]);
+        sample.biomes.fill(0);
+        sample.fluids_present = 353;
+        for (version, bytes, count) in [
+            (JavaVersion::V1_21_11, &[16, 0, 0, 1, 0, 0][..], 0),
+            (OLD, &[16, 0, 1, 97, 0, 1, 0, 0][..], 353),
+            (NEW, &[16, 0, 1, 97, 0, 1, 0, 0][..], 353),
+        ] {
+            assert_eq!(encode(version, std::slice::from_ref(&sample), 59).unwrap(), bytes);
+            let decoded = decode(version, bytes, 1, 59).unwrap();
+            assert_eq!(decoded[0].blocks_present, 4096);
+            assert_eq!(decoded[0].fluids_present, count);
+            assert_eq!(decoded[0].blocks, sample.blocks);
+            assert_eq!(decoded[0].biomes, sample.biomes);
+        }
+    }
+
+    #[test]
     fn single_indirect_and_direct_palettes_round_trip_with_id_translation() {
         for count in [1, 2, 16, 17, 256, 257, 4096] {
             let entries: Vec<u32> = (0..29_873).rev().filter(|id| ids::translate(RegistryKind::BlockState, OLD, NEW, *id).is_ok()).take(count).collect();
