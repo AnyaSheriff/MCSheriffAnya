@@ -358,14 +358,15 @@ impl Settings {
 
     /// Каждая настройка с пояснением над ней — по порядку файла. Ключ идёт
     /// отдельно: по нему видно, какой настройки в файле ещё нет.
-    pub(super) fn sections(&self) -> [(&'static str, String); 40] {
+    pub(super) fn sections(&self) -> [(&'static str, String); 41] {
         [
             ("monster-spawn-multiplier", format!("# Предел естественных монстров: множитель 0..16; 1 — обычный предел. Не влияет на спавнеры и команды.\nmonster-spawn-multiplier={}\n",self.monster_spawn_multiplier)),
             ("ore-retention-percent", format!("# Сколько процентов руды оставить в НОВЫХ чанках (0..100); 100 — обычная генерация.\nore-retention-percent={}\n",self.ore_retention_percent)),
             ("plugin-network-hosts", format!("# Обычный HTTPS требует разрешения и в плагине, и здесь. По умолчанию список пуст.\n# Пример — plugin-network-hosts=plugin:api.example.org|other.example.org,another:api.example.net\nplugin-network-hosts={}\n", self.plugin_network_hosts.iter().map(|(plugin, hosts)| format!("{plugin}:{}", hosts.join("|"))).collect::<Vec<_>>().join(","))),
             ("plugin-network-full", format!("# Полная сеть, включая локальные службы. Укажи имена через запятую или * для всех.\n# Пример для двух расширений — plugin-network-full=bukkit/webhook,fabric/maps\n# Без типа имя действует во всех форматах. Новые права и отзыв действуют после перезапуска сервера.\n# Пустое значение сохраняет обычные ограничения, включая plugin-network-hosts.\nplugin-network-full={}\n", self.plugin_access.network_line())),
             ("plugin-folders-full", format!("# Чтение, запись и удаление в выбранных папках. Указывай только доверенные расширения.\n# Пример — plugin-folders-full=fabric/maps:shared|exports,plugin/chat:log=logs/chat\n# После изменения перезапусти сервер. Перезагрузка одного расширения сохраняет прежние права.\n# Для всех — plugin-folders-full=*:shared. Папки должны существовать. Пути записывай через /.\nplugin-folders-full={}\n", self.plugin_access.folders_line())),
-            ("jar-runtime", format!("# Экспериментальный перевод JAR без Java. Bukkit в plugins/, Fabric в mods/.\njar-runtime={}\n", self.jar_runtime)),
+            ("jar-runtime", format!("# Загрузка JAR. Bukkit в plugins/, Fabric в mods/. При false оба режима отключены.\njar-runtime={}\n", self.jar_runtime)),
+            ("jvm-plugins", format!("# Только для запуска через server.jar. Доверенные Bukkit-плагины получат все права Java.\n# Ограничения сети и папок ядра на них не действуют. Не добавляй непроверенные JAR.\n# Точные имена внутри plugins/, например jvm-plugins=Chat.jar,MyPlugin.jar или * для всех .jar.\n# По умолчанию пусто, работает перевод без Java. Изменения требуют перезапуска сервера.\njvm-plugins={}\n", self.plugin_access.jvm_line())),
             ("viaproxy-port", format!("viaproxy-port={}\n", self.viaproxy_port)),
             ("viaproxy-java", format!("# Путь к Java 17+ (рекомендуется 21).\nviaproxy-java={}\n", self.viaproxy_java)),
             ("auth-mode", format!("# dialog или chat; доверенный PROXY всегда использует chat.\nauth-mode={}\n", self.auth_mode)),

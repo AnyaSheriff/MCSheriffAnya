@@ -1,6 +1,11 @@
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      hosting:
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -16,11 +21,14 @@ jobs:
   linux:
     name: Test and clippy (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: python3 -B tools/fetch-release-lock.py
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --release --locked --all-targets --workspace
+      - run: cargo clippy --release --locked --all-targets --workspace -- -D warnings
       # Тесты плагинов грузят примеры из plugins-examples — собрать их заранее.
       - run: rustup target add wasm32-wasip2
       - run: cargo build --release --target wasm32-wasip2
@@ -29,6 +37,7 @@ jobs:
       - name: Compile local JAR fixtures and run them inside the Rust host
         run: |
           out="$(mktemp -d "$RUNNER_TEMP/mcsa-jar-XXXXXXXX")"
+          echo "MCSA_PROBES=$out" >> "$GITHUB_ENV"
           JAVA_HOME="$JAVA_HOME_17_X64" bash android/gradlew --no-daemon --offline --max-workers=2 \
             --project-cache-dir "$out/gradle" -p tools/jar-runtime/fixtures -PprobeOutput="$out/build" probes libraryProbes permissionProbes
           MCSA_PROBE_JARS="$out/build/jars" MCSA_LIBRARY_PROBES="$out/build/library-probes" \
@@ -43,8 +52,40 @@ jobs:
           python3 -B tools/jar-runtime/check_access.py --binary target/release/mcsheriffanya \
             --jars "$out/build/permissions" --wasm plugins-examples/target/wasm32-wasip2/release/access_probe.wasm \
             --output "$out/access" --port 26981
+          # Собственный SDK и фиктивные плагины, без сторонних JAR и сети.
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export MCSA_JDK_BIN="$JAVA_HOME/bin"
+          export MCSA_TEST_JAVA="$JAVA_HOME/bin/java"
+          launcher=tools/jar-launcher
+          bash "$launcher/build.sh"
+          "$MCSA_TEST_JAVA" -jar "$launcher/dist/server.jar" --launcher-self-test
+          "$MCSA_TEST_JAVA" -cp "$launcher/dist/ServerWrapper.jar" pro.gravit.launcher.server.ServerWrapper --launcher-self-test
+          python3 -B "$launcher/test_console.py"
+          "$MCSA_JDK_BIN/javac" --release 17 -encoding UTF-8 -proc:none -Xlint:all -Werror \
+            -cp "$launcher/dist/server.jar" -d "$out/prepare-tests" "$launcher/test/ru/sheriffanya/launcher/PrepareBukkitTest.java"
+          "$MCSA_TEST_JAVA" -cp "$out/prepare-tests:$launcher/dist/server.jar" ru.sheriffanya.launcher.PrepareBukkitTest
+          bash android/gradlew --no-daemon --offline --max-workers=2 -p "$launcher/test/plugin" \
+            --project-cache-dir "$out/jvm-gradle" -PprobeOutput="$out/jvm" -PserverJar="$PWD/$launcher/dist/server.jar" jar
+          "$MCSA_TEST_JAVA" -cp "$out/jvm/libs/jvm-probe.jar:$launcher/dist/server.jar" probe.TextChecks
+          MCSA_BUNDLE_CORE="$PWD/target/release/mcsheriffanya" bash "$launcher/build.sh"
+          python3 -B "$launcher/check_plugins.py" --bundled --launcher "$launcher/dist/server.jar" \
+            --binary target/release/mcsheriffanya --probe "$out/jvm/libs/jvm-probe.jar" \
+            --java "$MCSA_TEST_JAVA" --jars "$out/build/jars" --output "$out/jvm-live" --port 26991
           python3 -B tools/check_server_layout.py --binary target/release/mcsheriffanya --port 26902
       - run: cargo test --release --locked --no-default-features
+      - name: Check both launcher modes and build Linux x64 server.jar
+        if: inputs.hosting
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          bash tools/jar-launcher/check_hosting.sh
+      - uses: actions/upload-artifact@v4
+        if: inputs.hosting && success()
+        with:
+          name: hosting-linux-x64
+          path: ${{ runner.temp }}/hosting-linux-x64/
+          if-no-files-found: error
+          retention-days: 7
 
   build-other:
     name: Build (${{ matrix.os }})

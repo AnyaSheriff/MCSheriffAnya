@@ -63,7 +63,7 @@ public final class Entry {
    case 46:e=new PlayerChangedWorldEvent(p,new RemoteWorld(Integer.parseInt(a[9])));break;
    case 3:e=new AsyncPlayerChatEvent(p,a[9]);break;
    case 4:case 5:org.bukkit.block.Block b=new RemoteBlock(new RemoteWorld(Integer.parseInt(a[9])),Integer.parseInt(a[10]),Integer.parseInt(a[11]),Integer.parseInt(a[12]),kind==5?a[13]:null);e=kind==4?new BlockBreakEvent(b,p):new BlockPlaceEvent(b,p);break;
-   case 6:e=new PlayerCommandPreprocessEvent(p,"/"+a[9]);break;
+   case 6:e=new PlayerCommandPreprocessEvent(p,"/"+a[9],false);break;
    case 18:e=a[11].equals("1")?new org.bukkit.event.entity.EntityDamageByEntityEvent(Host.player(a,12),p,org.bukkit.event.entity.EntityDamageEvent.DamageCause.valueOf(a[9]),Double.parseDouble(a[10])):new org.bukkit.event.entity.EntityDamageEvent(p,org.bukkit.event.entity.EntityDamageEvent.DamageCause.valueOf(a[9]),Double.parseDouble(a[10]));break;
    case 10:e=new org.bukkit.event.entity.EntityDamageEvent(p,org.bukkit.event.entity.EntityDamageEvent.DamageCause.valueOf(a[9]),Double.parseDouble(a[10]));break;
    case 11:e=new org.bukkit.event.entity.PlayerDeathEvent(p,a[9].equals("1"));break;
@@ -75,7 +75,18 @@ public final class Entry {
   if(e instanceof Cancellable&&((Cancellable)e).isCancelled())return 1;
   if(kind==5&&!((BlockPlaceEvent)e).canBuild())return 1;
   if(kind==10||kind==18){Host.call(22,""+((org.bukkit.event.entity.EntityDamageEvent)e).getDamage());return 2;}
-  if(kind==3){AsyncPlayerChatEvent legacy=(AsyncPlayerChatEvent)e;io.papermc.paper.event.player.AsyncChatEvent modern=new io.papermc.paper.event.player.AsyncChatEvent(p,net.kyori.adventure.text.Component.text(legacy.getMessage()));RuntimeState.fire(modern);if(modern.isCancelled())return 1;if(modern.hasCustomDelivery()){modern.deliver();return 1;}}
+  if(kind==3){
+   AsyncPlayerChatEvent legacy=(AsyncPlayerChatEvent)e;
+   io.papermc.paper.event.player.AsyncChatEvent modern=new io.papermc.paper.event.player.AsyncChatEvent(
+       p,net.kyori.adventure.text.Component.text(legacy.getMessage()));
+   if(ChatRecipients.selected(legacy.getRecipients())){
+    modern.viewers().clear();
+    modern.viewers().addAll(legacy.getRecipients());
+   }
+   RuntimeState.fire(modern);
+   if(modern.isCancelled())return 1;
+   if(modern.hasCustomDelivery()){modern.deliver();return 1;}
+  }
   if(kind==3&&!((AsyncPlayerChatEvent)e).getMessage().equals(a[9])){Host.call(22,((AsyncPlayerChatEvent)e).getMessage());return 2;}
   return 0;
  }

@@ -239,6 +239,9 @@ interface presentation {
     }
     get-player-info: func(uuid: string) -> option<player-info>;
     get-server-info: func() -> server-info;
+    /// Компонент списка игроков, назначенный плагином. None до первого изменения или после сброса.
+    enum tab-component { list-name, header, footer }
+    get-tab-component: func(uuid: string, part: tab-component) -> option<string>;
     set-tab-header-footer: func(uuid: string, header: string, footer: string) -> bool;
     /// Возвращает заголовок/подвал ядру, только если им владеет вызывающий.
     reset-tab-header-footer: func(uuid: string) -> bool;

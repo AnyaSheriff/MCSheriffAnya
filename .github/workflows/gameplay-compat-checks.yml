@@ -3,12 +3,23 @@ on:
   push:
     branches: ['feature/gameplay-compat-*']
   workflow_dispatch:
+    inputs:
+      hosting:
+        description: Run the server.jar compatibility checks and build a hosting bundle
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
   CARGO_BUILD_JOBS: '4'
 jobs:
+  hosting:
+    if: inputs.hosting
+    uses: ./.github/workflows/ci.yml
+    with:
+      hosting: true
   checks:
+    if: ${{ !inputs.hosting }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -29,6 +40,7 @@ jobs:
       - name: Reproduce pinned client tables without opening admission
         run: python3 -B tools/protocol-bridge/generate_client_chain.py --cache "$RUNNER_TEMP/client-chain" --cache774 "$RUNNER_TEMP/client-chain/774" --fetch --check
   paired:
+    if: ${{ !inputs.hosting }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -56,6 +68,7 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
   plugins:
+    if: ${{ !inputs.hosting }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -115,6 +128,7 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
   build-other:
+    if: ${{ !inputs.hosting }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:

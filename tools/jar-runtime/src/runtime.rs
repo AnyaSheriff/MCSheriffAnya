@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub(crate) mod bukkit;
 pub(crate) mod startup;
 mod completion;
+pub use completion::valid_arguments as valid_completion_parts;
 pub(crate) mod tasks;
 
 use crate::class::{Class, EventHandler, Literal, Member, Method, Priority, Type};

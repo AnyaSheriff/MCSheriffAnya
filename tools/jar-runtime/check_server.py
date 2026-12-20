@@ -28,7 +28,8 @@ CHAT_PACKETS = ('system_chat', 'profileless_chat', 'disguised_chat', 'player_cha
 
 class Player(Peer):
     def observe_packet(self, name, payload):
-        if name in CHAT_PACKETS or name in ('declare_commands', 'tab_complete'):
+        if name in CHAT_PACKETS or name in ('declare_commands', 'tab_complete', 'scoreboard_objective',
+                                            'scoreboard_display_objective', 'scoreboard_score', 'playerlist_header'):
             self.rows.append(dict(peer=self.name, version=self.version, phase=self.phase,
                                   packet=name, hex=payload.hex()))
         super().observe_packet(name, payload)
@@ -370,7 +371,7 @@ class Check(Session):
         self.report['checks'].append(f'private sender and ordered replies {peer.version}')
         self.report['checks'].append(f'256 private Java answers for {peer.version}')
 
-    def network(self, port, schemas, first, work, wasm, reference):
+    def network(self, port, schemas, first, work, wasm, reference, before_disconnect=None):
         for i, (version, nick) in enumerate(zip((first, 1551-first), ('AliceTest', 'BobTest')), 1):
             def factory(sock, table, username=nick, v=version):
                 return Player(sock, table, username, v, self.report['rows'])
@@ -479,6 +480,8 @@ class Check(Session):
         self.clients[0].command('vis')
         self.pump(6, lambda: self.clients[0].plain_message('visits/vis/AliceTest/1/vis/1/1/true/true/false'))
         self.report['checks'].append('isolated reload reset')
+        if before_disconnect is not None:
+            before_disconnect()
         while self.clients:
             peer = self.clients.pop()
             peer.sock.close()

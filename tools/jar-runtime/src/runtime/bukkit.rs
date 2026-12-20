@@ -61,6 +61,31 @@ impl BukkitEvent {
     pub fn cancelled(&self) -> bool { self.cancelled }
     pub fn message(&self) -> &str { &self.input.message }
 
+    /// Значения для внешнего обработчика. Внутренние ссылки не покидают движок.
+    pub fn name(&self) -> &'static str {
+        match self.hook {
+            Hook::Join => "join",
+            Hook::Quit => "quit",
+            Hook::Chat => "chat",
+            Hook::Break => "break",
+            _ => unreachable!("других видов BukkitEvent нет"),
+        }
+    }
+
+    pub fn block(&self) -> Option<&Block> { self.input.block.as_ref() }
+
+    pub fn apply_external(&mut self, cancelled: bool, message: String) -> Result<()> {
+        if self.hook != Hook::Chat && self.input.message != message {
+            return Err("текст можно менять только у события чата".into());
+        }
+        if cancelled && !matches!(self.hook, Hook::Chat | Hook::Break) {
+            return Err("это событие нельзя отменить".into());
+        }
+        self.cancelled = cancelled;
+        self.input.message = message;
+        Ok(())
+    }
+
     pub fn observes(&self, plugin: &Plugin, priority: Priority) -> bool {
         plugin.info().kind == Kind::Bukkit && plugin.state.listeners.iter()
             .any(|l| l.hook == self.hook && l.handler.priority == priority)

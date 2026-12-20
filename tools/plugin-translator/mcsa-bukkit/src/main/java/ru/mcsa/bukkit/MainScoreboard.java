@@ -78,6 +78,8 @@ public final class MainScoreboard implements Scoreboard {
     }
 
     public Objective getObjective(String name) { return objectives.get(Objects.requireNonNull(name)); }
+    // https://jd.papermc.io/paper/1.21.11/org/bukkit/scoreboard/Scoreboard.html
+    public Objective getObjective(DisplaySlot slot) { return slots.get(Objects.requireNonNull(slot)); }
 
     public Objective registerNewObjective(String name, String criteria, String title) {
         return registerNewObjective(name, criteria, Text.legacy(title, '§'));

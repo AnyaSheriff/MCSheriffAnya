@@ -1,6 +1,28 @@
 //! Проверка настоящего builder чанков через сетевую границу перевода.
 use super::*;
 
+#[test]
+fn section_counts_sources_flows_plants_and_waterlogged_blocks() {
+    use mcsa_protocol::JavaVersion;
+    let registry = configuration::test_chunk_biomes(JavaVersion::V26_3, true);
+    let catalog = crate::gameplay_catalog::Catalog::for_version(JavaVersion::V26_3);
+    let encode = |states: Option<&[u16]>| {
+        let mut bytes = Vec::new();
+        push_section(&mut bytes, states, None, &registry, catalog);
+        bytes
+    };
+    let mut blocks = [world::AIR as u16; world::SECTION_BLOCKS];
+    assert_eq!(encode(None), encode(Some(&blocks)));
+    for (i, name) in ["water", "water", "water[level=6]", "lava", "lava[level=4]", "bubble_column",
+        "kelp", "kelp_plant", "seagrass", "tall_seagrass", "oak_slab[waterlogged=true]",
+        "oak_slab[waterlogged=false]", "stone", "powder_snow"].iter().enumerate() {
+        blocks[i] = blocks::state_from_text(name).unwrap_or_else(|| panic!("{name}")) as u16;
+    }
+    assert_eq!(&encode(Some(&blocks))[..4], &[0, 14, 0, 11]);
+    blocks.fill(blocks::state_by_name("water").unwrap() as u16);
+    assert_eq!(&encode(Some(&blocks))[..4], &[16, 0, 16, 0]);
+}
+
 #[tokio::test]
 async fn changed_torch_light_crosses_chunk_edge_and_removal_clears_all_client_masks() {
     use mcsa_protocol::{JavaVersion as V, light::Light, wire};
@@ -411,7 +433,7 @@ async fn check_generated_palettes(radius: i32, export: Option<&std::path::Path>)
                         let mut bytes = Vec::new();
                         for (section, biomes) in sections.iter().zip(biomes.chunks(world::SECTION_BIOMES)) {
                             let mapped: Vec<_> = biomes.iter().map(|id| registry.map(*id).unwrap()).collect();
-                            push_section(&mut bytes, section.as_deref(), Some(&mapped), registry);
+                            push_section(&mut bytes, section.as_deref(), Some(&mapped), registry, world.catalog());
                         }
                         let canonical = mcsa_protocol::chunk_sections::decode_with_content(wire::INTERNAL,
                             &bytes, world::SECTIONS as usize, registry.count as u32, IdSpace::Canonical, content).unwrap();

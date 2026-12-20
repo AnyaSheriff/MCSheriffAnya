@@ -9,7 +9,8 @@ const ON_TAB_COMPLETE: &str = "(Lorg/bukkit/command/CommandSender;Lorg/bukkit/co
 const MAX_PARTS: usize = 256;
 const MAX_BYTES: usize = 32 * 1024;
 
-fn valid_arguments(args: &[String]) -> bool {
+/// Общий предел для входа и ответа обработчиков Bukkit в ядре и в JVM.
+pub fn valid_arguments(args: &[String]) -> bool {
     args.len() <= MAX_PARTS
         && args.iter().all(|s| s.len() <= MAX_STRING && !s.chars().any(char::is_control))
         && args.iter().map(String::len).sum::<usize>() <= MAX_BYTES

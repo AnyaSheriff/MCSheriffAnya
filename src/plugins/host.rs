@@ -95,18 +95,18 @@ pub fn inside_plugin() -> bool {
     INSIDE.with(|flag| flag.get())
 }
 
-struct InsideGuard;
+// Остановка старого обработчика может идти внутри загрузки нового.
+struct InsideGuard(bool);
 
 impl InsideGuard {
     fn enter() -> Self {
-        INSIDE.with(|flag| flag.set(true));
-        InsideGuard
+        Self(INSIDE.replace(true))
     }
 }
 
 impl Drop for InsideGuard {
     fn drop(&mut self) {
-        INSIDE.with(|flag| flag.set(false));
+        INSIDE.set(self.0);
     }
 }
 
@@ -447,34 +447,11 @@ impl Host {
 
         let access = super::access::Access::open(&self.root, &self.shared.settings.plugin_access,
             if trusted { "module" } else { "plugin" }, &manifest.name)?;
-        let wasi = access.wasi()?;
         let network = super::network::Access::new(&manifest.network_hosts,
             self.shared.settings.plugin_network_hosts.get(&manifest.name).map(Vec::as_slice).unwrap_or_default())
             .with_full_network(access.network);
         crate::log_info!("[{}] HTTPS: {}", manifest.name, network.description());
-        let ctx = PluginCtx {
-            native_wait: Arc::clone(&self.native_wait),
-            #[cfg(test)]
-            test_storage_latency: Duration::ZERO,
-            pending_mobs: HashMap::new(),
-            network,
-            chests: Default::default(),
-            native_items: Default::default(),
-            name: manifest.name.clone(),
-            trusted,
-            shared: Arc::clone(&self.shared),
-            folder: folder.to_path_buf(),
-            access,
-            wasi,
-            table: ResourceTable::new(),
-            limits: StoreLimitsBuilder::new().memory_size(limits.memory).instances(32).memories(8).tables(32).table_elements(100_000).trap_on_grow_failure(true).build(),
-            tick: 0,
-            tasks: Vec::new(),
-            next_handle: 0,
-            commands: Vec::new(),
-            registry: Arc::clone(&self.registry),
-            loaded: Arc::clone(&self.names),
-        };
+        let ctx = self.plugin_context(manifest.name.clone(), folder.to_path_buf(), trusted, access, network, limits)?;
 
         let mut store = Store::new(&self.engine, ctx);
 
@@ -680,12 +657,42 @@ impl Host {
         Ok(summary)
     }
 
+    // Одинаковое состояние игрового API для WebAssembly и доверенного Bukkit.
+    // Реестр команд JAR всё равно проверяется по plugin.yml до вызова onLoad.
+    fn plugin_context(&self, name: String, folder: PathBuf, trusted: bool, access: super::access::Access,
+                      network: super::network::Access, limits: Limits) -> Result<PluginCtx, String> {
+        let wasi = access.wasi()?;
+        Ok(PluginCtx {
+            native_wait: Arc::clone(&self.native_wait),
+            #[cfg(test)]
+            test_storage_latency: Duration::ZERO,
+            pending_mobs: HashMap::new(),
+            network,
+            chests: Default::default(),
+            native_items: Default::default(),
+            name,
+            trusted,
+            shared: Arc::clone(&self.shared),
+            folder,
+            access,
+            wasi,
+            table: ResourceTable::new(),
+            limits: StoreLimitsBuilder::new().memory_size(limits.memory).instances(32).memories(8).tables(32).table_elements(100_000).trap_on_grow_failure(true).build(),
+            tick: 0,
+            tasks: Vec::new(),
+            next_handle: 0,
+            commands: Vec::new(),
+            registry: Arc::clone(&self.registry),
+            loaded: Arc::clone(&self.names),
+        })
+    }
+
     fn shared_tick(&self) -> u64 {
         TICK.load(Ordering::Relaxed)
     }
 
-    fn drop_registrations(&self, name: &str) {
-        let mut players=self.shared.players.lock().expect("игроки");let mut resets=Vec::new();
+    fn release_instance(shared: &Shared, name: &str) {
+        let mut players=shared.players.lock().expect("игроки");let mut resets=Vec::new();
         let modes:HashMap<_,_>=players.members().iter().map(|p|(p.uuid,p.game_mode)).collect();
         for (uuid,info) in &mut players.ui.info {for field in 0..3 {if info.plugin_state.flight_owners[field].as_deref()==Some(name) {
             info.plugin_state.flight_owners[field]=None;
@@ -696,7 +703,11 @@ impl Host {
         for uuid in silent_resets {players.order(&uuid,crate::players::Order::PluginSilent {owner:name.into(),value:None});}
         for (uuid,field) in resets {players.order(&uuid,crate::players::Order::PluginFlight {owner:name.into(),field,value: -2});}drop(players);
 
-        for dimension in crate::dimension::Dimension::ALL {self.shared.world_in(dimension).lock().expect("мир").plugin_monster_limits.retain(|(owner,_)|owner!=name); }
+        for dimension in crate::dimension::Dimension::ALL {shared.world_in(dimension).lock().expect("мир").plugin_monster_limits.retain(|(owner,_)|owner!=name); }
+    }
+
+    fn drop_registrations(&self, name: &str) {
+        Self::release_instance(&self.shared, name);
         self.registry.lock().expect("список команд захвачен другим потоком").retain(|_, owner| owner != name);
     }
 
@@ -889,6 +900,7 @@ impl Host {
         if who.dimension == previous { return; }
         let now = self.shared_tick();
         let from = super::api::dimension_to_wit(previous);
+        self.jar_world_change(who, from);
         let mut crashes = Vec::new();
         for plugin in &mut self.loaded {
             let Some(function) = plugin.world_change_event else { continue; };
@@ -1529,6 +1541,9 @@ impl Host {
         };
         if i32::from(level) < needed { return Some(Vec::new()); }
         if let Some(i) = self.jars.iter().position(|j| j.plugin.commands().iter().any(|c| c.name == name)) {
+            if !self.jars[i].plugin.commands().iter().any(|c| c.name == name && c.allows(level)) {
+                return Some(Vec::new());
+            }
             return Some(self.jar_complete(i, from, level, label, &args));
         }
         let index = self.loaded.iter().position(|plugin| plugin.store.data().commands.iter().any(|command| command.name == name))?;
@@ -1683,6 +1698,19 @@ pub fn short(error: &wasmtime::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_plugin_cleanup_restores_the_outer_guard() {
+        assert!(!inside_plugin());
+        let outer = InsideGuard::enter();
+        {
+            let _cleanup = InsideGuard::enter();
+            assert!(inside_plugin());
+        }
+        assert!(inside_plugin());
+        drop(outer);
+        assert!(!inside_plugin());
+    }
 
     #[test]
     fn privileged_plugin_cannot_reach_auth_through_nested_commands() {

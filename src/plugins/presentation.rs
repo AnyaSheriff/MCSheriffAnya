@@ -106,18 +106,29 @@ impl api::Host for PluginCtx {
         let (tps, mspt) = self.shared.world_cmd.ticking.lock().expect("такт").metrics();
         api::ServerInfo { tps, mspt, online: self.shared.players.lock().expect("игроки").online() as u32, max_players: self.shared.properties.max_players.max(0) as u32 }
     }
+    fn get_tab_component(&mut self, uuid: String, part: api::TabComponent) -> Option<String> {
+        let uuid = parse_uuid(&uuid)?;
+        let players = self.shared.players.lock().expect("игроки");
+        let value = match part {
+            api::TabComponent::Header => &players.ui.headers.get(&uuid)?.header,
+            api::TabComponent::Footer => &players.ui.headers.get(&uuid)?.footer,
+            api::TabComponent::ListName => &players.ui.list_names.get(&uuid)?.1,
+        };
+        Some(value.to_string())
+    }
     fn set_tab_header_footer(&mut self, uuid: String, header: String, footer: String) -> bool {
         let (Some(uuid), Some(header), Some(footer)) = (self.ui_player(&uuid), component(&header), component(&footer)) else { return false; };
         let mut players = self.shared.players.lock().expect("игроки");
         if !players.ui.info.contains_key(&uuid) { return false; }
-        players.ui.headers.insert(uuid, self.name.clone());
-        send(&mut players, uuid, ui::header_packet(&header, &footer)); true
+        let packet = ui::header_packet(&header, &footer);
+        players.ui.headers.insert(uuid, ui::TabHeader { owner: self.name.clone(), header, footer });
+        send(&mut players, uuid, packet); true
     }
     fn reset_tab_header_footer(&mut self, uuid: String) -> bool {
         let Some(uuid) = self.ui_player(&uuid) else { return false; };
         let mut players = self.shared.players.lock().expect("игроки");
         if !players.ui.info.contains_key(&uuid) { return false; }
-        if players.ui.headers.get(&uuid) != Some(&self.name) { return false; }
+        if players.ui.headers.get(&uuid).is_none_or(|tab| tab.owner != self.name) { return false; }
         players.ui.headers.remove(&uuid);
         send(&mut players, uuid, ui::header_packet(&json!(""), &json!(""))); true
     }

@@ -48,6 +48,10 @@ impl Command {
         })
     }
 
+    /// Первичное имя общее для команды и всех её псевдонимов.
+    pub fn primary(&self) -> &str { &self.primary }
+    pub fn permission(&self) -> Option<&str> { self.permission.as_deref() }
+
     pub fn allows(&self, level: u8) -> bool {
         level >= self.level && self.access.allows(level)
     }
@@ -154,7 +158,12 @@ fn strings(v: &Value) -> Result<Vec<&str>> {
 
 fn bukkit(text: &str) -> Result<Descriptor> {
     let v = yaml(text)?;
-    for key in ["depend", "libraries", "provides", "bootstrapper", "loader"] {
+    if present(&v["depend"]) {
+        // Показываем только проверенные имена. Не притворяемся, что зависимость загружена.
+        let names = strings(&v["depend"])?.into_iter().map(id).collect::<Result<Vec<_>>>()?;
+        return Err(format!("plugin.yml требует depend ({})", names.join(", ")));
+    }
+    for key in ["libraries", "provides", "bootstrapper", "loader"] {
         if present(&v[key]) { return Err(format!("plugin.yml требует {key}")); }
     }
     let display_name = scalar(&v,"name")?;
@@ -473,6 +482,14 @@ pub(crate) fn read(jar: &mut Jar<'_>, kind: Kind, available: &crate::Libraries, 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bukkit_shows_required_plugins_without_enabling_the_dependent_jar() {
+        let missing = bukkit("name: Sample\ndepend: [Maps, Other]\n").err().unwrap();
+        assert_eq!(missing, "plugin.yml требует depend (maps, other)");
+        let invalid = bukkit("depend: ['../invalid']\n").err().unwrap();
+        assert!(!invalid.contains("../invalid"));
+    }
 
     fn manifest(name: &str) -> Value {
         json!({"schemaVersion": 1, "id": name, "version": "1", "entrypoints": {"main": ["probe.Main"]}})

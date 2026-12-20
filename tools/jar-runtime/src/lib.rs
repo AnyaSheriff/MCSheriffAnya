@@ -16,7 +16,7 @@ mod execute;
 mod api;
 #[cfg(test)]
 mod contracts;
-pub use runtime::{Actor, ActorKind, Action, Block, Output, Plugin, TickPart, check};
+pub use runtime::{Actor, ActorKind, Action, Block, Output, Plugin, TickPart, check, valid_completion_parts};
 pub use runtime::bukkit::{BukkitEvent, Dispatch};
 pub use runtime::startup::{FabricPhase, FabricStartup};
 pub use class::Priority;
@@ -86,6 +86,38 @@ fn resource(jar: &mut Jar<'_>, name: &str, max: usize) -> Result<Vec<u8>> {
         return Err(format!("не совпал размер {name}"));
     }
     Ok(bytes)
+}
+
+/// Доверенная JVM загружает классы сама. Разбор plugin.yml и права команд
+/// остаются у ядра и одинаковы для двух способов запуска Bukkit.
+pub struct BukkitManifest {
+    pub info: Info,
+    pub display_name: String,
+    pub main: String,
+    pub description: Option<String>,
+    pub commands: Vec<Command>,
+    permissions: permissions::Permissions,
+}
+
+impl BukkitManifest {
+    pub fn has_permission(&self, name: &str, level: u8, assigned: bool) -> bool {
+        if assigned { self.permissions.is_set(name, level) } else { self.permissions.has(name, level) }
+    }
+}
+
+pub fn bukkit_manifest(bytes: &[u8]) -> Result<BukkitManifest> {
+    let (descriptor, _) = loader::read(Kind::Bukkit, bytes, loader::Mode::Metadata, &Libraries::default())?;
+    let [(entry, descriptor::Init::Plugin)] = descriptor.entries.as_slice() else {
+        return Err("нужна одна точка входа Bukkit".into());
+    };
+    Ok(BukkitManifest {
+        info: descriptor.info,
+        display_name: descriptor.display_name,
+        main: entry.replace('/', "."),
+        description: descriptor.description,
+        commands: descriptor.commands,
+        permissions: descriptor.permissions,
+    })
 }
 
 /// Для списка на диске проверяем описание и объявленные библиотеки без перевода кода.

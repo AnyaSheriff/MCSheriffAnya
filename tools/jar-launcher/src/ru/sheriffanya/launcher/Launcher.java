@@ -11,7 +11,7 @@ import java.util.zip.GZIPInputStream;
 
 /** Маленький переходник между Java-панелью хостинга и родным сервером. */
 public final class Launcher {
-    static final String VERSION = "1.0.2";
+    static final String VERSION = "1.1.0";
     static final String API = "https://api.github.com/repos/AnyaSheriff/MCSheriffAnya/releases/";
     static final long ARCHIVE_LIMIT = 128L * 1024 * 1024;
     static final long TAR_LIMIT = 512L * 1024 * 1024;
@@ -27,7 +27,10 @@ public final class Launcher {
                 LauncherSelfTest.run();
                 return;
             }
-            code = run(Path.of("").toAbsolutePath().normalize(), args);
+            Path cwd = Path.of("").toAbsolutePath().normalize();
+            code = args.length > 0 && args[0].equals("--prepare-bukkit")
+                    ? PrepareBukkit.run(cwd, args)
+                    : run(cwd, args);
         } catch (LauncherFailure e) {
             System.err.println("Ошибка launcher: " + e.getMessage());
             code = 1;
@@ -45,7 +48,8 @@ public final class Launcher {
         String port = choosePort(setting("SERVER_PORT"), System.getProperty("spt"));
         Path binary = cwd.resolve("mcsheriffanya");
         Path marker = cwd.resolve("mcsa-update");
-        prepareBinary(cwd, setting("MCSA_VERSION"), setting("MCSA_AUTO_UPDATE"),
+        // Тестовая автономная сборка всегда запускает свою проверенную пару JAR и ядра.
+        if (!BundledCore.install(cwd, binary)) prepareBinary(cwd, setting("MCSA_VERSION"), setting("MCSA_AUTO_UPDATE"),
                 Files.exists(marker) || "1".equals(setting("MCSA_UPDATE")), new Updates() {
                     public Asset release(String tag) throws IOException { return fetchRelease(tag); }
                     public void install(Asset asset) throws IOException {
@@ -67,16 +71,17 @@ public final class Launcher {
         Object lock = new Object();
         Process[] child = new Process[1];
         boolean[] stopping = {false};
+        JvmBridge bridge = new JvmBridge();
         Thread hook = new Thread(() -> {
             Process process;
             synchronized (lock) {
                 stopping[0] = true;
                 process = child[0];
             }
-            if (process == null || !process.isAlive()) return;
-            System.out.println("Остановка сервера: передаём SIGTERM, ждём сохранения мира до 30 секунд.");
-            process.destroy();
             try {
+                if (process == null || !process.isAlive()) return;
+                System.out.println("Остановка сервера: передаём SIGTERM, ждём сохранения мира до 30 секунд.");
+                process.destroy();
                 if (!process.waitFor(30, TimeUnit.SECONDS)) {
                     System.err.println("Сервер не завершился за 30 секунд; принудительная остановка.");
                     process.destroyForcibly();
@@ -84,31 +89,38 @@ public final class Launcher {
             } catch (InterruptedException e) {
                 process.destroyForcibly();
                 Thread.currentThread().interrupt();
+            } finally {
+                // До окончания работы ядра плагины должны успеть получить disable.
+                bridge.close();
             }
         }, "mcsa-shutdown");
         Runtime.getRuntime().addShutdownHook(hook);
-        synchronized (lock) {
-            if (stopping[0]) return 1;
-            System.out.println("Запускаем mcsheriffanya. Консоль панели работает в построчном режиме.");
-            try {
-                // Панели часто предоставляют PTY: inheritIO включал в ядре
-                // посимвольную перерисовку "> команда", которую панель разбивала
-                // на отдельные строки. Канал stdin выбирает обычный read_lines
-                // и у уже выпущенных версий ядра; stdout/stderr остаются прямыми.
-                child[0] = new ProcessBuilder(command).directory(cwd.toFile())
-                        .redirectOutput(ProcessBuilder.Redirect.INHERIT)
-                        .redirectError(ProcessBuilder.Redirect.INHERIT).start();
-                forwardInput(child[0]);
-            } catch (IOException e) {
-                String message = String.valueOf(e.getMessage()).toLowerCase(Locale.ROOT);
-                if (message.contains("error=13") || message.contains("permission denied")) {
-                    throw permissionFailure();
+        try (bridge) {
+            synchronized (lock) {
+                if (stopping[0]) return 1;
+                System.out.println("Запускаем mcsheriffanya. Консоль панели работает в построчном режиме.");
+                try {
+                    // Панели часто предоставляют PTY: inheritIO включал в ядре
+                    // посимвольную перерисовку "> команда", которую панель разбивала
+                    // на отдельные строки. Канал stdin выбирает обычный read_lines
+                    // и у уже выпущенных версий ядра; stdout/stderr остаются прямыми.
+                    ProcessBuilder builder = new ProcessBuilder(command).directory(cwd.toFile())
+                            .redirectOutput(ProcessBuilder.Redirect.INHERIT)
+                            .redirectError(ProcessBuilder.Redirect.INHERIT);
+                    bridge.prepare(builder, cwd, args);
+                    child[0] = builder.start();
+                    forwardInput(child[0]);
+                } catch (IOException e) {
+                    String message = String.valueOf(e.getMessage()).toLowerCase(Locale.ROOT);
+                    if (message.contains("error=13") || message.contains("permission denied")) {
+                        throw permissionFailure();
+                    }
+                    throw failure("Не удалось запустить mcsheriffanya. Нужен Linux x86_64 и подходящий исполняемый файл.");
                 }
-                throw failure("Не удалось запустить mcsheriffanya. Нужен Linux x86_64 и подходящий исполняемый файл.");
             }
+            // Обработчик остаётся до выхода JVM: после обычного stop ребёнок уже завершён.
+            return child[0].waitFor();
         }
-        // Обработчик остаётся до выхода JVM: после обычного stop ребёнок уже завершён.
-        return child[0].waitFor();
     }
 
     static void forwardInput(Process process) {

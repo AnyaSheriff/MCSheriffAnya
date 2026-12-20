@@ -118,7 +118,7 @@ pub enum Verdict {
     Deny,
 }
 
-/// Что стало с сообщением в чате.
+/// Что стало с сообщением в чате или командой игрока.
 #[cfg_attr(not(feature = "plugins"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChatOutcome {
@@ -479,10 +479,17 @@ mod enabled {
         with_host(Verdict::Allow, move |host| host.block_place(&who, &pos, &block))
     }
 
-    pub fn player_command(who: &PlayerView, line: &str) -> Verdict {
-        let (who, line) = (who.clone(), line.to_string());
+    pub fn player_command(who: &PlayerView, line: &str) -> ChatOutcome {
+        let (who, mut line) = (who.clone(), line.to_string());
 
-        with_host(Verdict::Allow, move |host| host.player_command(&who, &line))
+        with_host(ChatOutcome::Pass, move |host| {
+            // WASM проверяет ту команду, которая затем пойдёт на проверку прав игрока.
+            if host.jar_preprocess_command(&who, &mut line) && host.player_command(&who, &line) == Verdict::Allow {
+                ChatOutcome::Replace(line)
+            } else {
+                ChatOutcome::Cancel
+            }
+        })
     }
 
     pub fn respawn(who: &PlayerView, destination: &PlayerView, bed: bool, anchor: bool) -> PlayerView {
@@ -689,8 +696,8 @@ mod disabled {
         Verdict::Allow
     }
 
-    pub fn player_command(_who: &PlayerView, _line: &str) -> Verdict {
-        Verdict::Allow
+    pub fn player_command(_who: &PlayerView, _line: &str) -> ChatOutcome {
+        ChatOutcome::Pass
     }
 
     pub fn respawn(_who: &PlayerView, destination: &PlayerView, _bed: bool, _anchor: bool) -> PlayerView { destination.clone() }

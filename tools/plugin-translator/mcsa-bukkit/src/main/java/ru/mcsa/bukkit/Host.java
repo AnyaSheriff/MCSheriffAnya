@@ -1,6 +1,10 @@
 package ru.mcsa.bukkit;
 import org.teavm.interop.*;
 public final class Host {
+ public static java.io.File dataFolder(){return new java.io.File("__plugin_data__");}
+ public static String dataPath(java.io.File file){return file.toString().substring("__plugin_data__/".length());}
+ public static java.io.InputStream resource(String path){return null;}
+ public static void saveResource(String path,boolean replace){throw new IllegalArgumentException("Ресурс отсутствует: "+path);}
  @Import(name="mcsa_call") private static native Address invoke(int op, Address bytes, int length);
  @Import(name="mcsa_length") private static native int length();
  public static String[] call(int op, String... args) {

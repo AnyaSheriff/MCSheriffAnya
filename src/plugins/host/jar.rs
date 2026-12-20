@@ -14,6 +14,8 @@ use super::{Crash, Host, InsideGuard, Outcome, PLUGINS_DIR, PlayerView, Stats, V
 use crate::plugins::api::{self, mcsa::api::types as wit};
 use crate::{log_info, log_warn};
 
+mod jvm;
+
 pub(crate) const MODS_DIR: &str = "mods";
 const LIMIT: usize = 64;
 
@@ -287,8 +289,104 @@ impl Startup {
     }
 }
 
+// Список команд, очередь и приоритеты общие. Только исполнение обработчика
+// зависит от выбранного способа загрузки.
+pub(in crate::plugins) enum Running {
+    Translated(Box<Plugin>),
+    Jvm(Box<jvm::Jvm>),
+}
+
+impl Running {
+    fn info(&self) -> &Info {
+        match self { Self::Translated(p) => p.info(), Self::Jvm(p) => &p.manifest.info }
+    }
+
+    pub(in crate::plugins) fn commands(&self) -> &[mcsa_jar::Command] {
+        match self { Self::Translated(p) => p.commands(), Self::Jvm(p) => &p.manifest.commands }
+    }
+
+    fn translated(&self) -> Option<&Plugin> {
+        match self { Self::Translated(p) => Some(p), Self::Jvm(_) => None }
+    }
+
+    fn fabric(&mut self) -> Result<&mut Plugin, String> {
+        match self {
+            Self::Translated(p) if p.info().kind == Kind::Fabric => Ok(p),
+            _ => Err("обработчик предназначен только для Fabric".into()),
+        }
+    }
+
+    fn fabric_mod(&self) -> Option<FabricMod> { self.translated().and_then(Plugin::fabric_mod) }
+
+    fn snapshot(&mut self, now: u64, online: i32) {
+        match self { Self::Translated(p) => p.snapshot(now, online), Self::Jvm(p) => p.snapshot(now) }
+    }
+
+    fn stop(&mut self) -> Result<Output, String> {
+        match self { Self::Translated(p) => p.stop(), Self::Jvm(p) => p.disable() }
+    }
+
+    fn begin_stopping(&mut self) -> Result<Output, String> {
+        match self {
+            Self::Translated(p) => p.begin_stopping(),
+            Self::Jvm(p) => { p.begin_stopping(); Ok(Output::default()) }
+        }
+    }
+
+    fn before_save(&mut self) -> Result<Output, String> {
+        match self { Self::Translated(p) => p.before_save(), Self::Jvm(p) => p.disable() }
+    }
+
+    fn command(&mut self, actor: Actor, name: &str, args: &[String]) -> Result<Output, String> {
+        match self {
+            Self::Translated(p) => p.command(actor, name, args),
+            Self::Jvm(p) => p.command(actor, name, args),
+        }
+    }
+
+    fn complete(&mut self, actor: Actor, name: &str, args: &[String]) -> Result<Option<Vec<String>>, String> {
+        match self {
+            Self::Translated(p) => p.complete(actor, name, args),
+            Self::Jvm(p) => p.complete(actor, name, args),
+        }
+    }
+
+    fn observes(&self, event: &BukkitEvent, priority: Priority) -> bool {
+        match self {
+            Self::Translated(p) => event.observes(p, priority),
+            Self::Jvm(p) => p.observes(event, priority),
+        }
+    }
+
+    fn observes_break(&self, cancelled: bool) -> bool {
+        match self {
+            Self::Translated(p) => p.observes_break(cancelled),
+            Self::Jvm(p) => !cancelled && p.observes_break(),
+        }
+    }
+
+    fn dispatch(&mut self, view: &PlayerView, event: &mut BukkitEvent, priority: Priority,
+                state: &mut Dispatch, viewers: &mut String) -> Result<Output, String> {
+        match self {
+            Self::Translated(p) => event.dispatch(p, priority, state),
+            Self::Jvm(p) => p.event(view, event, priority, viewers),
+        }
+    }
+
+    fn wants_tick_part(&self, now: u64, part: TickPart) -> bool {
+        match self {
+            Self::Translated(p) => p.wants_tick_part(now, part),
+            Self::Jvm(p) => part == TickPart::Tasks && p.due(now),
+        }
+    }
+
+    fn tick_part(&mut self, now: u64, part: TickPart) -> Result<Output, String> {
+        match self { Self::Translated(p) => p.tick_part(now, part), Self::Jvm(p) => p.tasks(now) }
+    }
+}
+
 pub(crate) struct LoadedJar {
-    pub plugin: Plugin,
+    pub(in crate::plugins) plugin: Running,
     source: Candidate,
     pub stats: Stats,
 }
@@ -298,7 +396,8 @@ impl LoadedJar {
 
     pub fn summary(&self) -> String {
         let i = self.info();
-        format!("{} {} (JAR {}, {})", i.name, i.version, i.kind.label(), self.source.label())
+        let mode = if matches!(self.plugin, Running::Jvm(_)) { " JVM" } else { "" };
+        format!("{} {} (JAR {}{mode}, {})", i.name, i.version, i.kind.label(), self.source.label())
     }
 }
 
@@ -327,11 +426,12 @@ impl Host {
     }
 
     pub(super) fn publish_mods(&mut self) {
-        self.tick_listeners = self.jars.iter().any(|j| j.plugin.watches_ticks());
+        self.tick_listeners = self.jars.iter().any(|j| j.plugin.translated().is_some_and(Plugin::watches_ticks));
         if self.jars.is_empty() { return; }
         let current: std::sync::Arc<[_]> = self.jars.iter().filter_map(|j| j.plugin.fabric_mod()).collect();
         for jar in &mut self.jars {
-            if let Err(error) = jar.plugin.update_mods(current.clone()) {
+            if let Running::Translated(plugin) = &mut jar.plugin
+                && let Err(error) = plugin.update_mods(current.clone()) {
                 log_warn!("Список модов для {} оставлен без изменений — {}", jar.info().name, clean(&error));
             }
         }
@@ -366,6 +466,17 @@ impl Host {
         if replace.is_none() && self.jars.iter().any(|j| j.source.path == source.path) {
             return Err(format!("файл {} уже загружен", source.label()));
         }
+        if source.kind == Kind::Bukkit
+            && let Some(file) = source.path.file_name().and_then(|s| s.to_str())
+            && self.shared.settings.plugin_access.jvm_plugin(file) {
+            let manifest = mcsa_jar::bukkit_manifest(bytes)?;
+            self.check_jar_name(&manifest.info.name, replace)?;
+            self.check_jar_commands(&manifest.info.name, &manifest.commands, replace)?;
+            let _inside = InsideGuard::enter();
+            // При отказе нет повторного запуска того же кода другим способом.
+            let (plugin, out) = jvm::Jvm::load(self, file, bytes, manifest)?;
+            return self.install_jar(source, Running::Jvm(plugin), out, replace);
+        }
         // Только перезагрузка того же мода разрешает занять его прежние id.
         // Отсекаем подмену до вызова точек входа нового экземпляра.
         let info = mcsa_jar::inspect_with_libraries(source.kind, bytes, &self.jar_catalog.libraries)?;
@@ -374,22 +485,25 @@ impl Host {
         let peers: Vec<_> = self.jars.iter().filter_map(|j| j.plugin.fabric_mod()).collect();
         let (plugin, out) = Plugin::load_with_io(source.kind, bytes, self.shared_tick(),
             self.online(), &peers, &self.jar_catalog.libraries, io)?;
-        self.install_jar(source,plugin,out,replace)
+        self.install_jar(source, Running::Translated(Box::new(plugin)), out, replace)
     }
 
-    fn install_jar(&mut self, source: Candidate, plugin: Plugin, out: Output, replace: Option<usize>) -> Outcome {
-        let name = plugin.info().name.clone();
-        self.check_jar_name(&name, replace)?;
-        {
-            let registry = self.registry.lock().expect("список команд");
-            for command in plugin.commands() {
-                api::validate_command(&command.name)?;
-                if let Some(owner) = registry.get(&command.name)
-                    && (replace.is_none() || owner != &name) {
-                    return Err(format!("команду «{}» уже занял плагин {owner}",command.name));
-                }
+    fn check_jar_commands(&self, name: &str, commands: &[mcsa_jar::Command], replace: Option<usize>) -> Result<(), String> {
+        let registry = self.registry.lock().expect("список команд");
+        for command in commands {
+            api::validate_command(&command.name)?;
+            if let Some(owner) = registry.get(&command.name)
+                && (replace.is_none() || owner != name) {
+                return Err(format!("команду «{}» уже занял плагин {owner}", command.name));
             }
         }
+        Ok(())
+    }
+
+    fn install_jar(&mut self, source: Candidate, plugin: Running, out: Output, replace: Option<usize>) -> Outcome {
+        let name = plugin.info().name.clone();
+        self.check_jar_name(&name, replace)?;
+        self.check_jar_commands(&name, plugin.commands(), replace)?;
 
         let jar = LoadedJar { plugin, source, stats: Stats::default() };
         let summary = jar.summary();
@@ -459,7 +573,7 @@ impl Host {
                 if let Some(cmd) = p.commands().iter().skip(declared).find(|c| names.contains(&c.name)) {
                     return Err(format!("команда «{}» уже занята", cmd.name));
                 }
-                self.install_jar(source, p, out, None)
+                self.install_jar(source, Running::Translated(Box::new(p)), out, None)
             })();
             report.push(result.map_err(|e| format!("{label} — {}", clean(&e))));
         }
@@ -527,7 +641,7 @@ impl Host {
     pub(in crate::plugins) fn begin_stopping(&mut self) {
         let mut failures = Vec::new();
         for i in 0..self.jars.len() {
-            if let Err(crash) = self.call_jar(i, Plugin::begin_stopping) {
+            if let Err(crash) = self.call_jar(i, Running::begin_stopping) {
                 failures.push(crash);
             }
         }
@@ -543,7 +657,9 @@ impl Host {
             match jar.plugin.before_save() {
                 Ok(out) => {
                     self.apply_actions(&name, out.actions);
-                    if jar.plugin.watches_stopped() { self.finishing.push(jar.plugin); }
+                    if let Running::Translated(p) = jar.plugin && p.watches_stopped() {
+                        self.finishing.push(*p);
+                    }
                 }
                 Err(reason) => log_warn!("[{}] ошибка при остановке JAR — {}", name, clean(&reason)),
             }
@@ -561,7 +677,7 @@ impl Host {
         }
     }
 
-    fn call_jar(&mut self, i: usize, f: impl FnOnce(&mut Plugin) -> Result<Output,String>) -> Result<(Output,Vec<String>), Crash> {
+    fn call_jar(&mut self, i: usize, f: impl FnOnce(&mut Running) -> Result<Output,String>) -> Result<(Output,Vec<String>), Crash> {
         let _inside = InsideGuard::enter();
         let now = self.shared_tick();
         let online = self.online();
@@ -587,6 +703,8 @@ impl Host {
         let _inside = InsideGuard::enter();
         let Some(actor) = command_actor(from, level) else { return Vec::new() };
         let started = Instant::now();
+        let (now, online) = (self.shared_tick(), self.online());
+        self.jars[i].plugin.snapshot(now, online);
         let result = self.jars[i].plugin.complete(actor, name, args);
         self.jars[i].stats.add(started.elapsed().as_nanos() as u64);
         match result {
@@ -620,7 +738,10 @@ impl Host {
 
     // Уровень меняется сразу у всех плагинов. До конца цепочки индексы
     // неизменны, а упавший плагин больше не получает это событие.
-    fn bukkit_event(&mut self, event: &mut BukkitEvent) {
+    // Для чата сохраняем отбор получателей между приоритетами и режимами.
+    // Ошибка фильтра не должна превращать личное сообщение в общее.
+    fn bukkit_event(&mut self, view: &PlayerView, event: &mut BukkitEvent) -> Option<String> {
+        let mut viewers = if event.name() == "chat" { "*".into() } else { String::new() };
         let mut dispatches: Vec<_> = self.jars.iter().map(|j|
             (j.info().kind == Kind::Bukkit).then(Dispatch::default)
         ).collect();
@@ -628,15 +749,53 @@ impl Host {
         for priority in Priority::ALL {
             for (i, slot) in dispatches.iter_mut().enumerate() {
                 let Some(dispatch) = slot else { continue };
-                if event.observes(&self.jars[i].plugin, priority)
-                    && let Err(crash) = self.call_jar(i, |p| event.dispatch(p, priority, dispatch)) {
+                if self.jars[i].plugin.observes(event, priority)
+                    && let Err(crash) = self.call_jar(i, |p| p.dispatch(view, event, priority, dispatch, &mut viewers)) {
                     self.apply_actions(&crash.plugin, dispatch.take_completed_actions());
                     *slot = None;
                     failures.push(crash);
                 }
             }
         }
+        let ok = failures.is_empty();
         self.bury(failures);
+        ok.then_some(viewers)
+    }
+
+    // События, которые пока поддерживает только режим с JVM.
+    fn jvm_event(&mut self, kind: &str, mut fire: impl FnMut(&mut jvm::Jvm, Priority) -> Result<Output, String>) -> bool {
+        if !self.jars.iter().any(|jar| matches!(&jar.plugin, Running::Jvm(j) if j.subscribed(kind))) { return true; }
+        let mut failures = Vec::new();
+        let mut failed = [false; LIMIT];
+        for priority in Priority::ALL {
+            for (i, skip) in failed.iter_mut().take(self.jars.len()).enumerate() {
+                if *skip || !matches!(&self.jars[i].plugin, Running::Jvm(j) if j.observes_priority(kind, priority)) { continue; }
+                if let Err(crash) = self.call_jar(i, |p| match p {
+                    Running::Jvm(plugin) => fire(plugin, priority),
+                    Running::Translated(_) => unreachable!(),
+                }) {
+                    *skip = true;
+                    failures.push(crash);
+                }
+            }
+        }
+        let success = failures.is_empty();
+        self.bury(failures);
+        success
+    }
+
+    pub(super) fn jar_world_change(&mut self, view: &PlayerView, from: wit::Dimension) {
+        self.jvm_event("world", |plugin, priority| plugin.world(view, from, priority));
+    }
+
+    pub(in crate::plugins) fn jar_preprocess_command(&mut self, view: &PlayerView, line: &mut String) -> bool {
+        // Битая строка клиента не должна считаться ошибкой обработчика.
+        if !jvm::valid_command_line(line) { return false; }
+        let mut cancelled = false;
+        let success = self.jvm_event("pre_command", |plugin, priority| {
+            plugin.preprocess(view, line, &mut cancelled, priority)
+        });
+        success && !cancelled
     }
 
     pub(super) fn jar_connection(&mut self, view: &PlayerView, joined: bool) {
@@ -645,11 +804,11 @@ impl Host {
         let mut failures = Vec::new();
         for i in 0..self.jars.len() {
             if self.jars[i].info().kind != Kind::Fabric { continue; }
-            let result = self.call_jar(i,|p| if joined { p.join(actor.clone()) } else { p.quit(actor.clone()) });
+            let result = self.call_jar(i,|p| if joined { p.fabric()?.join(actor.clone()) } else { p.fabric()?.quit(actor.clone()) });
             if let Err(crash) = result { failures.push(crash); }
         }
         self.bury(failures);
-        self.bukkit_event(&mut BukkitEvent::connection(actor, joined));
+        let _ = self.bukkit_event(view, &mut BukkitEvent::connection(actor, joined));
     }
 
     pub(super) fn jar_chat(&mut self, view: &PlayerView, text: &mut String) -> bool {
@@ -659,7 +818,7 @@ impl Host {
         let mut failures = Vec::new();
         for i in 0..self.jars.len() {
             if self.jars[i].info().kind != Kind::Fabric { continue; }
-            match self.call_jar(i, |p| p.chat(actor.clone(),text)) {
+            match self.call_jar(i, |p| p.fabric()?.chat(actor.clone(),text)) {
                 Ok((out,_)) => {
                     if out.cancelled { cancelled = true; break; }
                     if let Some(s) = out.replacement {
@@ -669,10 +828,14 @@ impl Host {
                 Err(crash) => failures.push(crash),
             }
         }
-        self.bury(failures);
+        if !failures.is_empty() {
+            self.bury(failures);
+            return true;
+        }
         if cancelled { return true; }
         let mut event = BukkitEvent::chat(actor, text.clone());
-        self.bukkit_event(&mut event);
+        let Some(viewers) = self.bukkit_event(view, &mut event) else { return true };
+        if self.paper_chat(view, text, &mut event, viewers) { return true; }
         if event.message() != text {
             *text = event.message().chars().filter(|c| !c.is_control() && *c != '§')
                 .take(crate::chat::MAX_MESSAGE).collect();
@@ -692,7 +855,7 @@ impl Host {
     }
 
     pub(in crate::plugins) fn after_break_listeners(&self) -> Vec<FabricMod> {
-        self.jars.iter().filter(|j| j.plugin.observes_after_break())
+        self.jars.iter().filter(|j| j.plugin.translated().is_some_and(Plugin::observes_after_break))
             .filter_map(|j| j.plugin.fabric_mod()).collect()
     }
 
@@ -703,7 +866,7 @@ impl Host {
         let mut failures = Vec::new();
         for i in 0..self.jars.len() {
             if self.jars[i].plugin.fabric_mod().is_some_and(|id| listeners.contains(&id))
-                && let Err(crash) = self.call_jar(i, |p| p.after_break(actor.clone(), block.clone())) {
+                && let Err(crash) = self.call_jar(i, |p| p.fabric()?.after_break(actor.clone(), block.clone())) {
                 failures.push(crash);
             }
         }
@@ -722,7 +885,7 @@ impl Host {
             for i in 0..self.jars.len() {
                 let jar = &self.jars[i];
                 if jar.info().kind != Kind::Fabric || !jar.plugin.observes_break(false) { continue; }
-                match self.call_jar(i, |p| p.block_break(actor.clone(), block.clone(), false)) {
+                match self.call_jar(i, |p| p.fabric()?.block_break(actor.clone(), block.clone(), false)) {
                     Ok((out,_)) if out.cancelled => {
                         verdict = Verdict::Deny;
                         break;
@@ -735,13 +898,13 @@ impl Host {
         }
         if verdict != Verdict::Deny {
             let mut event = BukkitEvent::block_break(actor.clone(), block.clone());
-            self.bukkit_event(&mut event);
+            let _ = self.bukkit_event(who, &mut event);
             if event.cancelled() { verdict = Verdict::Deny; }
         }
         if verdict == Verdict::Deny {
             for i in 0..self.jars.len() {
                 if self.jars[i].plugin.observes_break(true)
-                    && let Err(crash) = self.call_jar(i, |p| p.block_break(actor.clone(), block.clone(), true)) {
+                    && let Err(crash) = self.call_jar(i, |p| p.fabric()?.block_break(actor.clone(), block.clone(), true)) {
                     failures.push(crash);
                 }
             }

@@ -211,6 +211,19 @@ void *mcsa_call(int32_t op,void *data,int32_t len) {
         break;
     }
     case 174: number(mcsa_api_presentation_remove_score(&s[0], &s[1], &s[2]));break;
+    case 176: {
+        mcsa_api_presentation_tab_component_t part;
+        if (!strcmp(a[1], "name")) part = MCSA_API_PRESENTATION_TAB_COMPONENT_LIST_NAME;
+        else if (!strcmp(a[1], "header")) part = MCSA_API_PRESENTATION_TAB_COMPONENT_HEADER;
+        else if (!strcmp(a[1], "footer")) part = MCSA_API_PRESENTATION_TAB_COMPONENT_FOOTER;
+        else abort();
+        plugin_string_t value;
+        if (mcsa_api_presentation_get_tab_component(&s[0], part, &value)) {
+            string(value);
+            plugin_string_free(&value);
+        } else text("");
+        break;
+    }
     case 175: {
         mcsa_api_types_location_t at = {.dimension = atoi(a[0]), .x = atof(a[1]), .y = atof(a[2]), .z = atof(a[3])};
         mcsa_api_world_particle_spread_t spread = {.dx = atof(a[6]), .dy = atof(a[7]), .dz = atof(a[8]), .speed = (float)atof(a[9])};

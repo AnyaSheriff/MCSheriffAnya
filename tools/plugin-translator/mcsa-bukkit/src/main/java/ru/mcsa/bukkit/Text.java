@@ -1,20 +1,41 @@
 package ru.mcsa.bukkit;
 import java.util.*;import net.kyori.adventure.text.*;import net.kyori.adventure.text.format.*;
 public final class Text implements TextComponent {
+ private final Integer shadow;
  private String cachedJson;private final String content;private final String color;private final Map<TextDecoration,Boolean> decorations;private final List<Component> children;
  public Text(String content){this(Objects.requireNonNull(content),null,new EnumMap<>(TextDecoration.class),new ArrayList<>());}
- private Text(String content,String color,Map<TextDecoration,Boolean> decorations,List<Component> children){this.content=Objects.requireNonNull(content);this.color=color;this.decorations=decorations;this.children=children;}
- public String content(){return content;}public TextComponent content(String value){return new Text(value,color,new EnumMap<>(decorations),new ArrayList<>(children));}
- public Text color(TextColor value){String hex=null;if(value!=null){int n=value.value();if(n<0||n>0xffffff)throw new IllegalArgumentException("Цвет: 0..ffffff");hex=hexColor(n);}return new Text(content,hex,new EnumMap<>(decorations),new ArrayList<>(children));}
- public Text append(Component value){List<Component> c=new ArrayList<>(children);c.add(Objects.requireNonNull(value));return new Text(content,color,new EnumMap<>(decorations),c);}
- public Text decoration(TextDecoration d,boolean state){Map<TextDecoration,Boolean> m=new EnumMap<>(decorations);m.put(d,state);return new Text(content,color,m,new ArrayList<>(children));}
- static Text styled(String content, int rgb, int specified, int enabled) {
+ private Text(String content,String color,Map<TextDecoration,Boolean> decorations,List<Component> children) {
+  this(content, color, decorations, children, null);
+ }
+ private Text(String content,String color,Map<TextDecoration,Boolean> decorations,List<Component> children,Integer shadow) {
+  this.content=Objects.requireNonNull(content);
+  this.color=color;
+  this.decorations=decorations;
+  this.children=children;
+  this.shadow=shadow;
+ }
+ public TextComponent.Builder toBuilder() { return new TextBuilder(this); }
+ public List<Component> children() { return Collections.unmodifiableList(children); }
+ Text withParts(String value, List<Component> parts) {
+  return new Text(value, color, decorations, parts, shadow);
+ }
+ Text inherit(Text parent) {
+  Map<TextDecoration, Boolean> styles = new EnumMap<>(parent.decorations);
+  styles.putAll(decorations);
+  return new Text(content, color != null ? color : parent.color, styles, children,
+          shadow != null ? shadow : parent.shadow);
+ }
+ public String content(){return content;}public Text content(String value){return new Text(value,color,new EnumMap<>(decorations),new ArrayList<>(children),shadow);}
+ public Text color(TextColor value){String hex=null;if(value!=null){int n=value.value();if(n<0||n>0xffffff)throw new IllegalArgumentException("Цвет: 0..ffffff");hex=hexColor(n);}return new Text(content,hex,new EnumMap<>(decorations),new ArrayList<>(children),shadow);}
+ public Text append(Component value){List<Component> c=new ArrayList<>(children);c.add(Objects.requireNonNull(value));return new Text(content,color,new EnumMap<>(decorations),c,shadow);}
+ public Text decoration(TextDecoration d,boolean state){Map<TextDecoration,Boolean> m=new EnumMap<>(decorations);m.put(d,state);return new Text(content,color,m,new ArrayList<>(children),shadow);}
+ static Text styled(String content, int rgb, int specified, int enabled, Integer shadow) {
   Map<TextDecoration,Boolean> decorations = new EnumMap<>(TextDecoration.class);
   for (TextDecoration decoration : TextDecoration.values()) {
    int bit = 1 << decoration.ordinal();
    if ((specified & bit) != 0) decorations.put(decoration, (enabled & bit) != 0);
   }
-  return new Text(content, rgb < 0 ? null : hexColor(rgb), decorations, new ArrayList<>());
+  return new Text(content, rgb < 0 ? null : hexColor(rgb), decorations, new ArrayList<>(), shadow);
  }
  static Text sequence(List<Component> parts) {
   return new Text("", null, new EnumMap<>(TextDecoration.class), new ArrayList<>(parts));
@@ -171,6 +192,7 @@ public final class Text implements TextComponent {
    if(found&&shared)own.put(d,common);
   }
   b.append("{\"text\":").append(quote(content));if(color!=null&&!color.equals(parentColor))b.append(",\"color\":").append(quote(color));
+  if(shadow!=null)b.append(",\"shadow_color\":").append(shadow.intValue());
   for(Map.Entry<TextDecoration,Boolean> e:own.entrySet())if(!e.getValue().equals(inherited.get(e.getKey())))b.append(',').append(quote(Ascii.lower(e.getKey().name()))).append(':').append(e.getValue());
   Map<TextDecoration,Boolean> effective=new EnumMap<>(inherited);effective.putAll(own);boolean first=true;
   for(Component c:children){if(!(c instanceof Text))throw new IllegalArgumentException("Неизвестный компонент");Text child=(Text)c;if(child.invisible())continue;b.append(first?",\"extra\":[":",");first=false;child.writeJson(b,effective,color==null?parentColor:color);}
@@ -190,7 +212,7 @@ public final class Text implements TextComponent {
    Text first = fromValue(parts.get(0), depth + 1);
    List<Component> children = new ArrayList<>(first.children);
    for (int i = 1; i < parts.size(); i++) children.add(fromValue(parts.get(i), depth + 1));
-   return new Text(first.content, first.color, first.decorations, children);
+   return new Text(first.content, first.color, first.decorations, children, first.shadow);
   }
   if (!(value instanceof Map)) throw new IllegalArgumentException("Неизвестный компонент");
   Map<?,?> map = (Map<?,?>)value;
@@ -205,9 +227,11 @@ public final class Text implements TextComponent {
   if (map.get("extra") instanceof List) {
    for (Object child : (List<?>)map.get("extra")) children.add(fromValue(child, depth + 1));
   }
-  return new Text(content, (String)map.get("color"), decorations, children);
+  Object shade = map.get("shadow_color");
+  Integer shadow = shade instanceof Number ? ((Number)shade).intValue() : null;
+  return new Text(content, (String)map.get("color"), decorations, children, shadow);
  }
  public String plain(){StringBuilder b=new StringBuilder(content);for(Component c:children)b.append(((Text)c).plain());return b.toString();}
- public boolean equals(Object value){if(!(value instanceof Text))return false;Text other=(Text)value;return content.equals(other.content)&&Objects.equals(color,other.color)&&decorations.equals(other.decorations)&&children.equals(other.children);}
- public int hashCode(){return Objects.hash(content,color,decorations,children);}
+ public boolean equals(Object value){if(!(value instanceof Text))return false;Text other=(Text)value;return content.equals(other.content)&&Objects.equals(color,other.color)&&Objects.equals(shadow,other.shadow)&&decorations.equals(other.decorations)&&children.equals(other.children);}
+ public int hashCode(){return Objects.hash(content,color,decorations,children,shadow);}
 }

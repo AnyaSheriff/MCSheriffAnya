@@ -1,0 +1,8 @@
+name: JvmProbe
+version: '1.0'
+main: probe.JvmProbe
+commands:
+  jvmprobe:
+    description: Проверка JVM
+    aliases: [jvmp]
+    usage: /jvmprobe

@@ -35,14 +35,30 @@ public final class RemotePlayer implements Player {
  public World getWorld(){return getLocation().getWorld();} public GameMode getGameMode(){for(Player p:Bukkit.getOnlinePlayers())if(p.getUniqueId().toString().equals(uuid))return ((RemotePlayer)p).mode;return mode;}
  public void setGameMode(GameMode m){Host.call(11,uuid,""+m.ordinal());}public double getHealth(){return Double.parseDouble(Host.text(12,uuid));}
  public int getPing(){return Integer.parseInt(Host.text(164,uuid));}
- public String getDisplayName() {
+ public String getDisplayName() {return DISPLAY_NAMES.serialize(displayName());}
+ public Component displayName() {
   String component = Host.text(166, uuid);
-  return component.isEmpty() ? name : DISPLAY_NAMES.serialize(Text.fromJson(component));
+  return component.isEmpty() ? Component.text(name) : Text.fromJson(component);
  }
- public void setDisplayName(String value) {
-  String component = value == null ? "null" : Text.json(DISPLAY_NAMES.deserialize(value));
+ public void setDisplayName(String value) {displayName(value == null ? null : DISPLAY_NAMES.deserialize(value));}
+ public void displayName(Component value) {
+  String component = value == null ? "null" : Text.json(value);
   if (!Host.yes(167, uuid, component)) throw new IllegalStateException("Отображаемое имя отклонено ядром");
  }
+ // https://jd.papermc.io/paper/1.21.11/org/bukkit/entity/Player.html
+ // Берём последнее значение из ядра, в том числе установленное другим плагином.
+ private Component tabComponent(String part, Component fallback) {
+  String json = Host.text(176, uuid, part);
+  return json.isEmpty() ? fallback : Text.fromJson(json);
+ }
+ public Component playerListName() { return tabComponent("name", Component.text(name)); }
+ public Component playerListHeader() { return tabComponent("header", null); }
+ public Component playerListFooter() { return tabComponent("footer", null); }
+ private static String legacy(Component component) { return component == null ? null : DISPLAY_NAMES.serialize(component); }
+ public String getPlayerListName() { return legacy(playerListName()); }
+ public String getPlayerListHeader() { return legacy(playerListHeader()); }
+ public String getPlayerListFooter() { return legacy(playerListFooter()); }
+ public void setPlayerListName(String value) { playerListName(value == null ? null : DISPLAY_NAMES.deserialize(value)); }
  public void playerListName(Component value) {
   String component = value == null ? "null" : Text.json(value);
   if (!Host.yes(168, uuid, component)) throw new IllegalStateException("Имя в списке игроков отклонено ядром");
@@ -54,8 +70,12 @@ public final class RemotePlayer implements Player {
  }
  public org.bukkit.scoreboard.Scoreboard getScoreboard() { return MainScoreboard.forPlayer(getUniqueId()); }
  public void setScoreboard(org.bukkit.scoreboard.Scoreboard scoreboard) { MainScoreboard.assign(this, scoreboard); }
- public void sendMessage(String m){Host.call(2,uuid,m);}public boolean isOp(){return Integer.parseInt(Host.text(10,uuid))>0;}
- public void sendMessage(net.kyori.adventure.text.Component m){if(!Host.yes(27,uuid,Text.json(m)))throw new IllegalStateException("Компонент сообщения отклонён хозяином");}
+ public void sendMessage(String m){Host.call(2,uuid,m);}public boolean isOp(){return Permissions.operator(Integer.parseInt(Host.text(10,uuid)));}
+ public void sendMessage(net.kyori.adventure.text.Component m){
+  // Через /execute as ответ команды возвращается источнику, как и для обычного текста.
+  if(equals(RuntimeState.commandSender)){sendMessage(DISPLAY_NAMES.serialize(m));return;}
+  if(!Host.yes(27,uuid,Text.json(m)))throw new IllegalStateException("Компонент сообщения отклонён хозяином");
+ }
  public void sendActionBar(net.kyori.adventure.text.Component m){if(!Host.yes(28,uuid,Text.json(m)))throw new IllegalStateException("Компонент action bar отклонён хозяином");}
  public org.bukkit.attribute.AttributeInstance getAttribute(org.bukkit.attribute.Attribute attribute){if(java.util.Arrays.asList("follow_range","flying_speed","spawn_reinforcements","tempt_range").contains(attribute.getKey().getKey()))return null;return new RemoteAttribute(uuid,attribute);}
  public void setHealth(double health){if(!Double.isFinite(health)||health<0)throw new IllegalArgumentException("Здоровье должно быть конечным и неотрицательным");Host.call(29,uuid,""+health);}

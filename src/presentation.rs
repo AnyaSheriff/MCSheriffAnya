@@ -50,11 +50,17 @@ pub struct Owned {
     pub cache: HashMap<String, Vec<u8>>,
 }
 
+pub struct TabHeader {
+    pub owner: String,
+    pub header: Value,
+    pub footer: Value,
+}
+
 #[derive(Default)]
 pub struct State {
     // Наличие снимка означает Java-подключение; Bedrock пакеты не получает.
     pub info: HashMap<Uuid, Info>,
-    pub headers: HashMap<Uuid, String>,
+    pub headers: HashMap<Uuid, TabHeader>,
     pub displays: HashMap<Uuid, (String, Value)>,
     pub list_names: HashMap<Uuid, (String, Value)>,
     pub actions: HashMap<Uuid, String>,
@@ -131,7 +137,7 @@ pub fn reset(players: &mut Players, owner: &str, uuid: Uuid) {
         players.ui.slots.remove(&(uuid, slot));
         players.order(&uuid, Order::Packet(scoreboard::display_packet(slot, "")));
     }
-    if players.ui.headers.get(&uuid).is_some_and(|plugin| plugin == owner) {
+    if players.ui.headers.get(&uuid).is_some_and(|tab| tab.owner == owner) {
         players.ui.headers.remove(&uuid);
         players.order(&uuid, Order::Packet(header_packet(&json!(""), &json!(""))));
     }

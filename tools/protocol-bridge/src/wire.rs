@@ -759,6 +759,9 @@ fn tags(cursor: &mut Cursor<'_>, out: &mut Vec<u8>, from: JavaVersion, to: JavaV
             "minecraft:block" => Some(RegistryKind::Block),
             "minecraft:item" => Some(RegistryKind::Item),
             "minecraft:entity_type" => Some(RegistryKind::Entity),
+            // Порядок жидкостей совпадает на проверенных 774–777. Список
+            // тегов уже собран по версии клиента в Configuration.
+            "minecraft:fluid" => None,
             // Порядок этих динамических реестров задаёт само ядро в Registry Data.
             "minecraft:damage_type" | "minecraft:banner_pattern" | "minecraft:timeline" => None,
             _ => return Err(Error::RegistryUnavailable(name.into())),
@@ -771,6 +774,7 @@ fn tags(cursor: &mut Cursor<'_>, out: &mut Vec<u8>, from: JavaVersion, to: JavaV
             uint(out, count as u32);
             for _ in 0..count {
                 let id = cursor.uint()?;
+                if name == "minecraft:fluid" && id > 4 { return Err(Error::Invalid); }
                 uint(out, match registry { Some(kind) => content.packet_id(kind, from, to, id)?, None => id });
             }
         }
@@ -1253,6 +1257,23 @@ mod tests {
         for value in ["minecraft", "core", "26.1.2"] { string(&mut packs, value); }
         let mapped = translate(State::Configuration, Direction::Clientbound, OLD, NEW, &packs).unwrap();
         assert_eq!(mapped[0], 15); assert!(mapped.ends_with(b"26.3"));
+    }
+
+    #[test]
+    fn configuration_fluid_ids_survive_translation_with_bounds_checked() {
+        let mut body = vec![13, 1];
+        string(&mut body, "minecraft:fluid");
+        body.push(2);
+        string(&mut body, "minecraft:water");
+        body.extend([2, 2, 1]);
+        string(&mut body, "minecraft:lava");
+        body.extend([2, 4, 3]);
+        let mapped = translate(State::Configuration, Direction::Clientbound, OLD, NEW, &body).unwrap();
+        assert_eq!(mapped[0], 14);
+        assert_eq!(mapped[1..], body[1..]);
+        assert_eq!(translate(State::Configuration, Direction::Clientbound, NEW, OLD, &mapped).unwrap(), body);
+        *body.last_mut().unwrap() = 5;
+        assert_eq!(translate(State::Configuration, Direction::Clientbound, OLD, NEW, &body), Err(Error::Invalid));
     }
 
     #[test]

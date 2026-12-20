@@ -6,10 +6,12 @@ use std::path::{Component, Path};
 
 const NETWORK: &str = "plugin-network-full";
 const FOLDERS: &str = "plugin-folders-full";
+const JVM: &str = "jvm-plugins";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginAccess {
     network: BTreeSet<String>,
+    jvm: BTreeSet<String>,
     folders: BTreeMap<String, BTreeMap<String, String>>,
     error: Option<String>,
 }
@@ -60,6 +62,11 @@ fn folder(raw: &str) -> Result<String, &'static str> {
     Ok(clean.to_string())
 }
 
+fn jvm_filename(name: &str) -> bool {
+    name.len() > 4 && name.ends_with(".jar") && name.trim() == name
+        && !name.contains(['/', '\\', ':', '*', ',']) && !name.chars().any(char::is_control)
+}
+
 impl PluginAccess {
     pub(super) fn parse(text: &str, values: &std::collections::HashMap<String, String>) -> Self {
         match Self::try_parse(text, values) {
@@ -70,13 +77,28 @@ impl PluginAccess {
 
     fn try_parse(text: &str, values: &std::collections::HashMap<String, String>) -> Result<Self, String> {
         let mut access = Self::default();
-        for key in [NETWORK, FOLDERS] {
+        for key in [NETWORK, FOLDERS, JVM] {
             let Some(value) = values.get(key) else { continue };
             if text.trim_start_matches('\u{feff}').lines().filter_map(|s| s.split_once('='))
                 .filter(|(k,_)| k.trim() == key).count() > 1 {
                 return Err(format!("{key} встречается дважды, объедини правила в одну строку"));
             }
             if value.is_empty() { continue; }
+            if key == JVM {
+                if values.get("jar-runtime").is_some_and(|s| !matches!(s.as_str(), "true" | "false"))
+                    || text.trim_start_matches('\u{feff}').lines().filter_map(|s| s.split_once('='))
+                        .filter(|(k,_)| k.trim() == "jar-runtime").count() > 1 {
+                    return Err("вместе с jvm-plugins укажи jar-runtime один раз, true или false".into());
+                }
+                // Выбор идёт по точному имени файла, которое контролирует администратор.
+                // Чужое поле name из plugin.yml не может выдать JAR доступ к Java.
+                for name in value.split(',').map(str::trim) {
+                    if (value != "*" && !jvm_filename(name)) || !access.jvm.insert(name.into()) {
+                        return Err(format!("{JVM} — нужны имена файлов .jar без пути и повторов или одна *"));
+                    }
+                }
+                continue;
+            }
             for entry in value.split(',') {
                 if key == NETWORK {
                     access.network.insert(selector(entry).map_err(|e| format!("{key} — {e}"))?);
@@ -116,6 +138,15 @@ impl PluginAccess {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("config/mcsa.properties — {message}")));
         }
         Ok(())
+    }
+
+    pub(super) fn jvm_line(&self) -> String {
+        self.jvm.iter().cloned().collect::<Vec<_>>().join(",")
+    }
+
+    #[cfg(feature = "plugins")]
+    pub(crate) fn jvm_plugin(&self, name: &str) -> bool {
+        self.error.is_none() && jvm_filename(name) && (self.jvm.contains("*") || self.jvm.contains(name))
     }
 
     pub(super) fn network_line(&self) -> String {
@@ -170,6 +201,34 @@ mod tests {
         assert!(rules.plugin_access.network.contains("hello"));
         assert_eq!(rules.plugin_access.folders["hello"]["my maps"], "maps/test");
         assert_eq!(rules.plugin_access.folders["hello"]["extra"], "extra");
+    }
+
+    #[test]
+    fn jvm_files_require_explicit_unambiguous_names() {
+        let defaults = parse("").to_file();
+        assert_eq!(defaults.matches("\njvm-plugins=\n").count(), 1);
+        let sample = parse("\u{feff}jvm-plugins=Chat.jar, Мой плагин.jar\n");
+        sample.validate().unwrap();
+        assert_eq!(sample, parse(&sample.to_file()));
+        assert!(sample.plugin_access.jvm.contains("Мой плагин.jar"));
+        for bad in ["*,a.jar", "a.jar,", "a.jar,a.jar", "a.JAR", ".jar", "plugins/a.jar",
+                    "..\\a.jar", "foo:bar.jar", "*test.jar", "no", "a\njvm-plugins=*", "a\tb.jar",
+                    "*\njvm-plugins=a.jar", "*\njar-runtime=false\njar-runtime=true", "*\njar-runtime=maybe"] {
+            let settings = parse(&format!("jvm-plugins={bad}\n"));
+            assert!(settings.validate().is_err(), "{bad}");
+            assert!(settings.plugin_access.jvm.is_empty());
+        }
+        #[cfg(feature = "plugins")]
+        {
+            assert!(sample.plugin_access.jvm_plugin("Chat.jar"));
+            assert!(!sample.plugin_access.jvm_plugin("chat.jar"));
+            assert!(!parse("plugin-network-full=*\n").plugin_access.jvm_plugin("Chat.jar"));
+            let all = parse("jvm-plugins=*\n").plugin_access;
+            assert!(all.jvm_plugin("Chat.jar"));
+            for invalid in ["", "folder/test.jar", "bad.jar ", "a,b.jar", "hello.wasm"] {
+                assert!(!all.jvm_plugin(invalid));
+            }
+        }
     }
 
     #[test]

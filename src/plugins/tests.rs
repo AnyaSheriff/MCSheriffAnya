@@ -514,7 +514,7 @@ fn custom_tablist_loads_defaults_yields_core_and_cleans_up() {
     assert_eq!(std::fs::read_to_string(root.join("plugins/custom-tablist/data/config.yml")).unwrap(), include_str!("../../plugins-examples/custom-tablist/config.yml"));
     {
         let mut players = shared.players.lock().unwrap();
-        assert_eq!(players.ui.headers.get(&[1;16]).map(String::as_str), Some("custom-tablist"));
+        assert_eq!(players.ui.headers.get(&[1;16]).map(|tab| tab.owner.as_str()), Some("custom-tablist"));
         let owned = &players.ui.owned[&("custom-tablist".into(), [1;16])];
         assert_eq!(owned.teams.len(),1);
         assert_eq!(owned.objectives.len(),1);
@@ -575,7 +575,7 @@ fn custom_tablist_reload_commands_chat_and_all_hud_features() {
 
 #[test]
 fn presentation_api_validates_ownership_and_bedrock_is_not_sent_java_packets() {
-    use super::api::mcsa::api::presentation::Host as _;
+    use super::api::mcsa::api::presentation::{Host as _, TabComponent};
     let root=server_root("ui-api");assert!(install(&root,"plugins","hello","hello",""));
     let shared=shared();let mut host=Host::new(Arc::clone(&shared),root).unwrap();host.load("hello").unwrap();
     let uuid=crate::network::login::format_uuid(&[1;16]);
@@ -589,6 +589,9 @@ fn presentation_api_validates_ownership_and_bedrock_is_not_sent_java_packets() {
     assert!(ctx.set_display_name(uuid.clone(), "\"display\"".into()));
     assert!(ctx.set_player_list_name(uuid.clone(), "\"list\"".into()));
     ctx.name="other".into();
+    assert_eq!(ctx.get_tab_component(uuid.clone(),TabComponent::Header).as_deref(),Some("\"head\""));
+    assert_eq!(ctx.get_tab_component(uuid.clone(),TabComponent::Footer).as_deref(),Some("\"foot\""));
+    assert_eq!(ctx.get_tab_component(uuid.clone(),TabComponent::ListName).as_deref(),Some("\"list\""));
     assert!(!ctx.reset_tab_header_footer(uuid.clone()));
     assert!(ctx.set_display_name(uuid.clone(), "null".into()));
     assert!(ctx.set_player_list_name(uuid.clone(), "null".into()));
@@ -603,11 +606,14 @@ fn presentation_api_validates_ownership_and_bedrock_is_not_sent_java_packets() {
     assert_eq!(ctx.get_player_info(uuid.clone()).unwrap().display_name, "\"Первый\"");
     assert!(!shared.players.lock().unwrap().ui.list_names.contains_key(&[1;16]));
     assert!(ctx.reset_player(uuid.clone()));
-    assert_eq!(shared.players.lock().unwrap().ui.headers.get(&[1;16]).map(String::as_str),Some("other"));
+    assert_eq!(shared.players.lock().unwrap().ui.headers.get(&[1;16]).map(|tab| tab.owner.as_str()),Some("other"));
     let info=ctx.get_player_info(uuid.clone()).unwrap();assert_eq!((info.ping,info.health,info.max_health),(42,17.0,24.0));assert_eq!(info.world,"world");
     assert_eq!(ctx.get_server_info().online,1);
     shared.players.lock().unwrap().leave(&[1;16]);
     assert!(shared.players.lock().unwrap().ui.headers.is_empty());
+    assert!(ctx.get_tab_component(uuid.clone(),TabComponent::Header).is_none());
+    assert!(ctx.get_tab_component(uuid.clone(),TabComponent::Footer).is_none());
+    assert!(ctx.get_tab_component(uuid.clone(),TabComponent::ListName).is_none());
     assert!(ctx.get_player_info(uuid).is_none());
 }
 

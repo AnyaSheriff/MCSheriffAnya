@@ -14,7 +14,7 @@ import termios
 import time
 import unittest
 
-JAVA = '/usr/lib/jvm/java-25-openjdk/bin/java'
+JAVA = os.environ.get('MCSA_TEST_JAVA', '/usr/lib/jvm/java-25-openjdk/bin/java')
 JAR = Path(os.environ.get('MCSA_TEST_JAR', Path(__file__).parent / 'dist/ServerWrapper.jar')).resolve()
 PROBE = '''#!/usr/bin/env python3
 import json, os, signal, sys

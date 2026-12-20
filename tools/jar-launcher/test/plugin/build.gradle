@@ -1,0 +1,17 @@
+// Только наш SDK из сборки server.jar, без внешних зависимостей.
+plugins { id 'java' }
+
+layout.buildDirectory.set(file(providers.gradleProperty('probeOutput').getOrElse('build')))
+dependencies {
+    compileOnly files(providers.gradleProperty('serverJar').getOrElse('../../dist/server.jar'))
+}
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release.set(17)
+    options.compilerArgs.addAll(['-proc:none', '-Xlint:all', '-Werror'])
+}
+jar {
+    archiveFileName.set('jvm-probe.jar')
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}

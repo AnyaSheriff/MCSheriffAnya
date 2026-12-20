@@ -13,11 +13,29 @@ import time
 
 from probe_core_776 import PROTOCOL_SHA, stop_server
 from probe_776_payloads import table
-from probe_gameplay import connect
+from probe_gameplay import connect, mapping
 from probe_step1_gameplay_776 import GameplayProbe
 from smoke import frame, handshake, read_varint, send
 from probe_registry_client import exact, read_string
 from probe_white_concrete_slab import uint
+
+
+def fluid_tags(payload):
+    data = io.BytesIO(payload)
+    found = None
+    for _ in range(uint(data)):
+        registry = read_string(data)
+        tags = {}
+        for _ in range(uint(data)):
+            name = read_string(data)
+            assert name not in tags, (registry, name)
+            tags[name] = [uint(data) for _ in range(uint(data))]
+        if registry == 'minecraft:fluid':
+            assert found is None, 'duplicate fluid registry'
+            found = tags
+    assert not data.read(1) and found, 'missing fluid registry or trailing bytes'
+    assert found['minecraft:water'] == [2, 1] and found['minecraft:lava'] == [4, 3]
+    return len(found)
 
 
 def add_player_info(payload):
@@ -144,10 +162,15 @@ def main():
                                 handshake(sock,version,port,1);send(sock,b'\0')
                                 response=frame(sock);raw=response.getvalue();assert read_varint(response.read)==0
                                 status=json.loads(response.read(read_varint(response.read)))
-                                assert status['version']==dict(name=primary,protocol=native),status
+                                allowed = version not in a.closed_clients and (version != 774 or a.admit774)
+                                names = {769:'1.21.4',770:'1.21.5',771:'1.21.6',772:'1.21.8',
+                                         773:'1.21.9',774:'1.21.11',776:'26.2'}
+                                advertised = version if allowed else native
+                                assert status['version']==dict(name=names[version] if allowed else primary,
+                                                               protocol=advertised),status
                                 row['status_hex']=raw.hex()
-                            report['checks'].append(f'{primary}/{version}: honest Status{native}')
-                            if version in a.closed_clients or (version==774 and not a.admit774):
+                            report['checks'].append(f'{primary}/{version}: negotiated Status{advertised}')
+                            if not allowed:
                                 with socket.create_connection(('127.0.0.1',port),timeout=10) as sock:
                                     handshake(sock,version,port,2);response=frame(sock);raw=response.getvalue()
                                     assert read_varint(response.read)==0
@@ -156,7 +179,16 @@ def main():
                                     row.update(admitted=False,disconnect_hex=raw.hex(),disconnect=text)
                                 report['checks'].append(f'{primary}/{version}: existing Russian rejection')
                             else:
-                                client=connect(port,protocols[version],lambda sock,pr:PublicProbe(sock,pr,items[version],version),version=version,username=f'Mcsa{version}')
+                                tags_id = mapping(protocols[version], 'configuration', 'toClient')['tags']
+                                def verify_tags(_sock, packet_id, payload):
+                                    if packet_id != tags_id:
+                                        return False
+                                    assert 'fluid_tags' not in row
+                                    row['fluid_tags'] = fluid_tags(payload)
+                                    return True
+                                client=connect(port,protocols[version],lambda sock,pr:PublicProbe(sock,pr,items[version],version),
+                                               version=version,username=f'Mcsa{version}',configuration_handler=verify_tags)
+                                assert row.get('fluid_tags') == (6 if version == 776 else 2)
                                 client.pump(30,lambda _:client.position is not None and 'window_items' in client.seen and 'map_chunk' in client.seen)
                                 assert client.position is not None and client.acks and {'login','window_items','map_chunk'}<=set(client.seen)
                                 assert len(client.inventory)==46 and all(v is None for v in client.inventory.values()),'fresh inventory is not46 empty slots'

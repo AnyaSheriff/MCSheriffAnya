@@ -94,6 +94,10 @@ public final class BossBarPlugin extends JavaPlugin implements Listener {
   check(Bukkit.getPlayer(player.getUniqueId()).getDisplayName().equals(player.getDisplayName()));
   player.playerListName(Component.text("TabAlias"));
   player.sendPlayerListHeaderAndFooter(Component.text("TabHead").append(Component.newline()).append(Component.text("LineTwo")), Component.text("TabFoot"));
+  Player again = Bukkit.getPlayer(player.getUniqueId());
+  check(again.playerListName().equals(Component.text("TabAlias")));
+  check("TabHead\nLineTwo".equals(again.getPlayerListHeader()));
+  check(again.playerListFooter().equals(Component.text("TabFoot")));
  }
  private static void checkLegacyAttribute(Player player, Attribute legacy, Attribute current, double delta) {
   AttributeInstance fromLegacy = player.getAttribute(legacy);

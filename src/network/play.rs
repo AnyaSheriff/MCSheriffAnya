@@ -6336,6 +6336,7 @@ async fn send_chunk_inner(
 type ChunkBlocks = (Vec<Option<Arc<[u16]>>>, Vec<u16>);
 type ChunkContents = (Vec<(i32, i32, i32, containers::Kind)>, HashMap<(i32, i32, i32), Vec<u8>>);
 struct ChunkSnapshot {
+    catalog: crate::gameplay_catalog::Catalog,
     taken: Option<ChunkBlocks>,
     entities: Vec<(i32, i32, i32, containers::Kind)>,
     shelves: HashMap<(i32, i32, i32), Vec<u8>>,
@@ -6386,11 +6387,11 @@ fn chunk_snapshot(world: &World, chunk_x: i32, chunk_z: i32) -> ChunkSnapshot {
         shelves.insert((x, y, z), nbt);
     }
 
-    ChunkSnapshot { taken, entities, shelves }
+    ChunkSnapshot { catalog: world.catalog(), taken, entities, shelves }
 }
 
 fn encode_chunk(snapshot: ChunkSnapshot, chunk_x: i32, chunk_z: i32, light: &ChunkLight, biome_registry: &configuration::ChunkBiomes) -> io::Result<Vec<u8>> {
-    let ChunkSnapshot { taken, entities, shelves } = snapshot;
+    let ChunkSnapshot { catalog, taken, entities, shelves } = snapshot;
     let mut body = encode_varint(CHUNK_DATA);
 
     push_i32(&mut body, chunk_x);
@@ -6410,7 +6411,7 @@ fn encode_chunk(snapshot: ChunkSnapshot, chunk_x: i32, chunk_z: i32, light: &Chu
         // У каждой секции свои 64 клетки биома: пещерные биомы лежат
         // только в толще.
         for (section, biomes) in sections.iter().zip(biomes.chunks(world::SECTION_BIOMES)) {
-            push_section(&mut out, section.as_deref(), Some(biomes), biome_registry);
+            push_section(&mut out, section.as_deref(), Some(biomes), biome_registry, catalog);
         }
 
         // Самая высокая секция, где есть хоть один блок: свет выше неё
@@ -6452,7 +6453,7 @@ fn encode_chunk(snapshot: ChunkSnapshot, chunk_x: i32, chunk_z: i32, light: &Chu
             let mut empty = Vec::new();
 
             for _ in 0..world::SECTIONS {
-                push_section(&mut empty, None, None, biome_registry);
+                push_section(&mut empty, None, None, biome_registry, catalog);
             }
 
             body.extend_from_slice(&encode_varint(empty.len() as i32));
@@ -6497,34 +6498,42 @@ fn encode_chunk(snapshot: ChunkSnapshot, chunk_x: i32, chunk_z: i32, light: &Chu
 /// Формат: количество непустых блоков, количество блоков с жидкостью, затем
 /// состояния блоков и биомы. Состояния кодируются либо одним значением, либо
 /// палитрой, либо напрямую — что короче.
-fn push_section(out: &mut Vec<u8>, states: Option<&[u16]>, biomes: Option<&[u16]>, registry: &configuration::ChunkBiomes) {
+fn push_section(out: &mut Vec<u8>, states: Option<&[u16]>, biomes: Option<&[u16]>,
+                registry: &configuration::ChunkBiomes, catalog: crate::gameplay_catalog::Catalog) {
     /// Больше этого числа разных состояний (восемь битов на блок) палитра
     /// не бывает — дальше номера пишутся прямо, как и у оригинала.
     const MAX_PALETTE: usize = 256;
 
     // Состояния в памяти лежат в двух байтах, а в пакет идут числами
     // со знаком — разворачиваем по дороге.
-    let empty = [world::AIR as u16; world::SECTION_BLOCKS];
-    let states = states.unwrap_or(&empty);
+    let Some(states) = states else {
+        push_i16(out, 0);
+        push_i16(out, 0);
+        push_single_value_container(out, world::AIR);
+        push_biomes(out, biomes, registry);
+        return;
+    };
 
     let mut palette: Vec<i32> = Vec::new();
-    let mut known: HashSet<u16> = HashSet::new();
-    let mut block_count: i32 = 0;
+    let mut known = HashMap::<u16, bool>::new();
+    let mut block_count = 0i16;
+    let mut fluid_count = 0i16;
 
-    for packed in states {
-        let state = *packed as i32;
-
-        if state != world::AIR {
-            block_count += 1;
-        }
-
-        if known.insert(*packed) {
+    for &packed in states {
+        let state = i32::from(packed);
+        block_count += i16::from(state != world::AIR);
+        // Клиент 26.x пропускает секции с нулевым числом жидкостей.
+        // Состояние проверяем один раз на палитру, считаем все его клетки.
+        let wet = *known.entry(packed).or_insert_with(|| {
             palette.push(state);
-        }
+            state != world::AIR && (crate::fluids::source_at_with_catalog(state, catalog).is_some()
+                || crate::mob::is_water(state))
+        });
+        fluid_count += i16::from(wet);
     }
 
-    push_i16(out, block_count as i16);
-    push_i16(out, 0); // жидкостей нет
+    push_i16(out, block_count);
+    push_i16(out, fluid_count);
 
     if palette.len() == 1 {
         push_single_value_container(out, palette[0]);
@@ -8835,13 +8844,20 @@ fn handle_client_packet_inner(
             }
         }
         SERVERBOUND_CHAT_COMMAND | SERVERBOUND_CHAT_COMMAND_SIGNED => {
-            if let Some(command) = Cursor::new(payload).string() {
-                if !crate::auth::sensitive_command(&command) { log_debug!("{} ввёл команду: /{}", player.name, command); }
-
-                // Любая команда игрока — плагинам на отмену (plugins/).
-                if !crate::auth::sensitive_command(&command) && crate::plugins::active() && crate::plugins::player_command(&plugin_view(player), &command) == crate::plugins::Verdict::Deny {
-                    reaction.reply = Some("Команду отменил плагин".to_string());
-                    return reaction;
+            if let Some(mut command) = Cursor::new(payload).string() {
+                if !crate::auth::sensitive_command(&command) {
+                    log_debug!("{} ввёл команду: /{}", player.name, command);
+                    if crate::plugins::active() {
+                        use crate::plugins::ChatOutcome;
+                        match crate::plugins::player_command(&plugin_view(player), &command) {
+                            ChatOutcome::Cancel => {
+                                reaction.reply = Some("Команду отменил плагин".to_string());
+                                return reaction;
+                            }
+                            ChatOutcome::Replace(replacement) => command = replacement,
+                            ChatOutcome::Pass => {}
+                        }
+                    }
                 }
 
                 let source = Source::Player {

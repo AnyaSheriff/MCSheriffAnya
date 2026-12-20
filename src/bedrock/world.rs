@@ -839,7 +839,7 @@ impl BedrockWorld {
                 let Some(command) = In::new(payload).string() else {
                     return;
                 };
-                let command = clean_text(command.trim().trim_start_matches('/'));
+                let mut command = clean_text(command.trim().trim_start_matches('/'));
                 if crate::auth::sensitive_command(&command) {
                     connection.send(&[raw_text("Парольная авторизация доступна только игрокам Java")]);
                     return;
@@ -855,11 +855,22 @@ impl BedrockWorld {
                     return;
                 }
 
-                if let Some(view) = crate::plugins::active().then(|| crate::plugins::PlayerView::find(&self.shared, &self.identity.name)).flatten()
-                    && crate::plugins::player_command(&view, &command) == crate::plugins::Verdict::Deny
-                {
-                    connection.send(&[raw_text("Команду отменил плагин")]);
-                    return;
+                if let Some(view) = crate::plugins::active().then(|| crate::plugins::PlayerView::find(&self.shared, &self.identity.name)).flatten() {
+                    use crate::plugins::ChatOutcome;
+                    match crate::plugins::player_command(&view, &command) {
+                        ChatOutcome::Cancel => {
+                            connection.send(&[raw_text("Команду отменил плагин")]);
+                            return;
+                        }
+                        ChatOutcome::Replace(next) if next != command => {
+                            if !allowed_replacement(&next, self.identity.verified) {
+                                connection.send(&[raw_text("На это у тебя нет прав")]);
+                                return;
+                            }
+                            command = next;
+                        }
+                        _ => {}
+                    }
                 }
 
                 let source = crate::commands::Source::Player { uuid: self.identity.uuid, name: self.identity.name.clone() };
@@ -4793,6 +4804,13 @@ fn open_to_everyone(command: &str) -> bool {
     matches!(command.split_whitespace().next().unwrap_or(""), "help" | "list" | "say" | "me" | "msg" | "tell" | "w")
 }
 
+// После замены остаются те же ограничения, что у исходной команды Bedrock.
+// Обрезать изменённую команду до 256 символов нельзя: пропадёт часть аргументов.
+fn allowed_replacement(command: &str, verified: bool) -> bool {
+    !command.is_empty() && !crate::auth::sensitive_command(command)
+        && (verified || open_to_everyone(command)) && clean_text(command) == command
+}
+
 /// Пакет Level Chunk со всеми подчанками и биомами измерения.
 ///
 /// Поля по документации Mojang к r/26_u1 (dot/LevelChunkPacket.dot):
@@ -5860,6 +5878,17 @@ fn read_use(reader: &mut In) -> Option<ItemUse> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewritten_commands_still_check_bedrock_identity() {
+        assert!(allowed_replacement("say hello", false));
+        assert!(!allowed_replacement("gamemode creative", false));
+        assert!(allowed_replacement("gamemode creative", true));
+        for command in ["login", "/Register", "say a\nsay b", "", "say trailing "] {
+            assert!(!allowed_replacement(command, true));
+        }
+        assert!(!allowed_replacement(&format!("say {}", "x".repeat(MAX_CHAT)), true));
+    }
 
     #[test]
     fn shared_weather_and_lightning_packets_decode() {

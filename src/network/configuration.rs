@@ -638,7 +638,7 @@ fn message_id(damage_type: &str) -> &str {
 }
 
 /// Отправляет Update Tags (clientbound, packet_id = 0x0D) — теги реестров
-/// minecraft:damage_type и minecraft:banner_pattern.
+/// урона, узоров, времени и жидкостей.
 ///
 /// Формат пакета: VarInt количество реестров, далее для каждого реестра —
 /// Identifier реестра, VarInt количество тегов, далее для каждого тега —
@@ -649,13 +649,40 @@ fn message_id(damage_type: &str) -> &str {
 /// с "Missing tag TagKey[minecraft:damage_type / minecraft:is_fire]".
 /// Теги не берутся из known packs — их всегда отправляет сервер.
 ///
-/// Списки записей пустые: клиенту достаточно самого факта существования тега,
-/// а числовые ID записей зависят от порядка записей в реестре.
+/// Для движения клиента нужны именно записи тегов воды и лавы. Воздух
+/// сервер считает отдельно, поэтому без них можно тонуть, идя по дну.
 pub async fn send_update_tags(stream: &mut Connection) -> io::Result<()> {
-    write_body(stream, update_tags_body()).await
+    let body = update_tags_body(stream.client_version());
+    write_body(stream, body).await
 }
 
-fn update_tags_body() -> Vec<u8> {
+// Чёрный ящик, Update Tags на входе в 1.21.11 и 26.1.2/26.2/26.3.
+// Здесь ID жидкостей (источник и поток), а не номера состояний блоков.
+// Более ранние клиенты получают только общие water/lava [проверить].
+fn push_fluid_tags(body: &mut Vec<u8>, version: mcsa_protocol::JavaVersion) {
+    const TAGS: &[(&str, i32, &[i32])] = &[
+        ("minecraft:lava", 0, &[4, 3]),
+        ("minecraft:supports_lily_pad", 775, &[2]),
+        ("minecraft:frog_tries_to_find_land_near", 777, &[2]),
+        ("minecraft:bubble_column_can_occupy", 775, &[2]),
+        ("minecraft:entity_floatable", 777, &[2, 1]),
+        ("minecraft:water", 0, &[2, 1]),
+        ("minecraft:supports_sugar_cane_adjacently", 775, &[2, 1]),
+        ("minecraft:dolphin_tries_to_find", 777, &[2]),
+        ("minecraft:supports_frogspawn", 775, &[2]),
+        ("minecraft:axolotl_tries_to_find", 777, &[2]),
+    ];
+    let tags = TAGS.iter().filter(|(_, since, _)| version.protocol() >= *since);
+    body.extend(encode_string("minecraft:fluid"));
+    body.extend(encode_varint(tags.clone().count() as i32));
+    for &(name, _, ids) in tags {
+        body.extend(encode_string(name));
+        body.extend(encode_varint(ids.len() as i32));
+        for &id in ids { body.extend(encode_varint(id)); }
+    }
+}
+
+fn update_tags_body(version: mcsa_protocol::JavaVersion) -> Vec<u8> {
     /// Теги реестра minecraft:damage_type.
     const DAMAGE_TYPE_TAGS: [&str; 3] = [
         "minecraft:bypasses_shield",
@@ -694,7 +721,8 @@ fn update_tags_body() -> Vec<u8> {
     let mut body = encode_varint(UPDATE_TAGS);
 
     // Количество реестров в пакете.
-    body.extend_from_slice(&encode_varint(REGISTRY_TAGS.len() as i32));
+    body.extend_from_slice(&encode_varint(REGISTRY_TAGS.len() as i32 + 1));
+    push_fluid_tags(&mut body, version);
 
     for (registry, tags) in REGISTRY_TAGS {
         body.extend_from_slice(&encode_string(registry));
@@ -948,6 +976,39 @@ fn validate_probe_config_packet(packet: &super::packet::PacketInfo, finishing: b
 mod tests {
     use super::*;
 
+    #[test]
+    fn fluid_tags_match_the_clients_configuration() {
+        use mcsa_protocol::JavaVersion::*;
+        for (version, count) in [(V1_21_11, 2), (V26_1_2, 6), (V26_2, 6), (V26_3, 10)] {
+            let body = update_tags_body(version);
+            let number = |pos: &mut usize| {
+                let (value, n) = decode_varint(&body[*pos..]).unwrap();
+                *pos += n;
+                value
+            };
+            let mut pos = 0;
+            assert_eq!(number(&mut pos), UPDATE_TAGS);
+            let mut fluids = std::collections::BTreeMap::new();
+            for _ in 0..number(&mut pos) {
+                let registry = decode_string(&body, &mut pos).unwrap();
+                for _ in 0..number(&mut pos) {
+                    let tag = decode_string(&body, &mut pos).unwrap();
+                    let ids = (0..number(&mut pos)).map(|_| number(&mut pos)).collect::<Vec<_>>();
+                    if registry == "minecraft:fluid" {
+                        assert!(fluids.insert(tag, ids).is_none());
+                    }
+                }
+            }
+            assert_eq!(pos, body.len());
+            assert_eq!(fluids.len(), count);
+            assert_eq!(fluids["minecraft:water"], [2, 1]);
+            assert_eq!(fluids["minecraft:lava"], [4, 3]);
+            if version == V26_3 {
+                assert_eq!(fluids["minecraft:entity_floatable"], [2, 1]);
+            }
+        }
+    }
+
     const PINNED_NATIVE_REGISTRY_HASH: u64 = 16_580_181_847_493_792_798;
 
     /// Реестр биомов мира 26.1.2: 65 записей, без биомов 26.3, и свёртка всего пакета реестров
@@ -1083,8 +1144,7 @@ mod tests {
         for registry in registry_bundle(JavaVersion::V26_2).unwrap() {
             bodies.push(registry.encode().unwrap());
         }
-        // Все непустые ссылки принадлежат нашим неизменённым dynamic banner IDs.
-        bodies.push(update_tags_body());
+        bodies.push(update_tags_body(JavaVersion::V26_2));
         bodies.push(encode_varint(FINISH_CONFIGURATION));
         assert_eq!(bodies.len(), 29);
         let bodies: Vec<String> = bodies.iter().map(|body|

@@ -2614,22 +2614,30 @@ fn set_blocks(parts: &[&str], origin: impl FnOnce() -> (f64, f64, f64),
 
     // Вики, Commands/fill: «without triggering block updates and shape updates».
     // Так можно воспроизвести висящий песок, который ещё не получил обновление.
-    let strict = parts.get(if area { 7 } else { 4 }) == Some(&"strict");
+    let mode = parts.get(if area { 7 } else { 4 }).copied();
+    let strict = mode == Some("strict");
+    let outline = area && mode == Some("outline");
+    let hollow = area && mode == Some("hollow");
 
     let [x1, y1, z1, x2, y2, z2] = numbers;
     let (x1, x2) = (x1.min(x2), x1.max(x2));
     let (y1, y2) = (y1.min(y2), y1.max(y2));
     let (z1, z2) = (z1.min(z2), z1.max(z2));
 
-    // Считать в i64: разность крайних i32 в i32 переполняется.
-    let volume = (x2 as i64 - x1 as i64 + 1) * (y2 as i64 - y1 as i64 + 1) * (z2 as i64 - z1 as i64 + 1);
+    // По каждой оси может быть до 2^32 клеток. Лимит относится ко всему объёму.
+    let span = |a: i32, b: i32| u128::from(a.abs_diff(b)) + 1;
+    let volume = span(x1, x2) * span(y1, y2) * span(z1, z2);
 
     if volume > 32_768 {
-        return Answer::saying(format!(
-            "Слишком много блоков: {} (можно не больше 32768)",
-            volume
-        ));
+        note_result(0);
+        return Answer {
+            result: None,
+            ..Answer::saying(format!("Слишком много блоков: {volume} (можно не больше 32768)"))
+        };
     }
+
+    // Внутри нет ни одной клетки, если хотя бы по одной оси толщина меньше трёх.
+    let interior = |x, y, z| x1 < x && x < x2 && y1 < y && y < y2 && z1 < z && z < z2;
 
     // Вне высоты мира ставить некуда — и складывать ради этого чанки незачем.
     let (lowest, highest) = (crate::world::MIN_Y, crate::world::MIN_Y + crate::world::WORLD_HEIGHT - 1);
@@ -2657,23 +2665,31 @@ fn set_blocks(parts: &[&str], origin: impl FnOnce() -> (f64, f64, f64),
     for x in x1..=x2 {
         for y in y1..=y2 {
             for z in z1..=z2 {
+                // outline сохраняет и сам блок, и его содержимое. hollow заменяет их воздухом.
+                if outline && interior(x, y, z) { continue; }
+                let clear = hollow && interior(x, y, z);
+                let target = if clear { crate::world::AIR } else { state };
+
                 // Как у оригинала: команда хранилище сперва опустошает, и
                 // заменённый сундук ничего не высыпает.
                 world.with_container(x, y, z, |container| container.slots.fill(None));
 
-                if !strict && world.get_block(x, y, z) != state {
+                let differs = world.get_block(x, y, z) != target;
+                if !strict && differs {
                     world.note_commanded(x, y, z);
                 }
 
-                let differs = world.get_block(x, y, z) != state;
                 let updated = if strict && differs {
-                    world.set_debug_state((x, y, z), state);
+                    world.set_debug_state((x, y, z), target);
                     true
-                } else { !strict && differs && world.set_block(x, y, z, state) };
+                } else { !strict && differs && world.set_block(x, y, z, target) };
                 if updated {
                     changed += 1;
                     placed.push((x, y, z));
                 }
+
+                // Данные блока на грани не относятся к воздуху внутри.
+                if clear { continue; }
 
                 if blocks::block_at_state(state) == Some("decorated_pot") {
                     let applied = data.is_some_and(|text| crate::pottery::apply_snbt(&mut world,(x,y,z),text));
@@ -2764,16 +2780,11 @@ fn set_blocks(parts: &[&str], origin: impl FnOnce() -> (f64, f64, f64),
                         }
                     });
 
-                    if filled.is_some() {
+                    if filled.is_some() && !updated {
+                        // Тот же блок с новыми данными оригинал ставит заново
+                        // (чёрный ящик, minecart-hopper). Новый блок уже учтён выше.
                         changed += 1;
-
-                        // Тот же блок с новыми данными оригинал ставит
-                        // заново: клиентам уходит блок, хоть он и прежний
-                        // (чёрный ящик, minecart-hopper: сундук с камнем
-                        // поверх такого же сундука).
-                        if !placed.contains(&(x, y, z)) {
-                            world.announce_change(x, y, z, state);
-                        }
+                        world.announce_change(x, y, z, state);
                     }
 
                     // Кафедра: сколько страниц в книге и какая открыта.
@@ -2807,6 +2818,7 @@ fn set_blocks(parts: &[&str], origin: impl FnOnce() -> (f64, f64, f64),
         for x in x1..=x2 {
             for y in y1..=y2 {
                 for z in z1..=z2 {
+                    if outline && interior(x, y, z) { continue; }
                     crate::placing::refresh_neighbours(&mut world, x, y, z);
                 }
             }
@@ -2828,7 +2840,10 @@ fn set_blocks(parts: &[&str], origin: impl FnOnce() -> (f64, f64, f64),
     note_result(changed.min(i32::MAX as usize) as i32);
 
     if area {
-        Answer::saying(format!("Заполнено блоков: {}", changed))
+        Answer {
+            result: (changed != 0).then_some(changed as i32),
+            ..Answer::saying(format!("Заполнено блоков: {}", changed))
+        }
     } else {
         crate::commands_feedback::setblock(changed != 0, x1, y1, z1)
     }
@@ -4487,6 +4502,89 @@ mod tests {
         assert!(run("fill 0 0 0 100 100 100 stone", &Source::Console, &shared)
             .reply
             .contains("Слишком много"));
+    }
+
+    #[test]
+    fn fill_hollow_and_outline_match_777_boundary_and_result() {
+        let catalog = crate::gameplay_catalog::Catalog::new(crate::gameplay_catalog::Profile::Preview26_3);
+        let shared = server_with_catalog(catalog);
+        shared.world_in(Dimension::Overworld).lock().unwrap().ensure(0, 0);
+        let glass = blocks::state_by_name("glass").unwrap();
+        let stone = blocks::state_by_name("stone").unwrap();
+        // Чёрный ящик 777: оболочка 5³ занимает 98 клеток. Очистка камня тоже входит в итог.
+        for (base, mode, count) in [("air", "hollow", 98), ("stone", "hollow", 125), ("air", "outline", 98)] {
+            run(&format!("fill 1 88 1 5 92 5 {base} strict"), &Source::Console, &shared);
+            if mode == "outline" {
+                run("setblock 3 90 3 stone", &Source::Console, &shared);
+            }
+            let answer = run(&format!("fill 5 92 5 1 88 1 minecraft:glass {mode}"), &Source::Console, &shared);
+            assert_eq!(answer.reply, format!("Заполнено блоков: {count}"));
+            assert_eq!(answer.result, Some(count));
+            assert_eq!(take_result(), Some(count));
+            let world = shared.world_in(Dimension::Overworld).lock().unwrap();
+            for x in 1..=5 {
+                for y in 88..=92 {
+                    for z in 1..=5 {
+                        let expected = if x == 1 || x == 5 || y == 88 || y == 92 || z == 1 || z == 5 {
+                            glass
+                        } else if mode == "outline" && (x, y, z) == (3, 90, 3) {
+                            stone
+                        } else {
+                            crate::world::AIR
+                        };
+                        assert_eq!(world.get_block(x, y, z), expected, "{mode} {x} {y} {z}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_outline_preserves_contents_and_hollow_only_applies_data_to_faces() {
+        let shared = server();
+        shared.world_in(Dimension::Overworld).lock().unwrap().ensure(0, 0);
+        run(r#"setblock 3 90 3 barrel{Items:[{Slot:0b,id:"minecraft:stone",count:3}]}"#, &Source::Console, &shared);
+        run("fill 2 89 2 4 91 4 glass outline", &Source::Console, &shared);
+        assert_eq!(take_result(), Some(26));
+        {
+            let world = shared.world_in(Dimension::Overworld).lock().unwrap();
+            assert_eq!(world.container(3, 90, 3).unwrap().slots[0].unwrap().count, 3);
+        }
+
+        run(r#"fill 2 89 2 4 91 4 barrel{Items:[{Slot:0b,id:"minecraft:dirt",count:5}]} hollow"#,
+            &Source::Console, &shared);
+        assert_eq!(take_result(), Some(27));
+        let world = shared.world_in(Dimension::Overworld).lock().unwrap();
+        assert_eq!(world.get_block(3, 90, 3), crate::world::AIR);
+        assert!(world.container(3, 90, 3).is_none());
+        assert_eq!(world.container(2, 90, 3).unwrap().slots[0].unwrap().count, 5);
+    }
+
+    #[test]
+    fn fill_thin_boxes_have_no_interior() {
+        let shared = server();
+        shared.world_in(Dimension::Overworld).lock().unwrap().ensure(0, 0);
+        for (corners, count) in [
+            ("1 88 1 1 89 1", 2),
+            ("3 88 1 4 90 3", 18),
+            ("1 90 5 3 91 7", 18),
+            ("5 88 5 7 90 6", 18),
+        ] {
+            for target in ["glass hollow", "stone outline"] {
+                run(&format!("fill {corners} {target}"), &Source::Console, &shared);
+                assert_eq!(take_result(), Some(count), "{corners} {target}");
+            }
+        }
+    }
+
+    #[test]
+    fn fill_rejects_full_coordinate_range_without_overflow() {
+        let shared = server();
+        let command = "fill -2147483648 -2147483648 -2147483648 2147483647 2147483647 2147483647 glass hollow";
+        let answer = run(command, &Source::Console, &shared);
+        assert!(answer.reply.contains("Слишком много блоков"), "{}", answer.reply);
+        assert_eq!(answer.result, None);
+        assert_eq!(take_result(), Some(0));
     }
 
     #[test]

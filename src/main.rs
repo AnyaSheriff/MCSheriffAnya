@@ -631,6 +631,38 @@ async fn handle_connection(
     handle_connection_inner(socket, addr, properties, shared, false).await
 }
 
+// Список серверов и вход используют одно правило допуска. Сервер остаётся
+// на своём профиле мира, а для клиента сообщает версию его сетевого протокола.
+fn java_login_route(profile: gameplay_catalog::Profile, protocol: i32)
+    -> Result<mcsa_protocol::Negotiated, mcsa_protocol::AdmissionError>
+{
+    use mcsa_protocol::{JavaVersion, Negotiated};
+    let native = network::NATIVE_VERSION;
+    let allowed = match profile {
+        gameplay_catalog::Profile::Java26_1_2 => 769..=776,
+        gameplay_catalog::Profile::Preview26_3 => 769..=777,
+    };
+    if allowed.contains(&protocol) && let Some(client) = JavaVersion::from_protocol(protocol) {
+        return Ok(Negotiated { client, native });
+    }
+    Negotiated::native_only(protocol, native)
+}
+
+#[test]
+fn java_routes_match_network_admission_and_preserve_the_internal_version() {
+    use gameplay_catalog::Profile::{Java26_1_2, Preview26_3};
+    for (profile, last) in [(Java26_1_2, 776), (Preview26_3, 777)] {
+        for protocol in 769..=last {
+            let route = java_login_route(profile, protocol).unwrap();
+            assert_eq!(route.client.protocol(), protocol);
+            assert_eq!(route.native, network::NATIVE_VERSION);
+        }
+        for protocol in [-1, 0, 47, 340, 767, 768, last + 1, i32::MAX] {
+            assert!(java_login_route(profile, protocol).is_err());
+        }
+    }
+}
+
 async fn handle_connection_inner(
     mut socket: TcpStream, addr: std::net::SocketAddr, properties: Arc<ServerProperties>,
     shared: Arc<Shared>, _probe_776: bool,
@@ -684,7 +716,9 @@ async fn handle_connection_inner(
                 &properties.motd,
                 online as i32,
                 properties.max_players,
-                shared.settings.java_version.unwrap_or(mcsa_protocol::JavaVersion::V26_3),
+                java_login_route(shared.catalog().profile(), handshake.protocol_version)
+                    .map(|route| route.client)
+                    .unwrap_or_else(|_| shared.settings.java_version.unwrap_or(mcsa_protocol::JavaVersion::V26_3)),
             )
             .await?;
         }
@@ -695,19 +729,7 @@ async fn handle_connection_inner(
             // в невнятную «ошибку сетевого протокола» — вместо этого сразу
             // говорим человеку, в чём дело.
             //
-            // Клиентская и внутренняя версии разделены; допуск задаётся
-            // отдельно для проверенных сочетаний клиента и основного.
-            // 769/770/771/772/773/774/776 прошли прежний checklist на обоих основных: CONTINUED.md.
-            // Это клиентский codec canonical775, а не отдельные игровые правила.
-            let negotiated = if matches!(handshake.protocol_version,769|770|771|772|773|774|776) && matches!(shared.catalog().profile(),
-                gameplay_catalog::Profile::Java26_1_2 | gameplay_catalog::Profile::Preview26_3) {
-                Ok(mcsa_protocol::Negotiated {client:mcsa_protocol::JavaVersion::from_protocol(handshake.protocol_version).expect("769/770/771/772/773/774/776"),native:network::NATIVE_VERSION})
-            } else if shared.catalog().profile() == gameplay_catalog::Profile::Preview26_3 && handshake.protocol_version == 775 {
-                mcsa_protocol::Negotiated::native_only(775, network::NATIVE_VERSION)
-            } else if shared.catalog().profile() == gameplay_catalog::Profile::Preview26_3 {
-                mcsa_protocol::Negotiated::native_only(handshake.protocol_version, mcsa_protocol::JavaVersion::V26_3)
-                    .map(|mut route| { route.native = network::NATIVE_VERSION; route })
-            } else { mcsa_protocol::Negotiated::native_only(handshake.protocol_version, network::NATIVE_VERSION) };
+            let negotiated = java_login_route(shared.catalog().profile(), handshake.protocol_version);
             // Только отдельный тестовый бинарник может исследовать ещё закрытый маршрут.
             #[cfg(test)]
             let negotiated = if (shared.settings.java_version==Some(mcsa_protocol::JavaVersion::V26_3)

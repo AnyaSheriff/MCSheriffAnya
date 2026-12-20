@@ -5,7 +5,10 @@ import io.papermc.paper.scoreboard.numbers.NumberFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import net.kyori.adventure.text.Component;
+import org.bukkit.scoreboard.Criteria;
 import org.bukkit.scoreboard.DisplaySlot;
+import org.bukkit.scoreboard.RenderType;
 import org.bukkit.scoreboard.Objective;
 import org.bukkit.scoreboard.Score;
 import org.bukkit.scoreboard.Scoreboard;
@@ -33,9 +36,17 @@ final class RemoteObjective implements Objective {
     public DisplaySlot getDisplaySlot() { check(); return slot; }
     public void setDisplaySlot(DisplaySlot slot) { check(); board.setSlot(this, slot); }
 
-    public void setDisplayName(String value) {
+    public Criteria getTrackedCriteria() { check(); return Criteria.DUMMY; }
+    public String getCriteria() { return getTrackedCriteria().getName(); }
+    public RenderType getRenderType() { return getTrackedCriteria().getDefaultRenderType(); }
+
+    public Component displayName() { check(); return Text.fromJson(title); }
+    public String getDisplayName() { return ((Text) displayName()).toLegacy('§', true, true); }
+    public void setDisplayName(String value) { displayName(Text.legacy(value, '§')); }
+
+    public void displayName(Component value) {
         check();
-        String next = Text.json(Text.legacy(value, '§'));
+        String next = Text.json(value == null ? Component.text(name) : value);
         for (String viewer : board.viewers()) MainScoreboard.requireApplied(Host.yes(170, viewer, name, next));
         title = next;
     }

@@ -11,7 +11,7 @@ import net.kyori.adventure.text.minimessage.MiniMessage;
 // Текстовые теги MiniMessage: цвета, оформление, переносы и градиент без фазы.
 public final class MiniText implements MiniMessage {
     public static final MiniText INSTANCE = new MiniText();
-    private static final Frame ROOT = new Frame("", -1, 0, 0, null);
+    private static final Frame ROOT = new Frame("", -1, 0, 0, null, null);
 
     private MiniText() {}
 
@@ -97,13 +97,18 @@ public final class MiniText implements MiniMessage {
     private static Frame frame(Frame before, String name, String[] args) {
         boolean negated = name.startsWith("!");
         String key = key(negated ? name.substring(1) : name);
+        if (key.equals("shadow")) {
+            Integer shade = negated && args.length == 1 ? Integer.valueOf(0) : negated ? null : shadow(args);
+            if (shade == null) return null;
+            return new Frame(key, before.rgb, before.specified, before.enabled, before.gradient, shade);
+        }
         TextDecoration decoration = decoration(key);
         if (decoration != null && args.length <= 2) {
             String value = args.length == 2 ? argument(args[1]) : "true";
             if (!value.equals("true") && !value.equals("false")) return null;
             int bit = 1 << decoration.ordinal();
             int enabled = !negated && value.equals("true") ? before.enabled | bit : before.enabled & ~bit;
-            return new Frame(key, before.rgb, before.specified | bit, enabled, before.gradient);
+            return new Frame(key, before.rgb, before.specified | bit, enabled, before.gradient, before.shadow);
         }
         if (negated) return null;
         if (name.equals("gradient") && args.length > 1) {
@@ -112,10 +117,10 @@ public final class MiniText implements MiniMessage {
                 colors[i] = color(argument(args[i + 1]));
                 if (colors[i] < 0) return null;
             }
-            return new Frame(name, -1, before.specified, before.enabled, new Gradient(colors));
+            return new Frame(name, -1, before.specified, before.enabled, new Gradient(colors), before.shadow);
         }
         int rgb = key.equals("color") && args.length == 2 ? color(argument(args[1])) : args.length == 1 ? color(name) : -1;
-        return rgb >= 0 ? new Frame(key, rgb, before.specified, before.enabled, null) : null;
+        return rgb >= 0 ? new Frame(key, rgb, before.specified, before.enabled, null, before.shadow) : null;
     }
 
     private static String key(String name) {
@@ -148,6 +153,30 @@ public final class MiniText implements MiniMessage {
         }
     }
 
+    // https://docs.papermc.io/adventure/minimessage/format/#shadow-color
+    // В теге альфа стоит после RGB, в компоненте shadow_color — в старшем байте.
+    private static Integer shadow(String[] args) {
+        if (args.length < 2 || args.length > 3) return null;
+        String tint = argument(args[1]);
+        if (tint.length() == 9 && tint.charAt(0) == '#') {
+            int rgb = color(tint.substring(0, 7));
+            int high = "0123456789abcdef".indexOf(tint.charAt(7));
+            int low = "0123456789abcdef".indexOf(tint.charAt(8));
+            if (rgb < 0 || high < 0 || low < 0) return null;
+            return ((high * 16 + low) << 24) | rgb;
+        }
+        int rgb = color(tint);
+        if (rgb < 0) return null;
+        float alpha;
+        try {
+            alpha = args.length == 3 ? Float.parseFloat(argument(args[2])) : .25f;
+        } catch (NumberFormatException invalid) {
+            return null;
+        }
+        if (!(alpha >= 0 && alpha <= 1)) return null;
+        return (Math.round(255 * alpha) << 24) | rgb;
+    }
+
     private static int color(String name) {
         if (name.length() == 7 && name.charAt(0) == '#') {
             int color = 0;
@@ -172,13 +201,15 @@ public final class MiniText implements MiniMessage {
         final String tag;
         final int rgb, specified, enabled;
         final Gradient gradient;
+        final Integer shadow;
 
-        Frame(String tag, int rgb, int specified, int enabled, Gradient gradient) {
+        Frame(String tag, int rgb, int specified, int enabled, Gradient gradient, Integer shadow) {
             this.tag = tag;
             this.rgb = rgb;
             this.specified = specified;
             this.enabled = enabled;
             this.gradient = gradient;
+            this.shadow = shadow;
         }
     }
 
@@ -196,13 +227,13 @@ public final class MiniText implements MiniMessage {
 
         void render(List<Component> output) {
             if (style.gradient == null) {
-                output.add(Text.styled(text, style.rgb, style.specified, style.enabled));
+                output.add(Text.styled(text, style.rgb, style.specified, style.enabled, style.shadow));
                 return;
             }
             int point = offset;
             for (int at = 0; at < text.length();) {
                 int end = at + Character.charCount(text.codePointAt(at));
-                output.add(Text.styled(text.substring(at, end), style.gradient.at(point++), style.specified, style.enabled));
+                output.add(Text.styled(text.substring(at, end), style.gradient.at(point++), style.specified, style.enabled, style.shadow));
                 at = end;
             }
         }

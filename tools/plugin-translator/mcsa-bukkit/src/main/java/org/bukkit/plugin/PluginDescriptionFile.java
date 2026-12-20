@@ -6,6 +6,10 @@ public final class PluginDescriptionFile {
     private final String name;
     private final String version;
     private final String main;
+    private String description;
+
+    public void mcsaDescription(String text) { description = text; }
+    public String getDescription() { return description; }
 
     public PluginDescriptionFile(String name, String version, String main) {
         this.name = Objects.requireNonNull(name);
