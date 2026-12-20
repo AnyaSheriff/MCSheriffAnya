@@ -6745,16 +6745,16 @@ fn push_light(out: &mut Vec<u8>, top: Option<usize>, light: &ChunkLight) {
     // небо.
     let sky_sections = top.map_or(0, |top| top + 2);
 
-    for section in 0..sky_sections.min(sections) {
-        sky.add(bit(section), &light.sky[section]);
+    for (section, value) in light.sky[..sky_sections.min(sections)].iter().enumerate() {
+        sky.add(bit(section), value);
     }
 
     if sky_sections > sections {
         sky.add(bit(sections), &LightSection::Even(world::light::FULL));
     }
 
-    for section in 0..sections {
-        block.add(bit(section), &light.block[section]);
+    for (section, value) in light.block[..sections].iter().enumerate() {
+        block.add(bit(section), value);
     }
 
     block.empty |= bit(sections);
@@ -13485,9 +13485,7 @@ mod tests {
         let mut mixed = [0u8; world::light::NIBBLES];
         mixed[..1024].fill(0xFF);
 
-        for section in 0..4 {
-            light.sky[section] = LightSection::Even(0);
-        }
+        light.sky[..4].fill(LightSection::Even(0));
 
         light.sky[4] = LightSection::Mixed(Arc::new(mixed));
         light.block[2] = LightSection::Mixed(Arc::new(mixed));

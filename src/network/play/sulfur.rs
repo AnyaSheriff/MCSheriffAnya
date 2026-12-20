@@ -71,10 +71,7 @@ pub(super) fn use_on_mob(items: &mut items::Items, index: usize, player: &mut Pl
             true
         }
         // Огниво поджигает динамит внутри куба (запал 120 тактов).
-        "flint_and_steel" => {
-            if !cube::ignite(&mut items.mobs_mut()[index]) { return false; }
-            true
-        }
+        "flint_and_steel" => cube::ignite(&mut items.mobs_mut()[index]),
         // Блок из руки: большой куб без блока поглощает один.
         name => {
             if !cube::absorb(&mut items.mobs_mut()[index], stack.item, name) { return false; }

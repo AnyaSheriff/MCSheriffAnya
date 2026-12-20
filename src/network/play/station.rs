@@ -534,7 +534,9 @@ fn take_result(shared: &Shared, player: &mut PlayerState, mode: i32, reaction: &
         }
         Station::Stonecutter | Station::Loom | Station::Cartography => {
             let consumed=if kind==Station::Stonecutter {1} else {2};
-            for place in 0..consumed { window.shown[place]=inventory::take_one(window.shown[place]); }
+            for slot in &mut window.shown[..consumed] {
+                *slot = inventory::take_one(*slot);
+            }
             let sound=match kind { Station::Stonecutter=>"minecraft:ui.stonecutter.take_result",Station::Loom=>"minecraft:ui.loom.take_result",_=>"minecraft:ui.cartography_table.take_result" };
             let now=*shared.ticks.borrow();
             let station=window.station.as_mut().expect("станок");
@@ -551,8 +553,8 @@ fn take_result(shared: &Shared, player: &mut PlayerState, mode: i32, reaction: &
             }
             // Уходит по одному из каждой ячейки; звук — событием мира 1044
             // (чёрный ящик smithing-upgrade).
-            for place in 0..3 {
-                window.shown[place] = window.shown[place].and_then(|stack| inventory::remainder(stack, stack.count - 1));
+            for slot in &mut window.shown[..3] {
+                *slot = slot.and_then(|stack| inventory::remainder(stack, stack.count - 1));
             }
 
             shared.world_in(player.dimension).lock().expect("мир захвачен другим потоком").note_level_event(pos.0, pos.1, pos.2, 1044, 0);

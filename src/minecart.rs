@@ -1685,9 +1685,7 @@ mod tests {
         let mut full = Minecart::new(1, Kind::Chest, (400.5, -60.0, 482.5));
         let stone = blocks::item_named("stone").expect("камень");
 
-        for slot in 0..10 {
-            full.slots[slot] = Some(Stack::new(stone, 64));
-        }
+        full.slots[..10].fill(Some(Stack::new(stone, 64)));
 
         vec![(0, empty), (0, full)]
     }

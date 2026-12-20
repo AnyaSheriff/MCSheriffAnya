@@ -44,6 +44,7 @@ pub(super) fn use_on_mob(items: &mut items::Items, index: usize, player: &mut Pl
         if player.game_mode!=GAME_MODE_CREATIVE && let Some(slot)=player.inventory.spend_held() { reaction.slots.push(slot); }
         return true;
     }
-    if matches!(mob.kind,Kind::Turtle | Kind::Frog) && mob.water.has_egg && held.is_some_and(|food|mob.kind.likes(food)) { return true; }
-    false
+    matches!(mob.kind, Kind::Turtle | Kind::Frog)
+        && mob.water.has_egg
+        && held.is_some_and(|food| mob.kind.likes(food))
 }
