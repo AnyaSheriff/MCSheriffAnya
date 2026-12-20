@@ -1,0 +1,3 @@
+name: books
+version: "1.0"
+main: probe.rights.PluginFiles

@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "maps",
+  "version": "1.0",
+  "environment": "server",
+  "entrypoints": {"main": ["probe.rights.ModFiles"]}
+}

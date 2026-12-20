@@ -1279,6 +1279,7 @@ dependencies = [
  "argon2",
  "aws-lc-rs",
  "bytes",
+ "cap-primitives",
  "cfb8",
  "flate2",
  "font8x8",

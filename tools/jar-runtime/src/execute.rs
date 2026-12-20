@@ -562,6 +562,7 @@ fn class_type(v: &Value) -> Type {
 
 #[cfg(test)]
 mod tests {
+    mod io;
     mod records;
     use super::*;
 

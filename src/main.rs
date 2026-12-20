@@ -316,7 +316,7 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
 
     // SERVER_STARTING уже получен модами до открытия файлов измерений.
     // Обработчики ещё не могут обращаться к миру.
-    let prepared_plugins = plugins::prepare_start(settings.jar_runtime);
+    let prepared_plugins = plugins::prepare_start(&settings);
 
     // Всё, что подключения делят между собой: мир, список игроков и чат.
     // Обычный мир и Незер: у Незера своя папка внутри папки мира, как у

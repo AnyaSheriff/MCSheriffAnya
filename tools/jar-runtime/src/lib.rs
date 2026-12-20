@@ -21,6 +21,7 @@ pub use runtime::bukkit::{BukkitEvent, Dispatch};
 pub use runtime::startup::{FabricPhase, FabricStartup};
 pub use class::Priority;
 pub use api::fabric_metadata::FabricMod;
+pub use api::io::GuestIo;
 
 use std::io::{Cursor, Read};
 use zip::ZipArchive;

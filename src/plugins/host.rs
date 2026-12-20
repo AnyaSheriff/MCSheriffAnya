@@ -18,7 +18,6 @@ use std::time::Duration;
 
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store, StoreLimitsBuilder};
-use wasmtime_wasi::WasiCtxBuilder;
 
 use super::api::{CommandRegistry, Module, PluginCtx, mcsa};
 use super::manifest::{self, Manifest};
@@ -256,8 +255,8 @@ struct Crash {
 fn linkers(engine: &Engine) -> wasmtime::Result<(Linker<PluginCtx>, Linker<PluginCtx>)> {
     fn common(linker: &mut Linker<PluginCtx>) -> wasmtime::Result<()> {
         // Системный интерфейс WASI нужен самой Rust-среде плагина (разметка
-        // памяти, паника, случайное семя); прав он не даёт: ни файлов, ни
-        // сети, ни окружения, ни ввода — `WasiCtx` пустой.
+        // памяти, паника, случайное семя). Права выдаются только при
+        // создании контекста конкретного расширения из конфига ядра.
         wasmtime_wasi::p2::add_to_linker_sync(linker)?;
 
         mcsa::api::types::add_to_linker::<PluginCtx, HasSelf<PluginCtx>>(linker, |ctx| ctx)?;
@@ -446,7 +445,12 @@ impl Host {
         #[cfg(test)]
         let limits = Limits { epochs: self.test_call_epochs.unwrap_or(limits.epochs), ..limits };
 
-        let network = super::network::Access::new(&manifest.network_hosts, self.shared.settings.plugin_network_hosts.get(&manifest.name).map(Vec::as_slice).unwrap_or_default());
+        let access = super::access::Access::open(&self.root, &self.shared.settings.plugin_access,
+            if trusted { "module" } else { "plugin" }, &manifest.name)?;
+        let wasi = access.wasi()?;
+        let network = super::network::Access::new(&manifest.network_hosts,
+            self.shared.settings.plugin_network_hosts.get(&manifest.name).map(Vec::as_slice).unwrap_or_default())
+            .with_full_network(access.network);
         crate::log_info!("[{}] HTTPS: {}", manifest.name, network.description());
         let ctx = PluginCtx {
             native_wait: Arc::clone(&self.native_wait),
@@ -460,8 +464,8 @@ impl Host {
             trusted,
             shared: Arc::clone(&self.shared),
             folder: folder.to_path_buf(),
-            // Пустой WASI: ни стандартных потоков, ни файлов, ни окружения.
-            wasi: WasiCtxBuilder::new().build(),
+            access,
+            wasi,
             table: ResourceTable::new(),
             limits: StoreLimitsBuilder::new().memory_size(limits.memory).instances(32).memories(8).tables(32).table_elements(100_000).trap_on_grow_failure(true).build(),
             tick: 0,
@@ -785,7 +789,7 @@ impl Host {
     /// строки для лога.
     #[cfg(test)]
     pub fn load_all(&mut self) -> Vec<Outcome> {
-        self.load_prepared(Startup::prepare(&self.root, self.shared.settings.jar_runtime))
+        self.load_prepared(Startup::prepare(&self.root, self.shared.settings.jar_runtime, &self.shared.settings.plugin_access))
     }
 
     pub(super) fn load_prepared(&mut self, jars: Startup) -> Vec<Outcome> {

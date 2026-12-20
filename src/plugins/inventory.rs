@@ -267,7 +267,7 @@ mod tests {
         }
         PluginCtx {
             native_wait: Default::default(), test_storage_latency: std::time::Duration::ZERO,
-            pending_mobs: Default::default(), network: super::super::network::Access::new(&[], &[]),
+            pending_mobs: Default::default(), network: super::super::network::Access::new(&[], &[]), access: Default::default(),
             chests: Default::default(), native_items: Default::default(),
             name: "chest-refresh-test".into(), trusted: false, shared,
             folder: PathBuf::new(), wasi: wasmtime_wasi::WasiCtxBuilder::new().build(),

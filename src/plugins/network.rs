@@ -1,4 +1,5 @@
-// Сеть доступна только через явное пересечение декларации и разрешения ядра.
+// Список согласованных сайтов HTTPS действует до тех пор, пока
+// администратор явно не разрешит расширению любую сеть.
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -19,6 +20,7 @@ pub fn valid_host(host: &str) -> bool {
 }
 
 pub struct Access {
+    full: bool,
     allowed: BTreeSet<String>,
     pending: HashMap<u32, Receiver<Reply>>,
     next: u32,
@@ -27,14 +29,21 @@ pub struct Access {
 
 impl Access {
     pub fn new(declared: &[String], approved: &[String]) -> Self {
-        Self { allowed: declared.iter().filter(|host| valid_host(host) && approved.contains(host)).cloned().collect(), pending: HashMap::new(), next: 0, last: None }
+        Self { full: false, allowed: declared.iter().filter(|host| valid_host(host) && approved.contains(host)).cloned().collect(), pending: HashMap::new(), next: 0, last: None }
+    }
+
+    pub fn with_full_network(mut self, enabled: bool) -> Self {
+        self.full = enabled;
+        self
     }
 
     pub fn description(&self) -> String {
+        if self.full { return "полный доступ, включая локальную сеть".into(); }
         if self.allowed.is_empty() { "запрещён (нет разрешённых хостов)".into() } else { self.allowed.iter().cloned().collect::<Vec<_>>().join(", ") }
     }
 
     fn validate(&self, method: &str, url: &str, body: &[u8]) -> Result<reqwest::Url, String> {
+        if self.full { return web_url(method, url, body); }
         if !matches!(method, "GET" | "POST") || body.len() > MAX_BODY || (method == "GET" && !body.is_empty()) || url.len() > 2048 {
             return Err("HTTPS: неверный метод или превышен размер запроса".into());
         }
@@ -64,21 +73,43 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn request(method: String, url: reqwest::Url, body: Vec<u8>) -> Reply {
-    let host = url.host_str().ok_or("HTTPS: нет хоста")?;
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, 443)).await.map_err(|_| "HTTPS: ошибка DNS")?.take(33).collect();
-    if addresses.is_empty() || addresses.len() > 32 || addresses.iter().any(|addr| !public_ip(addr.ip())) {
-        return Err("HTTPS: DNS вернул недопустимый адрес".into());
+// Даже при открытой сети HTTP-интерфейс остаётся HTTP-клиентом.
+// Перенаправления, пароли в адресе и системный прокси не наследуются.
+fn web_url(method: &str, url: &str, body: &[u8]) -> Result<reqwest::Url, String> {
+    if reqwest::Method::from_bytes(method.as_bytes()).is_err() || body.len() > MAX_BODY {
+        return Err("HTTP — неверный метод или слишком большой запрос".into());
     }
-    let client = crate::http::builder().https_only(true).no_proxy().redirect(reqwest::redirect::Policy::none()).referer(false)
-        .timeout(DEADLINE).connect_timeout(Duration::from_secs(3)).resolve_to_addrs(host, &addresses)
-        .no_gzip().no_brotli().no_deflate().no_zstd().build().map_err(|_| "HTTPS: клиент не создан")?;
-    let mut response = if method == "GET" { client.get(url) } else { client.post(url).body(body) }.send().await.map_err(|_| "HTTPS: запрос не выполнен")?;
+    let url = reqwest::Url::parse(url).map_err(|_| "HTTP — неверный адрес")?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() || !url.username().is_empty()
+        || url.password().is_some() || url.fragment().is_some() {
+        return Err("ожидается адрес HTTP или HTTPS без пароля и фрагмента".into());
+    }
+    Ok(url)
+}
+
+async fn request(method: String, url: reqwest::Url, body: Vec<u8>, full: bool, max_response: usize) -> Reply {
+    let mut builder = crate::http::builder().https_only(!full).no_proxy()
+        .redirect(reqwest::redirect::Policy::none()).referer(false)
+        .timeout(DEADLINE).connect_timeout(Duration::from_secs(3))
+        .no_gzip().no_brotli().no_deflate().no_zstd();
+    if !full {
+        let host = url.host_str().ok_or("HTTPS: нет хоста")?;
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, 443)).await.map_err(|_| "HTTPS: ошибка DNS")?.take(33).collect();
+        if addresses.is_empty() || addresses.len() > 32 || addresses.iter().any(|addr| !public_ip(addr.ip())) {
+            return Err("HTTPS: DNS вернул недопустимый адрес".into());
+        }
+        builder = builder.resolve_to_addrs(host, &addresses);
+    }
+    let verb = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| "HTTP — неверный метод")?;
+    let client = builder.build().map_err(|_| "HTTP — клиент не создан")?;
+    let mut request = client.request(verb, url);
+    if !body.is_empty() || method == "POST" { request = request.body(body); }
+    let mut response = request.send().await.map_err(|_| "HTTP — запрос не выполнен")?;
     let status = response.status().as_u16();
-    if response.content_length().is_some_and(|size| size > MAX_RESPONSE as u64) { return Err("HTTPS: ответ слишком большой".into()); }
+    if response.content_length().is_some_and(|size| size > max_response as u64) { return Err("HTTP — ответ слишком большой".into()); }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "HTTPS: ответ не прочитан")? {
-        if body.len() + chunk.len() > MAX_RESPONSE { return Err("HTTPS: ответ слишком большой".into()); }
+    while let Some(chunk) = response.chunk().await.map_err(|_| "HTTP — ответ не прочитан")? {
+        if chunk.len() > max_response - body.len() { return Err("HTTP — ответ слишком большой".into()); }
         body.extend_from_slice(&chunk);
     }
     Ok(https::Response { status, body })
@@ -107,19 +138,38 @@ impl Budget {
 }
 impl Drop for Budget {fn drop(&mut self){ACTIVE.fetch_sub(1,std::sync::atomic::Ordering::Relaxed);}}
 
+fn submit(method: String, url: reqwest::Url, body: Vec<u8>, full: bool, limit: usize, timeout: Duration) -> Result<Receiver<Reply>, String> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let budget = Budget::acquire()?;
+    network_runtime()?.spawn(async move {
+        let _budget = budget;
+        let result = tokio::time::timeout(timeout, request(method, url, body, full, limit)).await
+            .map_err(|_| "HTTP — время истекло".to_string()).and_then(|reply| reply);
+        let _ = sender.send(result);
+    });
+    Ok(receiver)
+}
+
+// HttpClient.send синхронный. Не создаём Runtime в обработчике и не
+// вызываем block_on из потока игрового сервера.
+pub(super) fn jar_request(method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
+    const WAIT: Duration = Duration::from_secs(3);
+    let url = web_url(method, url, body.as_bytes())?;
+    let pending = submit(method.into(), url, body.as_bytes().to_vec(), true, 4096, WAIT)?;
+    let result = pending.recv_timeout(WAIT).map_err(|_| "HTTP — время истекло")??;
+    let text = String::from_utf8(result.body).map_err(|_| "ответ HTTP не в UTF-8")?;
+    Ok((result.status, text))
+}
+
 impl https::Host for PluginCtx {
     fn start(&mut self, method: String, url: String, body: Vec<u8>) -> Result<u32, String> {
         let url = self.network.validate(&method, &url, &body)?;
-        if self.network.pending.len() >= 4 || self.network.last.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
+        if self.network.full {
+            if self.network.pending.len() >= 64 { return Err("HTTP — очередь ответов заполнена".into()); }
+        } else if self.network.pending.len() >= 4 || self.network.last.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
             return Err("HTTPS: лимит 4 незабранных запросов и 1 новый запрос в секунду".into());
         }
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let budget = Budget::acquire()?;
-        network_runtime()?.spawn(async move {
-            let _budget = budget;
-            let result = tokio::time::timeout(DEADLINE, request(method,url,body)).await.map_err(|_| "HTTPS: время истекло".to_string()).and_then(|reply| reply);
-            let _ = sender.send(result);
-        });
+        let receiver = submit(method, url, body, self.network.full, MAX_RESPONSE, DEADLINE)?;
         self.network.next = self.network.next.wrapping_add(1).max(1);
         let handle = self.network.next;
         self.network.pending.insert(handle, receiver);
@@ -164,6 +214,19 @@ mod tests {
         assert!(access.validate("POST", "https://api.example.org/", &vec![0; MAX_BODY + 1]).is_err());
         assert!(access.validate("GET", "https://api.example.org/", &[1]).is_err());
     }
+    #[test]
+    fn unrestricted_network_is_opt_in_and_does_not_change_other_contexts() {
+        let closed = Access::new(&[], &[]);
+        let full = Access::new(&[], &[]).with_full_network(true);
+        for url in ["http://localhost:9000/events", "https://127.0.0.1:8443/", "http://[::1]:8080", "http://10.1.1.1/"] {
+            assert!(full.validate("PUT", url, b"test").is_ok(), "{url}");
+            assert!(closed.validate("GET", url, &[]).is_err());
+        }
+        assert!(full.validate("GET", "file:///example", &[]).is_err());
+        assert!(full.validate("BAD VERB", "http://localhost/", &[]).is_err());
+        assert!(closed.validate("GET", "https://example.org/", &[]).is_err());
+    }
+
     #[test]
     fn dns_must_resolve_to_public_addresses() {
         for ip in ["127.0.0.1", "10.1.2.3", "169.254.169.254", "100.64.0.1", "192.0.2.1", "198.18.0.1", "224.0.0.1", "::1", "::ffff:127.0.0.1", "fc00::1", "2001:db8::1", "2002:7f00:1::1"] { assert!(!public_ip(ip.parse().unwrap()), "{ip}"); }

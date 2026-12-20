@@ -145,8 +145,14 @@ impl Catalog {
         (catalog, found)
     }
 
-    fn translated(&self, source: &Candidate, ids: &mut BTreeSet<String>) -> Result<FabricStartup, String> {
-        let m = FabricStartup::translate_with_libraries(&source.bytes()?, &self.libraries)?;
+    fn translated(&self, source: &Candidate, ids: &mut BTreeSet<String>,
+                  access: Option<(&Path, &crate::config::plugin_access::PluginAccess)>) -> Result<FabricStartup, String> {
+        let mut m = FabricStartup::translate_with_libraries(&source.bytes()?, &self.libraries)?;
+        // --check-jars не открывает даже разрешённые папки. При запуске
+        // проверяем права до резервирования id, чтобы отказ не занял имя.
+        if let Some((root, rules)) = access {
+            m.set_io(super::super::access::Access::jar(root, rules, Kind::Fabric, m.container().id())?)?;
+        }
         reserve_mod_ids(ids, m.container().ids())?;
         Ok(m)
     }
@@ -191,7 +197,7 @@ pub(crate) fn check_jars(root: &Path) -> io::Result<()> {
         }
         let checked = match source.kind {
             Kind::Bukkit => source.bytes().and_then(|b| mcsa_jar::check(source.kind, &b)),
-            Kind::Fabric => catalog.translated(source, &mut ids).map(FabricStartup::into_info),
+            Kind::Fabric => catalog.translated(source, &mut ids, None).map(FabricStartup::into_info),
         };
         match checked {
             Ok(info) => {
@@ -232,7 +238,7 @@ pub(crate) struct Startup {
 }
 
 impl Startup {
-    pub fn prepare(root: &Path, enabled: bool) -> Self {
+    pub fn prepare(root: &Path, enabled: bool, access: &crate::config::plugin_access::PluginAccess) -> Self {
         if !enabled { return Self::default(); }
         let files = candidates(root);
         let (catalog, discovered) = Catalog::scan(&files);
@@ -250,7 +256,9 @@ impl Startup {
                 if let Err(e) = result { batch.errors.push(Err(format!("{} — {}", source.label(), clean(e)))); }
                 continue;
             }
-            match batch.catalog.translated(&source, &mut ids) {
+            // Права определяет основной id, а не имя файла, библиотека
+            // или provides. Даже самая ранняя точка входа получает тот же доступ.
+            match batch.catalog.translated(&source, &mut ids, Some((root, access))) {
                 Ok(m) => batch.mods.push((source, m)),
                 Err(e) => batch.errors.push(Err(format!("{} — {}", source.label(), clean(&e)))),
             }
@@ -360,13 +368,12 @@ impl Host {
         }
         // Только перезагрузка того же мода разрешает занять его прежние id.
         // Отсекаем подмену до вызова точек входа нового экземпляра.
-        if source.kind == Kind::Fabric {
-            let info = mcsa_jar::inspect_with_libraries(source.kind, bytes, &self.jar_catalog.libraries)?;
-            self.check_jar_name(&info.name, replace)?;
-        }
+        let info = mcsa_jar::inspect_with_libraries(source.kind, bytes, &self.jar_catalog.libraries)?;
+        self.check_jar_name(&info.name, replace)?;
+        let io = super::super::access::Access::jar(&self.root, &self.shared.settings.plugin_access, source.kind, &info.name)?;
         let peers: Vec<_> = self.jars.iter().filter_map(|j| j.plugin.fabric_mod()).collect();
-        let (plugin, out) = Plugin::load_with_libraries(source.kind, bytes, self.shared_tick(),
-            self.online(), &peers, &self.jar_catalog.libraries)?;
+        let (plugin, out) = Plugin::load_with_io(source.kind, bytes, self.shared_tick(),
+            self.online(), &peers, &self.jar_catalog.libraries, io)?;
         self.install_jar(source,plugin,out,replace)
     }
 

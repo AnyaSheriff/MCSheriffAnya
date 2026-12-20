@@ -1,0 +1,5 @@
+name = "access-probe"
+version = "0.1.0"
+api = "0.1"
+main = "access_probe.wasm"
+description = "Проверка прав WASI в изолированной тестовой папке"

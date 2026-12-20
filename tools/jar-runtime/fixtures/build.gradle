@@ -185,3 +185,27 @@ libraryCases.each { item ->
     }
     libraryProbes.configure { dependsOn output }
 }
+
+// Проверка прав не меняет набор обычных проб. В этих двух объявлениях
+// разрешаем throws, чтобы javac оставил I/O без блока catch. JVM-дескриптор
+// метода тот же. Обработчики исключений переводчик пока не поддерживает.
+if (probeLevel >= 11) {
+    def io = sourceSets.create('permissionCases') { java.srcDirs = ['permissions'] }
+    def permissionProbes = tasks.register('permissionProbes')
+    ['PluginFiles', 'PluginHttp', 'ModFiles', 'ModHttp', 'Outside'].each { type ->
+        def task = tasks.register("permission" + type, Jar) {
+            dependsOn tasks.named('compilePermissionCasesJava')
+            from(io.output.classesDirs) { spec ->
+                spec.include('probe/rights/' + type + '.class', 'probe/rights/Operations.class')
+            }
+            from("permission-descriptors/" + type)
+            destinationDirectory = layout.buildDirectory.dir('permissions')
+            archiveFileName.set(type + '.jar')
+            preserveFileTimestamps = false
+            reproducibleFileOrder = true
+            filePermissions { unix("0644") }
+            dirPermissions { unix("0755") }
+        }
+        permissionProbes.configure { dependsOn task }
+    }
+}

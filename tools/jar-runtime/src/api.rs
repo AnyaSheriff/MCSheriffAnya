@@ -1,5 +1,5 @@
 //! Узкий интерфейс ядра. Список поддерживаемых сигнатур в bind.
-//! Нет JNI, доступа к диску, сети, процессам, рефлексии и чужим объектам.
+//! Файловые и сетевые операции делегируются хосту только через GuestIo.
 mod bind;
 mod arrays;
 mod boxing;
@@ -9,6 +9,7 @@ pub(crate) mod fabric;
 pub(crate) mod fabric_metadata;
 mod math;
 mod floating;
+pub(crate) mod io;
 mod strings;
 pub(crate) mod style;
 pub(crate) use bind::{Builtin, constant, resolve};
@@ -67,7 +68,7 @@ fn string_array_type(ty: &str) -> bool {
 }
 
 pub(crate) fn guest_component(program: &crate::runtime::Program, name: &str) -> bool {
-    program.classes.contains_key(name) || name == crate::class::record::PARENT
+    program.classes.contains_key(name) || name == crate::class::record::PARENT || io::option_type(name)
 }
 
 // JLS §4.10.3. Для T[] действуют те же отношения между классами
@@ -133,6 +134,7 @@ pub(crate) fn instance(run: &Run<'_>, v: &Value, ty: &str) -> Result<bool> {
         Value::Ref(_) => match run.state.get(v)? {
             Object::PendingRecord { .. } => return Err("незавершённый конструктор Record".into()),
             Object::Instance { class, .. } => guest_type(run, class, ty),
+            Object::Io(resource) => resource.instance(ty),
             Object::Lambda { site, .. } => implements(&site.interface, ty),
             Object::Buffer(_) => matches!(ty, "java/lang/StringBuilder"|"java/lang/Appendable"|"java/lang/CharSequence"|
                 "java/lang/Comparable"|"java/io/Serializable"),
@@ -301,6 +303,7 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
             text(&value)
         }
         ClassToken => class_token::apply(run,k,&this,a).map(Some),
+        Io(method) => io::apply(run,method,&this,a),
         Boxing => Ok(Some(boxing::apply(k, &this, a)?)),
         Arrays(op) => arrays::invoke(run, k, op, &this, a),
         Math => math::apply(k, a).map(Some),

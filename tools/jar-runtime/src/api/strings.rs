@@ -61,7 +61,7 @@ pub(super) fn resolve(k: &Member, mode: Mode) -> bool {
 
 // В перегрузках с CharSequence читаем текущее содержимое StringBuilder
 // без копии и вызова гостевого кода. String.equals(Object) сюда не попадает.
-fn sequence<'a>(state: &'a State, value: &'a Value) -> Result<&'a str> {
+pub(super) fn sequence<'a>(state: &'a State, value: &'a Value) -> Result<&'a str> {
     let s = if let Value::Str(s) = value {
         s.as_ref()
     } else {

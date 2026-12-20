@@ -36,6 +36,7 @@ pub(crate) fn constant(k: &Member) -> Option<Handle> {
 #[derive(Clone,Copy,Debug)]
 pub(crate) enum Builtin {
     Arrays(super::arrays::Method),
+    Io(super::io::Method),
     Constructor, Require, Text, StringOp, Boxing, ClassToken, Math, Floating, Collection, Buffer, Print, Logger, Log,
     PluginName, Server, Manager, Scheduler, Events, GetCommand, CommandName,
     Description, DescriptionField, Enabled, CommandField, CommandAllowed, PluginOwner, PlayerServer,
@@ -50,6 +51,7 @@ pub(crate) enum Builtin {
 pub(crate) fn resolve(key: &Member, subclass: bool, mode: Mode) -> Option<Builtin> {
     use Builtin::*;
     if !subclass && let Some(op) = super::arrays::resolve(key, mode) { return Some(Arrays(op)); }
+    if !subclass && let Some(op) = super::io::resolve(key, mode) { return Some(Io(op)); }
     if !subclass && super::strings::resolve(key, mode) { return Some(StringOp); }
     if !subclass && super::boxing::resolve(key, mode) { return Some(Boxing); }
     if !subclass && super::class_token::resolve(key, mode) { return Some(ClassToken); }

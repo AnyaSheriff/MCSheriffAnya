@@ -159,6 +159,7 @@ pub(crate) enum Object {
     Collection(api::collections::Collection),
     Iterator { source: Value, revision: u64, index: usize },
     Buffer(String),
+    Io(api::io::Resource),
     GameText { text: Text, style: Option<std::sync::Arc<api::style::Style>> },
     Literal { name: Text, executor: Value },
 }
@@ -208,6 +209,7 @@ pub(crate) enum Initialization { Running, Ready, Failed }
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub io: Option<Arc<dyn crate::GuestIo>>,
     pub enabled: bool,
     stopping: bool,
     disabled: bool,
@@ -257,14 +259,19 @@ impl State {
         }
     }
 
+    pub(crate) fn check_allocation(&self, size: usize) -> Result<()> {
+        self.check_capacity(size)?;
+        if self.free.is_empty() && self.objects.len() >= MAX_OBJECTS { return Err("лимит объектов JAR".into()); }
+        Ok(())
+    }
+
     pub fn allocate(&mut self, obj: Object) -> Result<Value> {
         let size = obj.size();
-        self.check_capacity(size)?;
+        self.check_allocation(size)?;
         let index = if let Some(index) = self.free.pop() {
             self.objects[index] = Some(obj);
             index
         } else {
-            if self.objects.len() >= MAX_OBJECTS { return Err("лимит объектов JAR".into()); }
             self.objects.push(Some(obj));
             self.objects.len() - 1
         };
@@ -532,7 +539,16 @@ impl Plugin {
 
     pub fn load_with_libraries(kind: Kind, bytes: &[u8], tick: u64, online: i32,
                                peers: &[crate::FabricMod], libraries: &crate::Libraries) -> Result<(Self,Output)> {
+        Self::load_with_io(kind, bytes, tick, online, peers, libraries, None)
+    }
+
+    /// Разрешения одного экземпляра задаёт хост до первого вызова кода гостя.
+    /// При отсутствии обработчика операции с файлами и сетью запрещены.
+    pub fn load_with_io(kind: Kind, bytes: &[u8], tick: u64, online: i32,
+                        peers: &[crate::FabricMod], libraries: &crate::Libraries,
+                        io: Option<Arc<dyn crate::GuestIo>>) -> Result<(Self,Output)> {
         let mut plugin = Self::translate(kind, bytes, tick, online, peers, libraries)?;
+        plugin.state.io = io;
         let output = plugin.run(Input::default(), |run| run.enable())?;
         Ok((plugin,output))
     }

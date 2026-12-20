@@ -31,6 +31,8 @@ use crate::dimension::Dimension;
 use crate::shared::Shared;
 
 #[cfg(feature = "plugins")]
+mod access;
+#[cfg(feature = "plugins")]
 mod api;
 #[cfg(feature = "plugins")]
 mod presentation;
@@ -248,19 +250,21 @@ mod enabled {
         jars: host::Startup,
     }
 
-    pub fn prepare_start(jars: bool) -> Option<Prepared> {
-        prepare_in(PathBuf::from("."), jars)
+    pub fn prepare_start(settings: &crate::config::mcsheriffanya::Settings) -> Option<Prepared> {
+        prepare_in(PathBuf::from("."), settings)
     }
 
     #[cfg(test)]
     pub fn start_in(shared: Arc<Shared>, root: PathBuf) {
-        let prepared = prepare_in(root, shared.settings.jar_runtime);
+        let prepared = prepare_in(root, &shared.settings);
         start(shared, prepared);
     }
 
     // Поток один и тот же до и после открытия мира. Если открытие не
     // удалось, вместе с Prepared закроется канал и поток сам завершится.
-    fn prepare_in(root: PathBuf, jars: bool) -> Option<Prepared> {
+    fn prepare_in(root: PathBuf, settings: &crate::config::mcsheriffanya::Settings) -> Option<Prepared> {
+        let jars = settings.jar_runtime;
+        let access = settings.plugin_access.clone();
         STOPPING.store(false, Ordering::Relaxed);
         let mut dirs = vec![host::PLUGINS_DIR, host::MODULES_DIR];
         if jars { dirs.push(host::MODS_DIR); }
@@ -279,7 +283,7 @@ mod enabled {
             // Не на ядре такта: такт ждёт ответа и сидит на своём.
             crate::tick::keep_off_tick_core();
 
-            if ready.send(host::Startup::prepare(&root, jars)).is_err() { return; }
+            if ready.send(host::Startup::prepare(&root, jars, &access)).is_err() { return; }
             let Ok(shared) = opened.recv() else { return };
             let mut slot = Slot { shared, root, host: None };
             for job in queue {
@@ -652,7 +656,7 @@ mod disabled {
         false
     }
 
-    pub fn prepare_start(_jars: bool) -> Option<()> { None }
+    pub fn prepare_start(_settings: &crate::config::mcsheriffanya::Settings) -> Option<()> { None }
     pub fn start(_shared: Arc<Shared>, _prepared: Option<()>) {}
 
     pub fn begin_stopping() {}

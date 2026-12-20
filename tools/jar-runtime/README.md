@@ -236,10 +236,37 @@ Java и API загрузчика. Если запись в `mixins` явно п�
 Поддерживаются только отдельные части API. Нет общего загрузчика любых
 модов, Mixin, внедрения в чужие классы, произвольных зависимостей,
 переименования классов игры, полноценной стандартной библиотеки Java,
-рефлексии, JNI, произвольного файлового и сетевого доступа.
+рефлексии и JNI. Файлы и HTTP доступны через перечисленные ниже методы.
 Событие чата обрабатывается последовательно. Права
 одного плагина не распространяются на другие. Для `LuckPerms` и конкретных
 сторонних сборок совместимость не установлена.
+
+### Файлы и HTTP
+
+Права назначает владелец сервера в [настройках расширений](../../docs/plugins.md#доступ-к-сети-и-папкам).
+Пустые правила закрывают эти операции. Обработчик подсказок команды и
+проверка `--check-jars` не выполняют внешние действия.
+
+- В [файловом API Java](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/file/Files.html)
+  работают `Path.of`, `Paths.get`, `resolve`, `toString`, `Files.readString`,
+  `writeString`, `exists`, `isDirectory`, `createDirectories`, `delete` и
+  `deleteIfExists`. Используйте стандартные параметры без дополнительных
+  атрибутов и флагов. При `plugin-folders-full=fabric/maps:tiles=/srv/maps`
+  вызов `Files.readString(Path.of("tiles", "index.txt"))` обращается к файлу
+  `/srv/maps/index.txt`. Переход вверх через `..` запрещён.
+- В [HTTP API Java](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html)
+  поддержаны `URI.create`, `HttpClient.newHttpClient`, `HttpRequest.newBuilder`,
+  `GET`, `POST` с `BodyPublishers.ofString`, `build`, синхронный `send`
+  с `BodyHandlers.ofString`, `statusCode` и `body`. Для этого режима нужно
+  `plugin-network-full`. Переходы по перенаправлениям выключены. Время ожидания
+  до трёх секунд, длительный запрос задерживает обработчик.
+- Текст UTF-8 ограничен 4096 байтами на строку. Ошибка внешнего вызова
+  останавливает обработчик. Уже отправленный запрос или записанный файл
+  остаётся в силе даже при последующей ошибке.
+
+В CI `permissionProbes` собирает пять тестовых JAR с помощью Gradle.
+`check_access.py` запускает их вместе с `access-probe` и проверяет получение
+запросов на локальном сервере, работу с файлами и отказ за пределами папки.
 
 ### Границы
 

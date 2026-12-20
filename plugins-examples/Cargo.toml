@@ -6,7 +6,7 @@
 #   ./install.sh ../  # кладёт плагины в ../plugins/<имя>/
 [workspace]
 resolver = "3"
-members = ["mcsa-sdk", "hello", "chat-filter", "protect-spawn", "misbehave", "modinfo", "custom-tablist", "race-demo"]
+members = ["mcsa-sdk", "hello", "chat-filter", "protect-spawn", "misbehave", "modinfo", "custom-tablist", "race-demo", "access-probe"]
 
 [workspace.package]
 version = "0.1.0"

@@ -19,6 +19,7 @@ pub struct FabricStartup {
     budget: Budget,
     next: usize,
     pending: Vec<Action>,
+    io_locked: bool,
 }
 
 impl FabricStartup {
@@ -29,7 +30,14 @@ impl FabricStartup {
     pub fn translate_with_libraries(bytes: &[u8], libraries: &crate::Libraries) -> Result<Self> {
         let plugin = Plugin::translate(Kind::Fabric, bytes, 0, 0, &[], libraries)?;
         let container = plugin.fabric_mod().ok_or("нет описания мода Fabric")?;
-        Ok(Self { plugin, container, budget: Budget::default(), next: 0, pending: vec![] })
+        Ok(Self { plugin, container, budget: Budget::default(), next: 0, pending: vec![], io_locked: false })
+    }
+
+    /// После первой попытки запуска менять разрешения этого мода нельзя.
+    pub fn set_io(&mut self, io: Option<Arc<dyn crate::GuestIo>>) -> Result<()> {
+        if self.io_locked { return Err("этапы запуска Fabric уже начались".into()); }
+        self.plugin.state.io = io;
+        Ok(())
     }
 
     pub fn into_info(self) -> crate::Info { self.plugin.program.descriptor.info }
@@ -39,6 +47,7 @@ impl FabricStartup {
     /// До мира хозяину отдаются только записи журнала. Сообщения игрокам
     /// останутся отложенными до успешного запуска и проверки команд.
     pub fn advance(&mut self, phase: FabricPhase, peers: Arc<[FabricMod]>) -> Result<Vec<String>> {
+        self.io_locked = true;
         if FabricPhase::BEFORE_WORLD.get(self.next) != Some(&phase) {
             return Err("нарушен порядок запуска мода".into());
         }

@@ -13,7 +13,7 @@ exclude = ["plugins-examples/**"]
 # Плагины WebAssembly входят в обычную сборку. Отключить:
 # cargo build --release --no-default-features (без /plugman и папок плагинов).
 default = ["plugins"]
-plugins = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:mcsa-jar"]
+plugins = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:mcsa-jar", "dep:cap-primitives"]
 # Стабильный C-интерфейс отдельного Android-ядра; обычному бинарнику не нужен.
 android-core = []
 
@@ -50,6 +50,8 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys",
 # исключениям TeaVM; управляемые объекты WASM выключены в Config хозяина.
 wasmtime = { version = "=49.0.2", optional = true, default-features = false, features = ["runtime", "cranelift", "component-model", "gc", "gc-null", "std"] }
 wasmtime-wasi = { version = "=49.0.2", optional = true, default-features = false, features = ["p2"] }
+# Те же операции от открытой папки, что у WASI, для storage и JAR.
+cap-primitives = { version = "=4.0.3", optional = true }
 
 # Корни Mozilla для самостоятельного Android-процесса без JavaVM (Termux).
 [target.'cfg(target_os = "android")'.dependencies]

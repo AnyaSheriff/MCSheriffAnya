@@ -73,6 +73,7 @@ pub struct PluginCtx {
     pub(super) test_storage_latency: std::time::Duration,
     pub pending_mobs: HashMap<[u8;16], (Dimension,crate::mob::Mob)>,
     pub network: super::network::Access,
+    pub(super) access: super::access::Access,
     pub chests: super::inventory::Chests,
     pub native_items: super::inventory::NativeItems,
     pub name: String,
@@ -252,7 +253,7 @@ pub fn safe_file_name(name: &str) -> Result<&str, String> {
 }
 
 // Каждая часть относительного пути проверяется; ссылки из data/ не разыменовываем.
-fn data_path(root: &Path, name: &str) -> Result<PathBuf, String> {
+pub(super) fn data_path(root: &Path, name: &str) -> Result<PathBuf, String> {
     if name.is_empty() || name.len() > 512 { return Err("пустой или слишком длинный путь данных".into()); }
     let mut path = root.to_path_buf();
     let mut paths = vec![path.clone()];
@@ -950,6 +951,9 @@ impl mcsa::api::storage::Host for PluginCtx {
 
     fn read(&mut self, name: String) -> Result<Option<Vec<u8>>, String> {
         let _wait = self.native_wait.enter();
+        if let Some(path) = self.access.shared(&name) {
+            return self.access.storage_read(path);
+        }
         read_limited(&data_path(&self.data_dir(), &name)?)
     }
 
@@ -957,11 +961,41 @@ impl mcsa::api::storage::Host for PluginCtx {
         let _wait = self.native_wait.enter();
         #[cfg(test)]
         if !self.test_storage_latency.is_zero() {std::thread::sleep(self.test_storage_latency);}
+        if let Some(path) = self.access.shared(&name) {
+            return self.access.storage_write(path, &data, true);
+        }
         write_file(&data_path(&self.data_dir(), &name)?, &data)
     }
 
     fn transfer(&mut self, source: String, target: String, replace: bool, move_file: bool) -> Result<(), String> {
         let _wait = self.native_wait.enter();
+        let from = self.access.shared(&source);
+        let to = self.access.shared(&target);
+        if from.is_some() || to.is_some() {
+            if move_file && replace {
+                return self.access.storage_move(&source, &target, &self.data_dir());
+            }
+            let bytes = match from {
+                Some(path) => self.access.storage_read(path)?,
+                None => read_limited(&data_path(&self.data_dir(), &source)?)?,
+            }.ok_or("исходный файл отсутствует")?;
+            if source == target { return Ok(()); }
+            match to {
+                Some(path) => self.access.storage_write(path, &bytes, replace)?,
+                None => {
+                    let path = data_path(&self.data_dir(), &target)?;
+                    if !replace && path.exists() { return Err("целевой файл уже существует".into()); }
+                    write_file(&path, &bytes)?;
+                }
+            }
+            if move_file {
+                match from {
+                    Some(path) => { self.access.storage_delete(path)?; }
+                    None => std::fs::remove_file(data_path(&self.data_dir(), &source)?).map_err(|e| e.to_string())?,
+                }
+            }
+            return Ok(());
+        }
         let source = data_path(&self.data_dir(), &source)?;
         let target = data_path(&self.data_dir(), &target)?;
         if source == target { return Ok(()); }
@@ -977,6 +1011,9 @@ impl mcsa::api::storage::Host for PluginCtx {
 
     fn delete(&mut self, name: String) -> Result<bool, String> {
         let _wait = self.native_wait.enter();
+        if let Some(path) = self.access.shared(&name) {
+            return self.access.storage_delete(path);
+        }
         match std::fs::remove_file(data_path(&self.data_dir(), &name)?) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1028,7 +1065,7 @@ mod tests {
         ));
         let mut ctx = PluginCtx {
             native_wait: Default::default(), test_storage_latency: std::time::Duration::ZERO, pending_mobs: Default::default(),
-            network: super::super::network::Access::new(&[], &[]),
+            network: super::super::network::Access::new(&[], &[]), access: Default::default(),
             chests: Default::default(), native_items: Default::default(),
             name: "catalog-test".into(), trusted: false, shared,
             folder: PathBuf::new(), wasi: wasmtime_wasi::WasiCtxBuilder::new().build(),

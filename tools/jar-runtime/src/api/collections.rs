@@ -142,6 +142,7 @@ pub(crate) fn render(state: &State, value: &Value, fuel: &mut usize) -> Result<S
         };
         let collection = match state.get(value)? {
             Object::Buffer(s) => return append(out, s),
+            Object::Io(super::io::Resource::Path(s) | super::io::Resource::Uri(s)) => return append(out, s),
             Object::GameText { text, style } => {
                 let style = style.as_ref().ok_or("у текста не задан стиль")?;
                 if text.is_empty() { append(out, "empty")?; }

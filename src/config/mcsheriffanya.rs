@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use super::server_properties::parse_properties;
+use super::plugin_access::PluginAccess;
 use crate::{log_info, log_warn};
 
 /// Файл настроек.
@@ -48,6 +49,9 @@ pub struct Settings {
     pub ore_retention_percent: u8,
     /// Явные разрешения HTTPS: имя плагина → точные DNS-имена.
     pub plugin_network_hosts: std::collections::BTreeMap<String, Vec<String>>,
+    /// Дополнительный доступ задаётся только в конфиге ядра.
+    #[serde(skip)]
+    pub(crate) plugin_access: PluginAccess,
     /// Переводить совместимые JAR в памяти при загрузке расширений.
     pub jar_runtime: bool,
     /// Требовать заголовок PROXY v1/v2 для Java TCP.
@@ -145,6 +149,7 @@ pub(super) fn unsupported_version() -> std::io::Error {
 impl Settings {
     /// Ошибка в режиме не должна молча включать обращения к Mojang.
     pub fn validate(&self) -> std::io::Result<()> {
+        self.plugin_access.validate()?;
         if self.viaproxy && self.viaproxy_memory < 320 * 1024 * 1024 {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
                 "config/mcsa.properties: при viaproxy=true требуется viaproxy-memory не менее 320M (по умолчанию 512M)"));
@@ -193,6 +198,7 @@ impl Default for Settings {
             monster_spawn_multiplier: 1.0,
             ore_retention_percent: 100,
             plugin_network_hosts: Default::default(),
+            plugin_access: PluginAccess::default(),
             jar_runtime: true,
             proxy_protocol: false,
             viaproxy_port: 26101,
@@ -288,6 +294,7 @@ impl Settings {
             monster_spawn_multiplier: { let value: f64 = take(&values,"monster-spawn-multiplier",1.0,path); if value.is_finite() && (0.0..=16.0).contains(&value) {value} else {log_warn!("monster-spawn-multiplier: нужно число от 0 до 16; беру 1");1.0} },
             ore_retention_percent: { let value: u8 = take(&values,"ore-retention-percent",100,path); if value <= 100 {value} else {log_warn!("ore-retention-percent: нужно число от 0 до 100; беру 100");100} },
             plugin_network_hosts: values.get("plugin-network-hosts").map(|value| value.split(',').filter_map(|entry| entry.split_once(':')).map(|(plugin, hosts)| (plugin.trim().to_string(), hosts.split('|').map(|host| host.trim().to_string()).collect())).collect()).unwrap_or_default(),
+            plugin_access: PluginAccess::parse(text, &values),
             jar_runtime: take(&values, "jar-runtime", default.jar_runtime, path),
             viaproxy_port: take(&values, "viaproxy-port", default.viaproxy_port, path),
             viaproxy_java: take(&values, "viaproxy-java", default.viaproxy_java, path),
@@ -351,11 +358,13 @@ impl Settings {
 
     /// Каждая настройка с пояснением над ней — по порядку файла. Ключ идёт
     /// отдельно: по нему видно, какой настройки в файле ещё нет.
-    pub(super) fn sections(&self) -> [(&'static str, String); 38] {
+    pub(super) fn sections(&self) -> [(&'static str, String); 40] {
         [
             ("monster-spawn-multiplier", format!("# Предел естественных монстров: множитель 0..16; 1 — обычный предел. Не влияет на спавнеры и команды.\nmonster-spawn-multiplier={}\n",self.monster_spawn_multiplier)),
             ("ore-retention-percent", format!("# Сколько процентов руды оставить в НОВЫХ чанках (0..100); 100 — обычная генерация.\nore-retention-percent={}\n",self.ore_retention_percent)),
-            ("plugin-network-hosts", format!("# HTTPS плагинов выключен по умолчанию. Разрешения: plugin:api.example.org|other.example.org,another:api.example.net\nplugin-network-hosts={}\n", self.plugin_network_hosts.iter().map(|(plugin, hosts)| format!("{plugin}:{}", hosts.join("|"))).collect::<Vec<_>>().join(","))),
+            ("plugin-network-hosts", format!("# Обычный HTTPS требует разрешения и в плагине, и здесь. По умолчанию список пуст.\n# Пример — plugin-network-hosts=plugin:api.example.org|other.example.org,another:api.example.net\nplugin-network-hosts={}\n", self.plugin_network_hosts.iter().map(|(plugin, hosts)| format!("{plugin}:{}", hosts.join("|"))).collect::<Vec<_>>().join(","))),
+            ("plugin-network-full", format!("# Полная сеть, включая локальные службы. Укажи имена через запятую или * для всех.\n# Пример для двух расширений — plugin-network-full=bukkit/webhook,fabric/maps\n# Без типа имя действует во всех форматах. Новые права и отзыв действуют после перезапуска сервера.\n# Пустое значение сохраняет обычные ограничения, включая plugin-network-hosts.\nplugin-network-full={}\n", self.plugin_access.network_line())),
+            ("plugin-folders-full", format!("# Чтение, запись и удаление в выбранных папках. Указывай только доверенные расширения.\n# Пример — plugin-folders-full=fabric/maps:shared|exports,plugin/chat:log=logs/chat\n# После изменения перезапусти сервер. Перезагрузка одного расширения сохраняет прежние права.\n# Для всех — plugin-folders-full=*:shared. Папки должны существовать. Пути записывай через /.\nplugin-folders-full={}\n", self.plugin_access.folders_line())),
             ("jar-runtime", format!("# Экспериментальный перевод JAR без Java. Bukkit в plugins/, Fabric в mods/.\njar-runtime={}\n", self.jar_runtime)),
             ("viaproxy-port", format!("viaproxy-port={}\n", self.viaproxy_port)),
             ("viaproxy-java", format!("# Путь к Java 17+ (рекомендуется 21).\nviaproxy-java={}\n", self.viaproxy_java)),
