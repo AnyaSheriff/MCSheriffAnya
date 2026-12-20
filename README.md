@@ -172,8 +172,8 @@ verification. Earlier tick-by-tick 26.1.2 results do not establish full 26.3 par
 | Commands | ✅ | Vanilla commands, command blocks, datapack functions, scoreboards |
 | Weather | ✅ | |
 | Known differences | 🟡 | Enderman stare, shulker bullets, riptide side effects, mace wind burst particles |
-| Plugins | 🟡 | [WebAssembly plugins, modules and TeaVM](docs/plugins.md). [Experimental direct JAR loading](tools/jar-runtime/README.md) for a limited set of Bukkit plugins in `plugins/` and Fabric server mods in `mods/`. No JVM required. Mixins and general modpack support remain open. |
-| Client mods | 🟡 | Selected 1.21.11 features for AppleSkin, PatPat and the FourLegacy demo. [Installation and limits](docs/mods.md). Server mod JARs cannot run directly. |
+| Plugins | 🟡 | [WebAssembly and TeaVM](docs/plugins.md). Supported Bukkit JARs in `plugins/` can run [without Java](tools/jar-runtime/README.md) or [in the launcher JVM](tools/jar-launcher/README.md) if explicitly trusted. |
+| Mods | 🟡 | [Client features for 1.21.11](docs/mods.md) include AppleSkin, PatPat and the FourLegacy demo. The [built-in translator](tools/jar-runtime/README.md) accepts a limited set of Fabric server JARs in `mods/`. Server Mixins and general modpack support remain open. |
 | Multiple protocol versions | 🟡 | Java 26.3 and 1.21.11 clients can share a 26.3 world. [Tested interactions and remaining gaps](tools/protocol-bridge/observations-shared-survival.md). |
 | Ender chests, shulker boxes | ❌ | |
 | Packet compression | ❌ | |
@@ -219,6 +219,13 @@ The ARM64 build includes WASM plugins, just like the regular build.
 
 ## Running
 
+On a Linux x86_64 hosting panel, use the [server.jar launcher](tools/jar-launcher/README.md)
+with Java 17 or newer. The standalone JAR includes the native server. Only add
+trusted Bukkit files to `jvm-plugins` in `config/mcsa.properties`. They inherit
+the launcher's file and network access. The list is empty by default.
+
+Run these commands from the repository root for a local development build.
+
 ```sh
 cargo build
 ./target/debug/mcsheriffanya
@@ -229,8 +236,8 @@ binary, use `cargo build --release`; to omit the plugin host, use
 `cargo build --release --no-default-features`. See [plugins](docs/plugins.md).
 
 Run it from a terminal if you want to type console commands. The first start
-creates `config/`, `world/`, `logs/` and `playerdata/`. Connect with a
-26.3 client to `localhost:25565`.
+creates `config/`, `world/`, `logs/` and `playerdata/`. Connect to `localhost:25565`
+with Java Edition 26.3 or 1.21.11.
 
 A new installation starts without questions using `java-version=26.3`. Anonymous
 error reports are enabled, with a notice on the first start. Disable them with
