@@ -141,6 +141,88 @@ fn submerged_structures_keep_a_floor_across_chunk_edges() {
 }
 
 #[test]
+fn cold_ocean_shelves_keep_deep_water_and_short_slopes() {
+    // В сохранениях 26.3 берём середины клеток 4×4 в двух квадратах
+    // 25×25 чанков. Считаем воду от Y 62, включая водоросли. Сравнение
+    // с чистым рельефом приближённое из-за пещер и построек [проверить].
+    let terrain = Terrain::new(SEEDS[0], Style::Vanilla).with_preview(true);
+    for (cx, cz, water, shallow, mean, step) in [
+        (159, -161, 4331, 1366, 11.33, 1.51),
+        (181, -73, 9392, 707, 14.37, 0.99),
+    ] {
+        let x0 = (cx - 12) * CHUNK_SIZE;
+        let z0 = (cz - 12) * CHUNK_SIZE;
+        let side = 25 * CHUNK_SIZE;
+        let grid = terrain.relief_grid(x0, z0, x0 + side - 1, z0 + side - 1);
+        let (mut wet, mut shoal, mut total) = (0_i32, 0, 0);
+        let (mut pairs, mut change) = (0, 0);
+        for z in (z0 + 2..z0 + side).step_by(4) {
+            let mut last = 0;
+            for x in (x0 + 2..x0 + side).step_by(4) {
+                let depth = terrain::SEA - grid.top(x, z);
+                if depth > 0 {
+                    wet += 1;
+                    shoal += i32::from(depth <= 7);
+                    total += depth;
+                    if last > 0 {
+                        pairs += 1;
+                        change += (depth - last).abs();
+                    }
+                }
+                last = depth;
+            }
+        }
+        assert!((wet - water).abs() * 10 <= water && pairs > 3000, "{cx} {cz}: вода {wet}, пары {pairs}");
+        let fraction = f64::from(shoal) / f64::from(wet);
+        let avg = f64::from(total) / f64::from(wet);
+        let slope = f64::from(change) / f64::from(pairs);
+        assert!((fraction - f64::from(shallow) / f64::from(water)).abs() <= 0.15,
+            "{cx} {cz}: мелководье {shoal}/{wet}");
+        assert!((avg - mean).abs() <= 3.0, "{cx} {cz}: средняя глубина {avg}");
+        assert!((slope - step).abs() <= 0.5, "{cx} {cz}: перепад через четыре блока {slope}");
+    }
+}
+
+#[test]
+fn ocean_floor_is_independent_of_the_neighbouring_grid() {
+    let terrain = Terrain::new(SEEDS[0], Style::Vanilla).with_preview(true);
+    let (x0, z0) = (181 * CHUNK_SIZE, -73 * CHUNK_SIZE);
+    let both = terrain.relief_grid(x0 - CHUNK_SIZE, z0 - CHUNK_SIZE, x0 + 15, z0 + 15);
+    for (x, z) in [(x0 - 1, z0), (x0, z0 - 1), (x0, z0), (x0 - 1, z0 - 1)] {
+        let top = both.top(x, z);
+        assert!(top < terrain::SEA);
+        assert_eq!(terrain.column_at(x, z).height, top, "{x} {z}");
+    }
+}
+
+#[test]
+fn aquifer_floor_stops_at_the_overhang_without_sealing_the_passage() {
+    for (x, z, floor) in [(260_i32, -344_i32, 58), (976, -150, 60)] {
+        let terrain = Terrain::new(SEEDS[0], Style::Vanilla).with_preview(true);
+        let col = terrain.column_at(x, z);
+        assert!(col.height > terrain::SEA);
+        let grid = terrain.relief_grid(x, z, x, z);
+        let caves = terrain.cave_grid(x, z, x, z, col.height);
+        assert!(grid.solid(x, floor, z) && !grid.solid(x, floor - 1, z));
+        assert!(caves.hollow(x, floor, z, col.height - floor));
+        let before_ores = terrain.block_with(
+            &col, &caves, Some(&grid), (x, floor, z), true, col.height,
+        );
+        assert_eq!(crate::blocks::block_at_state(before_ores), Some("stone"));
+        let generator = Generator::Normal(terrain);
+        let chunk = Chunk::generated(&generator, x.div_euclid(CHUNK_SIZE), z.div_euclid(CHUNK_SIZE));
+        let at = |y| chunk.block(x.rem_euclid(CHUNK_SIZE), y, z.rem_euclid(CHUNK_SIZE));
+        for y in floor + 1..=terrain::SEA {
+            assert_eq!(crate::blocks::block_at_state(at(y)), Some("water"), "{x} {y} {z}");
+        }
+        assert!(crate::blocks::full_cube(at(floor)), "нет дна на {x} {floor} {z}");
+        for y in 56..floor {
+            assert_eq!(at(y), AIR, "перекрыт проход на {x} {y} {z}");
+        }
+    }
+}
+
+#[test]
 fn swamp_camp_path_stays_at_the_waterline() {
     let generator = Generator::Normal(Terrain::new(1_792_939_653_127_071_019, Style::Vanilla).with_preview(true));
     let (x, z) = (2009_i32, -886_i32);

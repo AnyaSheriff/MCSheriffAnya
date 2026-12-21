@@ -1402,6 +1402,32 @@ impl Terrain {
         [relief.surface, relief.cap, relief.wobble, relief.rugged]
     }
 
+    /// В срезах океана 26.3 часто видны две отметки дна, около Y 47
+    /// и Y 37–39. Привязка высоты к гребням суши растягивала отмели
+    /// поперёк моря и оставляла слишком мало склонов между ними.
+    /// Масштабы волн подобраны по перепадам через 4 и 16 блоков
+    /// в сохранениях, за пределами выборки [проверить].
+    fn ocean_relief(&self, x: f64, z: f64, continent: f64, surface: f64) -> f64 {
+        // Плавно возвращаем прежний рельеф у суши и грибных островов.
+        // У кромки воды сохраняем склон пляжа, чтобы не топить острова.
+        let weight = smooth_step((-0.13 - continent) / 0.09)
+            * smooth_step((continent + 1.08) / 0.08)
+            * smooth_step((SEA as f64 + 0.5 - surface) / 4.0);
+        if weight == 0.0 { return surface; }
+
+        let shelf = smooth_step((continent + 0.50) / 0.07);
+        let bank = self.detail.octaves(x / 144.0 + 441.61, z / 144.0 + 93.07, 2);
+        let slope = self.relief.octaves(x / 22.0 - 51.59, z / 22.0 + 301.47, 2);
+        let rise = (bank + slope) * (14.5 + 6.0 * shelf);
+        // На шельфе впадины мельче холмов. У верхней границы не
+        // обрезаем все холмы на одной высоте, иначе возникают столы.
+        let level = 37.5 + 9.5 * shelf;
+        let floor = level + rise.max(0.0) + rise.min(0.0) * (0.60 - 0.50 * shelf);
+        let extra = (floor - (SEA - 5) as f64).max(0.0);
+        let floor = floor - extra + 2.0 * extra / (2.0 + extra);
+        surface + weight * (floor - surface)
+    }
+
     /// Опора рельефа «Обычного» мира в столбце: где лежит поверхность,
     /// насколько её раскачивает объёмный шум и выше чего камня быть не может.
     ///
@@ -1518,6 +1544,9 @@ impl Terrain {
         if self.preview { ground -= 2.0; }
         let sea_floor = if self.preview { sea_floor - 2.0 } else { sea_floor };
         let mut surface = sea_floor + (ground - sea_floor) * land;
+        if self.preview {
+            surface = self.ocean_relief(fx, fz, climate.continent, surface);
+        }
 
         // Насколько место далеко от воды: у берега раскачка стихает, иначе
         // из воды торчали бы одинокие блоки.
@@ -1676,22 +1705,20 @@ impl Terrain {
 
         let caves = self.cave_grid(x, z, x, z, y);
 
-        self.block_with(column, &caves, x, y, z, solid(y), run_top)
+        self.block_with(column, &caves, grid.as_ref(), (x, y, z), solid(y), run_top)
     }
 
     /// Что стоит в этом месте столбца. `solid` — камень ли тут по рельефу,
     /// `run_top` — верх сплошной толщи, в которой лежит блок: от него
     /// считается глубина для травы, земли и песка. Так и уступ под
     /// нависанием получает свою траву.
-    #[allow(clippy::too_many_arguments)]
     #[cfg(not(seedmap_core))]
     pub fn block_with(
         &self,
         column: &Column,
         caves: &CaveGrid,
-        x: i32,
-        y: i32,
-        z: i32,
+        grid: Option<&ReliefGrid>,
+        (x, y, z): (i32, i32, i32),
         solid: bool,
         run_top: i32,
     ) -> i32 {
@@ -1753,6 +1780,11 @@ impl Terrain {
         if depth > CAVE_ROOF && y > BOTTOM + 5 && hollow() {
             return match self.aquifer_at(x, y, z) {
                 Fluid::Air => AIR,
+                // Водоносная ячейка может продолжаться ниже навеса, где
+                // сам рельеф уже даёт воздух. Сохраняем один блок породы
+                // со стороны воды и оставляем проход под ним свободным.
+                Fluid::Water if self.preview && column.height >= SEA
+                    && !self.solid_in(grid, column, x, y - 1, z) => self.underground_at(column, x, y, z),
                 Fluid::Water => common().water,
                 Fluid::Lava => common().lava,
                 Fluid::Barrier => self.underground_at(column, x, y, z),

@@ -676,8 +676,9 @@ impl Chunk {
                         run_top = y - 1;
                     }
 
-                    let state =
-                        generator.block_with(&column, caves.as_ref(), x, y, z, solid, run_top);
+                    let state = generator.block_with(
+                        &column, caves.as_ref(), grid.as_ref(), (x, y, z), solid, run_top,
+                    );
 
                     if state == AIR {
                         continue;
@@ -5181,22 +5182,20 @@ impl Generator {
     }
 
     /// Что стоит в этом месте столбца.
-    #[allow(clippy::too_many_arguments)]
     fn block_with(
         &self,
         column: &Column,
         caves: Option<&terrain::CaveGrid>,
-        x: i32,
-        y: i32,
-        z: i32,
+        grid: Option<&terrain::ReliefGrid>,
+        pos: (i32, i32, i32),
         solid: bool,
         run_top: i32,
     ) -> i32 {
         match (self, caves) {
             (Generator::Normal(terrain), Some(caves)) => {
-                terrain.block_with(column, caves, x, y, z, solid, run_top)
+                terrain.block_with(column, caves, grid, pos, solid, run_top)
             }
-            _ => flat::block_at(y),
+            _ => flat::block_at(pos.1),
         }
     }
 

@@ -1581,7 +1581,7 @@ mod tests {
                 counts[1] += 1;
                 let grid = terrain.relief_grid(x, z, x, z);
                 let caves = terrain.cave_grid(x, z, x, z, y);
-                let state = terrain.block_with(&column, &caves, x, y, z,
+                let state = terrain.block_with(&column, &caves, Some(&grid), (x, y, z),
                     terrain.solid_in(Some(&grid), &column, x, y, z), column.height);
                 counts[2] += usize::from(state == AIR);
                 let Some(origin_y) = azalea_space(&terrain, &column, x, y, z) else { continue; };

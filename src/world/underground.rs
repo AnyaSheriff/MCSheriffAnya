@@ -610,7 +610,8 @@ fn geode_of(terrain: &Terrain, key: u64, chunk_x: i32, chunk_z: i32) -> Option<G
     let column = terrain.column_at(x,z);
     let grid = terrain.relief_grid(x,z,x,z);
     let caves = terrain.cave_grid(x,z,x,z,y);
-    if terrain.block_with(&column, &caves, x,y,z, terrain.solid_in(Some(&grid),&column,x,y,z),column.height) == AIR {
+    if terrain.block_with(&column, &caves, Some(&grid), (x, y, z),
+        terrain.solid_in(Some(&grid), &column, x, y, z), column.height) == AIR {
         return None;
     }
 
