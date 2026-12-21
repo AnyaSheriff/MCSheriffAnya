@@ -6,8 +6,10 @@ use super::terrain::{Biome, Column, SEA};
 use super::underground::hash;
 use super::{CHUNK_SIZE, Chunk};
 
+const SHALLOW_FLOOR: i32 = SEA - 10;
+
 pub(super) fn shallow(height: i32) -> bool {
-    (SEA - 10..SEA).contains(&height)
+    (SHALLOW_FLOOR..SEA).contains(&height)
 }
 
 fn state(name: &str) -> i32 {
@@ -21,34 +23,46 @@ struct Patch {
     radius: i32,
     half_height: i32,
     block: i32,
+    river_spread: bool,
 }
 
 impl Patch {
     fn intersects(&self) -> bool {
         let dx = self.x - self.x.clamp(0, CHUNK_SIZE - 1);
         let dz = self.z - self.z.clamp(0, CHUNK_SIZE - 1);
-        dx * dx + dz * dz <= self.radius * self.radius
+        // Пока биом центра неизвестен, учитываем и внешний блок речного пятна.
+        let reach = self.radius + i32::from(self.river_spread);
+        dx * dx + dz * dz <= reach * reach
     }
 
     fn place(&self, chunk: &mut Chunk, column: &impl Fn(i32, i32) -> Column, dirt: i32, clay: i32) {
-        let center = column(self.x, self.z).height;
-        if !shallow(center) {
-            return;
-        }
+        let origin = column(self.x, self.z);
+        let center = origin.height;
+        // В 19 178 речных столбцах с 1–7 блоками воды песка около 40%.
+        // Узкое русло сильнее обрезает пятна по склону, чем широкая отмель.
+        let river = self.river_spread && matches!(origin.biome, Biome::River | Biome::FrozenRiver);
+        let radius = self.radius + i32::from(river);
 
         // Центр по высоте — первый блок воды. На спуске пятно тоньше,
         // на подъёме толще. Оно не перепрыгивает на другую полку.
         let low = center + 1 - self.half_height;
         let high = center + 1 + self.half_height;
-        let span = |v: i32| (v - self.radius).max(0)..=(v + self.radius).min(CHUNK_SIZE - 1);
+        // Центр в русле бывает глубже самой отмели. В таком случае остаётся
+        // только верхний край пятна, до которого дотянулся склон [проверить].
+        let reach = if river { high } else { center };
+        if center >= SEA || reach < SHALLOW_FLOOR {
+            return;
+        }
+        let span = |v: i32| (v - radius).max(0)..=(v + radius).min(CHUNK_SIZE - 1);
         for z in span(self.z) {
             for x in span(self.x) {
                 let (dx, dz) = (x - self.x, z - self.z);
-                if dx * dx + dz * dz > self.radius * self.radius {
+                if dx * dx + dz * dz > radius * radius {
                     continue;
                 }
                 let floor = column(x, z);
-                if !shallow(floor.height) || !(low..=high).contains(&floor.height) {
+                let bottom = low - i32::from(river && floor.height <= SEA - 8);
+                if !shallow(floor.height) || !(bottom..=high).contains(&floor.height) {
                     continue;
                 }
                 if matches!(floor.biome, Biome::Swamp | Biome::MangroveSwamp) && self.block != clay {
@@ -56,7 +70,7 @@ impl Patch {
                 }
                 // Только непрерывный слой земли. Сохраняем камень, ил,
                 // песчаник и уже отложенные материалы.
-                for y in (low..=floor.height).rev() {
+                for y in (low.min(floor.height)..=floor.height).rev() {
                     if chunk.block(x, y, z) != dirt {
                         break;
                     }
@@ -89,6 +103,7 @@ pub(super) fn deposit(
                     radius: (min_radius + (bits >> 8) % (max_radius - min_radius + 1)) as i32,
                     half_height,
                     block,
+                    river_spread: block != gravel,
                 };
                 if patch.intersects() {
                     patch.place(chunk, &column, dirt, clay);
@@ -127,7 +142,7 @@ mod tests {
             _ => 57,
         };
         let mut chunk = shelf(height);
-        let patch = Patch { x: 7, z: 7, radius: 4, half_height: 2, block: sand };
+        let patch = Patch { x: 7, z: 7, radius: 4, half_height: 2, block: sand, river_spread: true };
         chunk.put_generated(8, 57, 7, state("stone"), true);
         patch.place(&mut chunk, &|x, _| Column::flat(height(x)), dirt, clay);
         for (x, y, block) in [
@@ -139,6 +154,25 @@ mod tests {
             assert_eq!(chunk.block(x, y, 7), block, "x={x}, y={y}");
         }
         assert_eq!(chunk.block(11, 57, 8), dirt, "за пределом круга");
+    }
+
+    #[test]
+    fn river_deposits_can_reach_a_shelf_from_the_next_chunk() {
+        let (sand, dirt, clay) = (state("sand"), state("dirt"), state("clay"));
+        let patch = Patch { x: -4, z: 3, radius: 3, half_height: 2, block: sand, river_spread: true };
+        assert!(patch.intersects());
+        let slope = |x| if x < 0 { SEA - 11 } else { SEA - 9 };
+        for biome in [Biome::River, Biome::FrozenRiver, Biome::ColdOcean] {
+            let mut chunk = shelf(slope);
+            patch.place(&mut chunk, &|x, _| Column { biome, ..Column::flat(slope(x)) }, dirt, clay);
+            let here = chunk.block(0, SEA - 9, 3);
+            assert_eq!(here, if biome == Biome::ColdOcean { dirt } else { sand });
+            assert_eq!(chunk.block(0, SEA - 9, 4), dirt);
+            assert_eq!(chunk.block(0, SEA - 8, 3), state("water"));
+        }
+        let mut chunk = shelf(|_| SEA - 11);
+        patch.place(&mut chunk, &|_, _| Column { biome: Biome::River, ..Column::flat(SEA - 11) }, dirt, clay);
+        assert_eq!(chunk.block(0, SEA - 11, 3), dirt);
     }
 
     fn flat_patch(seed: i64, cx: i32, cz: i32) -> Vec<i32> {

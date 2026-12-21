@@ -954,11 +954,20 @@ enum Reef {
     Mushroom,
 }
 
-/// Густота рифов в этом месте: по полям шума — где гуще, где пусто.
-fn reef_density(noise: &Noise, x: i32, z: i32) -> f64 {
+/// Вики, Coral reef: «warm ocean» (https://minecraft.wiki/w/Coral_reef).
+/// В 183 тёплых чанках сохранений 26.3 у 97 не было кораллов на
+/// поверхности дна, у 18 они заняли хотя бы половину. Общая доля 16%.
+/// Узкая полоса перехода оставляет песок между густыми рифами [проверить].
+fn reef_site(noise: &Noise, key: u64, x: i32, z: i32, preview: bool) -> bool {
+    let limit = if preview { 0.055 } else { REEF_DENSEST };
+    if !roll(key, x, z, SALT_REEF, limit) { return false; }
     let value = noise.octaves(x as f64 / REEF_SCALE, z as f64 / REEF_SCALE, 2);
-
-    (REEF_DENSEST * (value + 0.2) / 0.6).clamp(0.0, REEF_DENSEST)
+    let chance = unit(key, x, z, SALT_REEF + 1);
+    if preview {
+        chance < ((value - 0.04) / 0.04).clamp(0.0, 1.0)
+    } else {
+        chance * REEF_DENSEST < (REEF_DENSEST * (value + 0.2) / 0.6).clamp(0.0, REEF_DENSEST)
+    }
 }
 
 /// Коралловые рифы тёплого океана. У оригинала их три формы — дерево,
@@ -973,10 +982,6 @@ fn reef_density(noise: &Noise, x: i32, z: i32) -> f64 {
 /// украшают общий риф одинаково.
 fn reefs(area: &Area, chunk: &mut Chunk, blocks: &Palette) {
     let noise = Noise::new(area.terrain.seed() ^ SALT_REEF_ZONE);
-    // Частота попыток по разнесённым окнам тёплого океана 26.3:
-    // прежнее одиночное окно скрывало избыток всех пяти видов рифов.
-    // Меняем число целых рифов, сохраняя их геометрию и украшения.
-    let densest = if area.terrain.preview() { 0.050 } else { REEF_DENSEST };
     let reach = REEF_REACH + 1;
     let mut placed: Vec<(i32, i32, i32)> = Vec::new();
 
@@ -985,9 +990,7 @@ fn reefs(area: &Area, chunk: &mut Chunk, blocks: &Palette) {
             let (x, z) = (area.chunk_x * CHUNK_SIZE + local_x, area.chunk_z * CHUNK_SIZE + local_z);
 
             // Сперва дешёвое «а не здесь ли», и только потом столбец.
-            if !roll(area.key, x, z, SALT_REEF, densest)
-                || unit(area.key, x, z, SALT_REEF + 1) * REEF_DENSEST >= reef_density(&noise, x, z)
-            {
+            if !reef_site(&noise, area.key, x, z, area.terrain.preview()) {
                 continue;
             }
 
@@ -1372,6 +1375,31 @@ mod tests {
 
     /// Готовые чанки 26.3: украшение у шва должно держаться за настоящий
     /// коралловый блок соседнего чанка, а не за неудачную попытку на склоне.
+    #[test]
+    fn preview_reef_sites_form_dense_groups_and_leave_open_sand() {
+        // Только распределение стартов на ровном дне, без формы и декора.
+        // Выборки разнесены дальше размера одного шумового поля.
+        for seed in [961, -17, 9813] {
+            let noise = Noise::new(seed ^ SALT_REEF_ZONE);
+            let key = key_of(&Terrain::smooth(seed));
+            let (mut empty, mut dense, mut total) = (0, 0, 0);
+            for cx in -8..8 { for cz in -8..8 {
+                let mut count = 0;
+                for x in 0..CHUNK_SIZE { for z in 0..CHUNK_SIZE {
+                    if reef_site(&noise, key, cx * CHUNK_SIZE * 7 + x, cz * CHUNK_SIZE * 11 + z, true) {
+                        count += 1;
+                    }
+                } }
+                empty += i32::from(count == 0);
+                dense += i32::from(count >= 10);
+                total += count;
+            } }
+            assert!((90..=155).contains(&empty), "пустых {empty}/256");
+            assert!((50..=105).contains(&dense), "густых {dense}/256");
+            assert!((1100..=1700).contains(&total), "стартов {total}/65536");
+        }
+    }
+
     #[test]
     fn preview_reef_decorations_have_support_across_chunks() {
         use crate::world::terrain::Style;
