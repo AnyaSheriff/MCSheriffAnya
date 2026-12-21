@@ -20,7 +20,7 @@
 // добавляет плотность снизу и убирает её внутри (вики, Structure definition:
 // «beard_thin»), со спадом наружу, без вертикальных земляных столбов.
 // В снятых раскладках нет jigsaw-стыков: ближайшая улица к двери —
-// приближение стыка [проверить], служебные куски сохраняют снятое смещение.
+// приближение стыка [проверить]. На берегу учитываем уровень воды.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -415,6 +415,32 @@ fn bridge(kind: Kind) -> i32 {
     blocks::state_by_name(name).expect("материал деревенской переправы")
 }
 
+// Смещение снято на другом склоне. Под водой оно иногда опускало
+// площадь с колоколом на несколько блоков ниже мостков [проверить].
+// Выравниваем целую постройку до подгонки грунта и разрезания на чанки.
+fn raise_at_water(piece: &mut Placed, template: &Template, door: Option<i32>, ground: &dyn Fn(i32, i32) -> Street) {
+    if piece.origin.1 > SEA { return; }
+    for b in 0..template.length {
+        for a in 0..template.width {
+            let Cell::Block(index) = template.cell(a, 0, b) else { continue };
+            let name = blocks::block_at_state(template.states[0][index as usize]).unwrap_or("");
+            // У отдельного фонаря и костра образец начинается над землёй.
+            let decoration = name == "campfire" || name.ends_with("_wall") || name.ends_with("_fence");
+            let floor = match door {
+                Some(y) => SEA + 1 - y,
+                None if decoration => SEA + 1,
+                None => SEA,
+            };
+            if piece.origin.1 >= floor { continue; }
+            let (dx, dz) = turn(a, b, piece.turns);
+            if ground(piece.origin.0 + dx, piece.origin.2 + dz) == Street::Water {
+                piece.origin.1 = floor;
+                if door.is_some() || decoration { return; }
+            }
+        }
+    }
+}
+
 /// Раскладка деревни со стартом в этом чанке: раскладка оригинала по
 /// случаю, повёрнутая на случайную четверть; дома — от улицы у двери,
 /// прочие rigid-куски — от земли `ground(x, z)` со снятым смещением.
@@ -492,7 +518,11 @@ pub(super) fn plan(seed: i64, kind: Kind, chunk_x: i32, chunk_z: i32, ground: &d
     for piece in &mut out {
         if piece.template == HAY_PILE { continue; }
         let template = &library.templates[piece.template];
-        if !template.rigid || !template.key.contains("/houses/") { continue; }
+        if !template.rigid { continue; }
+        if !template.key.contains("/houses/") {
+            raise_at_water(piece, template, None, ground);
+            continue;
+        }
         let mut attachment = None;
         let mut lowest_door = None;
         for y in 1..template.height {
@@ -522,6 +552,7 @@ pub(super) fn plan(seed: i64, kind: Kind, chunk_x: i32, chunk_z: i32, ground: &d
             let entrance = if surface == Street::Water { lowest_door.unwrap_or(door_y) } else { door_y };
             piece.origin.1 = surface.level(road_y) - (entrance - 1);
         }
+        raise_at_water(piece, template, lowest_door, ground);
     }
 
     out
@@ -612,7 +643,24 @@ pub(super) fn paint(kind: Kind, pieces: &[Placed], chunk: [i32; 4], ground: &dyn
                         // соседним высоким полом при пересечении рамок.
                         Cell::Air if template.rigid && base + y <= surface => {}
                         Cell::Air => put(Put::Block(x, base + y, z, super::AIR)),
-                        Cell::Block(index) => put(Put::Block(x, base + y, z, states[index as usize])),
+                        Cell::Block(index) => {
+                            let state = states[index as usize];
+                            // У высокого порога нижний слой фундамента уходит
+                            // под воду. Поднимаем открытый двор, не сдвигая дверь.
+                            if street == Street::Water && base + y < SEA
+                                && matches!(blocks::block_at_state(state), Some("grass_block" | "dirt_path")) {
+                                let dirt = blocks::state_by_name("dirt").expect("земля");
+                                put(Put::Block(x, base + y, z, dirt));
+                                if (y + 1..=SEA - base).all(|h| h >= template.height || !matches!(template.cell(a, h, bb), Cell::Block(_))) {
+                                    for h in base + y + 1..SEA {
+                                        put(Put::Block(x, h, z, dirt));
+                                    }
+                                    put(Put::Block(x, SEA, z, state));
+                                }
+                            } else {
+                                put(Put::Block(x, base + y, z, state));
+                            }
+                        }
                     }
                 }
 
@@ -1007,6 +1055,46 @@ mod taiga_measurement_tests {
             assert!(doors > 0);
         }
         assert_eq!(turns.len(), 4);
+    }
+
+    #[test]
+    fn coastal_square_and_decorations_stay_above_water() {
+        let wet = |_, _| Street::Water;
+        let mut counts = HashMap::new();
+        let mut turns = std::collections::HashSet::new();
+        for seed in 0..32 {
+            let pieces = plan(seed, Kind::Taiga, -5, 7, &wet);
+            if !turns.insert(pieces[0].turns) { continue; }
+            paint(Kind::Taiga, &pieces, [-280, -88, 120, 312], &wet, &mut |Put::Block(_, y, _, state)| {
+                let name = blocks::block_at_state(state).unwrap_or("");
+                match name {
+                    "bell" | "torch" | "campfire" | "spruce_door" => assert!(y > SEA, "{name} на {y}"),
+                    "grass_block" | "dirt_path" => assert!(y >= SEA, "{name} на {y}"),
+                    _ => return,
+                }
+                *counts.entry(name).or_insert(0) += 1;
+            });
+        }
+        assert_eq!(turns.len(), 4);
+        for name in ["bell", "campfire", "torch", "spruce_door", "grass_block", "dirt_path"] {
+            assert!(counts.contains_key(name), "нет блока {name}");
+        }
+    }
+
+    #[test]
+    fn dry_village_offsets_do_not_depend_on_sea_level() {
+        for kind in [Kind::Taiga, Kind::Desert, Kind::Savanna, Kind::Plains] {
+            let lib = library(kind).unwrap();
+            let low = plan(42, kind, -1, 0, &|_, _| Street::Land(48));
+            let mut high = plan(42, kind, -1, 0, &|_, _| Street::Land(80));
+            for piece in &mut high {
+                if piece.template != HAY_PILE && lib.templates[piece.template].rigid {
+                    piece.origin.1 -= 32;
+                }
+            }
+            assert!(!low.is_empty());
+            assert_eq!(low, high);
+        }
     }
 
     #[test]

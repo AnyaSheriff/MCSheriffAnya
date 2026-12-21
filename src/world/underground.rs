@@ -42,7 +42,7 @@ pub(super) fn prepare_ore_hosts(generator: &Generator, chunk: &mut Chunk, chunk_
         // Вики: «terrain» включает carvers, «underground_ores» — позже.
         // Уголь должен видеть эти стенки при проверке открытого воздуха.
         // https://minecraft.wiki/w/World_generation#Steps
-        carvers::carve(chunk, chunk_x, chunk_z, key, &palette);
+        carvers::carve(chunk, chunk_x, chunk_z, key, &palette, true);
     }
 }
 
@@ -57,7 +57,7 @@ pub(super) fn dig(generator: &Generator, chunk: &mut Chunk, chunk_x: i32, chunk_
 
     if !terrain.preview() { blend_deepslate(chunk, chunk_x, chunk_z, key, &palette); }
     lay_veins(chunk, chunk_x, chunk_z, key, &palette, terrain.preview());
-    if !terrain.preview() { carvers::carve(chunk, chunk_x, chunk_z, key, &palette); }
+    if !terrain.preview() { carvers::carve(chunk, chunk_x, chunk_z, key, &palette, false); }
 
     for geode in geodes_near(terrain, key, chunk_x, chunk_z) {
         carve_geode(chunk, chunk_x, chunk_z, &geode, &palette);
@@ -128,6 +128,7 @@ struct Palette {
     deepslate: i32,
     bedrock: i32,
     water: i32,
+    ice: i32,
     lava: i32,
     /// Руда в камне и та же руда в глубинном сланце.
     deep_ores: Vec<(i32, i32)>,
@@ -161,6 +162,7 @@ impl Palette {
             deepslate: named("deepslate"),
             bedrock: named("bedrock"),
             water: named("water"),
+            ice: named("ice"),
             lava: named("lava"),
             deep_ores,
             granite: named("granite"),
