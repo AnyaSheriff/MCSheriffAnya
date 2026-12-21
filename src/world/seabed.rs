@@ -16,7 +16,12 @@ fn state(name: &str) -> i32 {
     crate::blocks::state_by_name(name).expect("материал дна есть в таблице")
 }
 
+fn river(biome: Biome) -> bool {
+    matches!(biome, Biome::River | Biome::FrozenRiver)
+}
+
 /// Координаты центра относительно чанка, который сейчас заполняем.
+#[derive(Clone, Copy)]
 struct Patch {
     x: i32,
     z: i32,
@@ -35,21 +40,57 @@ impl Patch {
         dx * dx + dz * dz <= reach * reach
     }
 
-    fn place(&self, chunk: &mut Chunk, column: &impl Fn(i32, i32) -> Column, dirt: i32, clay: i32) {
+    /// В среднем по двум срезам 26.3 на затопленной суше 3–4 отдельных
+    /// круга песка на 10 000 блоков мелководья. Три независимых центра давали
+    /// около десяти. Приближаем третье пятно к первому. Узкое русло оставляем
+    /// с собственным центром, иначе песок часто уходит на берег [проверить].
+    fn near_first(
+        self, first: (i32, i32), bits: u64, column: &impl Fn(i32, i32) -> Column,
+    ) -> Option<(Self, Column)> {
+        let small = 2 + ((bits >> 8) % 3) as i32;
+        let mut next = Self {
+            x: first.0 + ((bits & 255) % 9) as i32 - 4,
+            z: first.1 + (((bits >> 16) & 255) % 9) as i32 - 4,
+            radius: self.radius.max(small),
+            ..self
+        };
+        // Результат выбора одинаков по обе стороны шва, даже когда
+        // до текущего чанка достаёт только один из двух вариантов.
+        let here = self.intersects();
+        let nearby = next.intersects();
+        if !here && !nearby {
+            return None;
+        }
         let origin = column(self.x, self.z);
+        if river(origin.biome) {
+            return here.then_some((self, origin));
+        }
+        if !nearby {
+            return None;
+        }
+        let bank = column(next.x, next.z);
+        next.radius = if bank.biome.is_ocean() || river(bank.biome) { self.radius } else { small };
+        next.intersects().then_some((next, bank))
+    }
+
+    fn place(
+        &self, chunk: &mut Chunk, origin: Column, column: &impl Fn(i32, i32) -> Column, dirt: i32, clay: i32,
+    ) {
         let center = origin.height;
-        // В 19 178 речных столбцах с 1–7 блоками воды песка около 40%.
-        // Узкое русло сильнее обрезает пятна по склону, чем широкая отмель.
-        let river = self.river_spread && matches!(origin.biome, Biome::River | Biome::FrozenRiver);
-        let radius = self.radius + i32::from(river);
+        let in_river = self.river_spread && river(origin.biome);
+        let river_sand = in_river && self.block != clay;
+        // На глубокой кромке песок заходит на полку сбоку. В мелком русле
+        // он тянется вниз по склону и сохраняет пятна радиусом два блока.
+        let radius = self.radius + i32::from(in_river && (!river_sand || center <= SEA - 9));
 
         // Центр по высоте — первый блок воды. На спуске пятно тоньше,
         // на подъёме толще. Оно не перепрыгивает на другую полку.
         let low = center + 1 - self.half_height;
+        let downhill = low - i32::from(river_sand);
         let high = center + 1 + self.half_height;
         // Центр в русле бывает глубже самой отмели. В таком случае остаётся
         // только верхний край пятна, до которого дотянулся склон [проверить].
-        let reach = if river { high } else { center };
+        let reach = if in_river { high } else { center };
         if center >= SEA || reach < SHALLOW_FLOOR {
             return;
         }
@@ -61,7 +102,7 @@ impl Patch {
                     continue;
                 }
                 let floor = column(x, z);
-                let bottom = low - i32::from(river && floor.height <= SEA - 8);
+                let bottom = downhill - i32::from(in_river && floor.height <= SEA - 8);
                 if !shallow(floor.height) || !(bottom..=high).contains(&floor.height) {
                     continue;
                 }
@@ -82,31 +123,40 @@ impl Patch {
 }
 
 /// Каждый чанк видит одни и те же центры с обеих сторон границы. Максимальный
-/// радиус меньше ширины чанка, поэтому достаточно восьми соседей.
+/// радиус 7 плюс смещение 4 меньше ширины чанка. Хватает восьми соседей.
 pub(super) fn deposit(
     chunk: &mut Chunk, seed: i64, chunk_x: i32, chunk_z: i32,
     column: impl Fn(i32, i32) -> Column,
 ) {
     let (sand, clay, gravel, dirt) = (state("sand"), state("clay"), state("gravel"), state("dirt"));
-    // На мелководье трёх выборок 26.3 песок занимает 33–39% дна.
-    // Радиус до шести на ровном дне сливал соседние пятна в один ковёр.
-    let sand_patch = (sand, 2, 5, 2);
+    let sand_patch = (sand, 2, 6, 2);
     let patches = [sand_patch, sand_patch, sand_patch, (clay, 1, 3, 1), (gravel, 2, 5, 2)];
     // Общий порядок материалов важен там, где пересеклись пятна разных чанков.
     for (slot, (block, min_radius, max_radius, half_height)) in patches.into_iter().enumerate() {
         for dx in -1..=1 {
             for dz in -1..=1 {
-                let bits = hash(seed as u64, chunk_x + dx, 0, chunk_z + dz, 0x052a_b200 + slot as u64);
+                let draw = |i: u64| hash(seed as u64, chunk_x + dx, 0, chunk_z + dz, 0x052a_b200 + i);
+                let center = |v: u64| (
+                    dx * CHUNK_SIZE + (v & 15) as i32,
+                    dz * CHUNK_SIZE + ((v >> 4) & 15) as i32,
+                );
+                let bits = draw(slot as u64);
+                let (x, z) = center(bits);
                 let patch = Patch {
-                    x: dx * CHUNK_SIZE + (bits & 15) as i32,
-                    z: dz * CHUNK_SIZE + ((bits >> 4) & 15) as i32,
+                    x,
+                    z,
                     radius: (min_radius + (bits >> 8) % (max_radius - min_radius + 1)) as i32,
                     half_height,
                     block,
                     river_spread: block != gravel,
                 };
-                if patch.intersects() {
-                    patch.place(chunk, &column, dirt, clay);
+                let target = if slot == 2 {
+                    patch.near_first(center(draw(0)), bits, &column)
+                } else {
+                    patch.intersects().then(|| (patch, column(x, z)))
+                };
+                if let Some((patch, origin)) = target {
+                    patch.place(chunk, origin, &column, dirt, clay);
                 }
             }
         }
@@ -144,7 +194,8 @@ mod tests {
         let mut chunk = shelf(height);
         let patch = Patch { x: 7, z: 7, radius: 4, half_height: 2, block: sand, river_spread: true };
         chunk.put_generated(8, 57, 7, state("stone"), true);
-        patch.place(&mut chunk, &|x, _| Column::flat(height(x)), dirt, clay);
+        let column = |x, _| Column::flat(height(x));
+        patch.place(&mut chunk, column(7, 7), &column, dirt, clay);
         for (x, y, block) in [
             (4, SEA, dirt), (5, 55, dirt), (6, 56, sand), (6, 57, state("water")),
             (7, 57, sand), (7, 56, sand), (7, 55, dirt),
@@ -164,15 +215,78 @@ mod tests {
         let slope = |x| if x < 0 { SEA - 11 } else { SEA - 9 };
         for biome in [Biome::River, Biome::FrozenRiver, Biome::ColdOcean] {
             let mut chunk = shelf(slope);
-            patch.place(&mut chunk, &|x, _| Column { biome, ..Column::flat(slope(x)) }, dirt, clay);
+            let column = |x, _| Column { biome, ..Column::flat(slope(x)) };
+            patch.place(&mut chunk, column(-4, 3), &column, dirt, clay);
             let here = chunk.block(0, SEA - 9, 3);
             assert_eq!(here, if biome == Biome::ColdOcean { dirt } else { sand });
             assert_eq!(chunk.block(0, SEA - 9, 4), dirt);
             assert_eq!(chunk.block(0, SEA - 8, 3), state("water"));
         }
         let mut chunk = shelf(|_| SEA - 11);
-        patch.place(&mut chunk, &|_, _| Column { biome: Biome::River, ..Column::flat(SEA - 11) }, dirt, clay);
+        let column = |_, _| Column { biome: Biome::River, ..Column::flat(SEA - 11) };
+        patch.place(&mut chunk, column(-4, 3), &column, dirt, clay);
         assert_eq!(chunk.block(0, SEA - 11, 3), dirt);
+    }
+
+    #[test]
+    fn shallow_river_sand_follows_the_bed_without_thickening_the_layer() {
+        let (sand, dirt, clay) = (state("sand"), state("dirt"), state("clay"));
+        let patch = Patch { x: 7, z: 7, radius: 2, half_height: 2, block: sand, river_spread: true };
+        let h = SEA - 4;
+        let slope = |x| match x { 8 => h - 2, 9 => h - 3, _ => h };
+        for biome in [Biome::River, Biome::FrozenRiver, Biome::Plains] {
+            let mut chunk = shelf(slope);
+            let column = |x, _| Column { biome, ..Column::flat(slope(x)) };
+            patch.place(&mut chunk, column(7, 7), &column, dirt, clay);
+            assert_eq!(chunk.block(8, h - 2, 7), if biome == Biome::Plains { dirt } else { sand });
+            assert_eq!(chunk.block(8, h - 3, 7), dirt);
+            assert_eq!(chunk.block(9, h - 3, 7), dirt);
+            assert_eq!(chunk.block(7, h - 2, 7), dirt);
+            assert_eq!(chunk.block(7, h, 9), sand);
+            assert_eq!(chunk.block(7, h, 10), dirt);
+        }
+    }
+
+    #[test]
+    fn nearby_sand_checks_both_centres_before_clipping() {
+        let patch = Patch {
+            x: -13, z: 6, radius: 2, half_height: 2, block: state("sand"), river_spread: true,
+        };
+        // Обычное пятно радиуса 2 не достаёт до чанка. У смещённого
+        // радиус 4, край проходит ровно через (0, 6).
+        let bits = (5 << 8) | 4;
+        let at = |_, _| Column::flat(58);
+        let (tip, _) = patch.near_first((-4, 10), bits, &at).unwrap();
+        assert_eq!((tip.x, tip.z, tip.radius), (-4, 6, 4));
+        let channel = |x, _| {
+            assert_eq!(x, -13, "центр в русле должен оставаться на месте");
+            Column { biome: Biome::River, ..Column::flat(58) }
+        };
+        assert!(patch.near_first((-4, 10), bits, &channel).is_none());
+        let far = |_, _| -> Column { panic!("оба варианта за пределами чанка") };
+        assert!(patch.near_first((-13, 10), bits, &far).is_none());
+    }
+
+    #[test]
+    fn sand_lobe_crosses_a_negative_chunk_corner() {
+        // При этом сиде первое пятно чанка (-1, -1) лежит в (-4, -1).
+        // Смещённая часть с центром (0, 1) попадает во все четыре чанка.
+        let sand = state("sand");
+        for (biome, radius) in [(Biome::Plains, 4), (Biome::ColdOcean, 5)] {
+            for (cx, cz) in [(0, 0), (-1, 0), (0, -1), (-1, -1)] {
+                let mut chunk = shelf(|_| 58);
+                deposit(&mut chunk, 9278, cx, cz, |_, _| Column { biome, ..Column::flat(58) });
+                for x in 0..CHUNK_SIZE {
+                    for z in 0..CHUNK_SIZE {
+                        let (wx, wz) = (cx * CHUNK_SIZE + x, cz * CHUNK_SIZE + z);
+                        if (-1..=5).contains(&wx) && (-4..=6).contains(&wz) {
+                            let inside = wx * wx + (wz - 1).pow(2) <= radius * radius;
+                            assert_eq!(chunk.block(x, 58, z) == sand, inside, "{biome:?} ({wx}, {wz})");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn flat_patch(seed: i64, cx: i32, cz: i32) -> Vec<i32> {
