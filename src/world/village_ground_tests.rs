@@ -16,7 +16,7 @@ fn check_village(seed: i64, kind: Kind, sx: i32, sz: i32) {
     let pieces = plan_cached(&terrain, kind, sx, sz);
     let bounds = pieces.iter().fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |b, p| [b[0].min(p.bounds[0]), b[1].min(p.bounds[1]), b[2].max(p.bounds[2]), b[3].max(p.bounds[3])]);
     let original = Ground::new(&terrain);
-    assert_eq!(*pieces, plan(seed, kind, sx, sz, &|x, z| original.supported_height(x, z)), "план без кэша после перезапуска");
+    assert_eq!(*pieces, plan(seed, kind, sx, sz, &|x, z| Street::Land(original.supported_height(x, z))), "план без кэша после перезапуска");
     let mut chunks = HashMap::new();
     let mut positions = Vec::new();
     for cx in bounds[0].div_euclid(16)..=bounds[2].div_euclid(16) {

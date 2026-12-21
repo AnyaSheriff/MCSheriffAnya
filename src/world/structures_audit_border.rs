@@ -34,9 +34,9 @@ fn offline_structure_border_audit() {
                             Generator::Normal(t) => {
                                 let ground = structure_terrain::Ground::new(t);
                                 let vk = village::start_in(t,sx.div_euclid(village::SPACING),sz.div_euclid(village::SPACING)).unwrap().2;
-                                let pieces = village::plan(t.seed(),vk,sx,sz,&|x,z| ground.supported_height(x,z));
+                                let pieces = village::plan_cached(t,vk,sx,sz);
                                 let beards = structure_terrain::near(t,cx,cz);
-                                village::paint(vk,&pieces,[cx*16,cz*16,cx*16+15,cz*16+15],&|x,z| structure_terrain::street_height(&ground,x,z,&beards),&mut |village::Put::Block(x,y,z,state)| {
+                                village::paint(vk,&pieces,[cx*16,cz*16,cx*16+15,cz*16+15],&|x,z| village::street(t,&ground,&beards,x,z),&mut |village::Put::Block(x,y,z,state)| {
                                     if (cx*16..cx*16+16).contains(&x) && (cz*16..cz*16+16).contains(&z) { mask.insert((x,y,z),state); }
                                 });
                             }

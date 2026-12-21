@@ -74,16 +74,19 @@ pub(super) fn deposit(
     column: impl Fn(i32, i32) -> Column,
 ) {
     let (sand, clay, gravel, dirt) = (state("sand"), state("clay"), state("gravel"), state("dirt"));
-    let patches = [(sand, 6, 2), (sand, 6, 2), (sand, 6, 2), (clay, 3, 1), (gravel, 5, 2)];
+    // На мелководье трёх выборок 26.3 песок занимает 33–39% дна.
+    // Радиус до шести на ровном дне сливал соседние пятна в один ковёр.
+    let sand_patch = (sand, 2, 5, 2);
+    let patches = [sand_patch, sand_patch, sand_patch, (clay, 1, 3, 1), (gravel, 2, 5, 2)];
     // Общий порядок материалов важен там, где пересеклись пятна разных чанков.
-    for (slot, (block, max_radius, half_height)) in patches.into_iter().enumerate() {
+    for (slot, (block, min_radius, max_radius, half_height)) in patches.into_iter().enumerate() {
         for dx in -1..=1 {
             for dz in -1..=1 {
                 let bits = hash(seed as u64, chunk_x + dx, 0, chunk_z + dz, 0x052a_b200 + slot as u64);
                 let patch = Patch {
                     x: dx * CHUNK_SIZE + (bits & 15) as i32,
                     z: dz * CHUNK_SIZE + ((bits >> 4) & 15) as i32,
-                    radius: 2 + ((bits >> 8) % (max_radius - 1)) as i32,
+                    radius: (min_radius + (bits >> 8) % (max_radius - min_radius + 1)) as i32,
                     half_height,
                     block,
                 };
@@ -170,7 +173,7 @@ mod tests {
             }
         }
         assert_eq!(first, flat_patch(seed, -1, -1));
-        for (name, range) in [("sand", 35..=62), ("dirt", 22..=55), ("clay", 1..=8), ("gravel", 3..=15)] {
+        for (name, range) in [("sand", 35..=45), ("dirt", 40..=55), ("clay", 1..=8), ("gravel", 3..=15)] {
             let block = state(name);
             let coverage = map.iter().filter(|&&id| id == block).count() * 100 / map.len();
             assert!(range.contains(&coverage), "{name}: {coverage}%");

@@ -3097,7 +3097,7 @@ impl Terrain {
     /// на глубине обычно один слой прямо на камне. На переходе в 8–10
     /// блоков воды толстый грунт тянется дальше тонкого [проверить].
     #[cfg(not(seedmap_core))]
-    fn seabed(&self, column: &Column, x: i32, z: i32, depth: i32) -> Option<&'static str> {
+    pub(super) fn seabed(&self, column: &Column, x: i32, z: i32, depth: i32) -> Option<&'static str> {
         let water = SEA - column.height;
         if depth >= 8 || (water > 10 && depth > 0) {
             return None;

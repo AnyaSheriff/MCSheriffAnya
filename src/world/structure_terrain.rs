@@ -145,16 +145,30 @@ fn adapt(terrain: &Terrain, chunk: &mut super::Chunk, cx: i32, cz: i32, ground: 
             let top = height(ground, x, z, beards);
             let mut column = ground.column(x, z);
             column.height = top;
+            let submerged = terrain.preview() && old < super::terrain::SEA && top < super::terrain::SEA;
             for y in old.min(beard.floor) - FALLOFF..=old.max(beard.ceiling) + FALLOFF {
                 let density = ground.density(x, y, z, old);
                 let solid = beard.density(density, old, y, weight) > 0.0;
                 let inside = weight == 1.0 && (beard.floor..=beard.ceiling).contains(&y);
                 let state = if solid && (density <= 0.0 || (top - 3..=top).contains(&y)) {
                     // Покров — по биому, включая песок в пустыне.
-                    let name = terrain.surface(&column, x, y, z, top - y).unwrap_or("stone");
+                    let name = if submerged {
+                        // На краю насыпи оставляем нетронутые пятна на дне.
+                        if top == old && density > 0.0 { continue; }
+                        terrain.seabed(&column, x, z, top - y)
+                    } else {
+                        terrain.surface(&column, x, y, z, top - y)
+                    }.unwrap_or("stone");
                     crate::blocks::state_from_text(name).unwrap_or(super::AIR)
                 } else if !solid && (density > 0.0 || inside || y == old + 1 && old != top) {
-                    super::AIR
+                    if submerged && y > top && y <= super::terrain::SEA {
+                        // Не вырезаем воздух под водой. Сверху остаётся прежняя
+                        // вода или лёд, в углублении вода доходит до нового дна.
+                        if y > old { continue; }
+                        super::terrain::block_named("water")
+                    } else {
+                        super::AIR
+                    }
                 } else {
                     continue;
                 };
@@ -219,6 +233,39 @@ mod tests {
         assert!(raised_outside > 5, "земля должна подниматься и за рамкой дома");
         let cut = Beard { floor: base - 4, ..beard };
         assert_eq!(height(&ground, -174, 342, &[cut]), base - 5);
+    }
+
+    #[test]
+    fn submerged_foundations_keep_the_water_column_and_ice() {
+        use super::super::{Chunk, terrain::{SEA, block_named}};
+        let terrain = Terrain::new(37, Style::Smooth).with_preview(true);
+        let ground = Ground::new(&terrain);
+        let (water, ice, clay) = (block_named("water"), block_named("ice"), block_named("clay"));
+        let old = SEA - 3;
+        let mut chunk = Chunk::new();
+        for x in 0..16 {
+            for z in 0..16 {
+                ground.columns.borrow_mut().insert((x, z), Column::flat(old));
+                for y in old - 6..=old { chunk.put_generated(x, y, z, clay, true); }
+                for y in old + 1..SEA { chunk.put_generated(x, y, z, water, true); }
+                chunk.put_generated(x, SEA, z, ice, true);
+            }
+        }
+        let beard = Beard { bounds: [7, 7, 9, 9], floor: old - 2, ceiling: SEA + 2 };
+        let mut unchanged = chunk.clone();
+        adapt(&terrain, &mut unchanged, 0, 0, &ground, &[Beard { floor: old + 1, ..beard }]);
+        assert_eq!(unchanged.block(8, old, 8), clay);
+        adapt(&terrain, &mut chunk, 0, 0, &ground, &[beard]);
+        for x in 0..16 {
+            for z in 0..16 {
+                let top = height(&ground, x, z, &[beard]);
+                assert_eq!(chunk.block(x, SEA, z), ice);
+                for y in top + 1..SEA {
+                    assert_eq!(chunk.block(x, y, z), water, "разрыв в ({x},{y},{z})");
+                }
+            }
+        }
+        assert_eq!(chunk.block(8, old - 2, 8), water);
     }
 
     #[test]

@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::blocks;
+use super::terrain::SEA;
 
 #[cfg(not(seedmap_core))]
 #[path = "village_population.rs"]
@@ -372,10 +373,52 @@ fn turn(a: i32, b: i32, turns: u8) -> (i32, i32) {
     }
 }
 
+/// Высота берега для домов и улиц. Над водой дорога проходит по настилу.
+/// На пяти участках деревень 26.3 у тайги и равнин доски над водой лежали
+/// на Y=62. Вики, Village: «wooden planks» (https://minecraft.wiki/w/Village).
+/// Точная форма мостков на поворотах и в саванне [проверить].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Street {
+    Land(i32),
+    Water,
+}
+
+impl Street {
+    fn at(surface: i32, original: i32, preview: bool) -> Self {
+        // Одинокий навес над пещерой может иметь низкую опору, но оставаться сухим.
+        if preview && surface < SEA && original < SEA { Self::Water } else { Self::Land(surface) }
+    }
+
+    fn level(self, offset: i32) -> i32 {
+        match self {
+            Self::Land(y) => y + offset,
+            Self::Water => SEA,
+        }
+    }
+}
+
+fn road_layer(template: &Template, x: i32, z: i32) -> Option<i32> {
+    (0..template.height).find(|&y| {
+        let Cell::Block(index) = template.cell(x, y, z) else { return false };
+        let name = blocks::block_at_state(template.states[0][index as usize]).unwrap_or("");
+        matches!(name, "dirt_path" | "smooth_sandstone") || name.ends_with("_planks") || name.ends_with("_stairs")
+    })
+}
+
+fn bridge(kind: Kind) -> i32 {
+    let name = match kind {
+        Kind::Plains => "oak_planks",
+        Kind::Desert => "smooth_sandstone",
+        Kind::Savanna => "acacia_planks",
+        Kind::Taiga | Kind::Snowy => "spruce_planks",
+    };
+    blocks::state_by_name(name).expect("материал деревенской переправы")
+}
+
 /// Раскладка деревни со стартом в этом чанке: раскладка оригинала по
 /// случаю, повёрнутая на случайную четверть; дома — от улицы у двери,
 /// прочие rigid-куски — от земли `ground(x, z)` со снятым смещением.
-pub fn plan(seed: i64, kind: Kind, chunk_x: i32, chunk_z: i32, ground: &dyn Fn(i32, i32) -> i32) -> Vec<Placed> {
+pub(super) fn plan(seed: i64, kind: Kind, chunk_x: i32, chunk_z: i32, ground: &dyn Fn(i32, i32) -> Street) -> Vec<Placed> {
     let Some(library) = library(kind) else {
         return Vec::new();
     };
@@ -410,13 +453,13 @@ pub fn plan(seed: i64, kind: Kind, chunk_x: i32, chunk_z: i32, ground: &dyn Fn(i
             let mut ring = Vec::new();
 
             for x in bounds[0] - 1..=bounds[2] + 1 {
-                ring.push(ground(x, bounds[1] - 1));
-                ring.push(ground(x, bounds[3] + 1));
+                ring.push(ground(x, bounds[1] - 1).level(0));
+                ring.push(ground(x, bounds[3] + 1).level(0));
             }
 
             for z in bounds[1]..=bounds[3] {
-                ring.push(ground(bounds[0] - 1, z));
-                ring.push(ground(bounds[2] + 1, z));
+                ring.push(ground(bounds[0] - 1, z).level(0));
+                ring.push(ground(bounds[2] + 1, z).level(0));
             }
 
             ring.sort_unstable();
@@ -439,15 +482,9 @@ pub fn plan(seed: i64, kind: Kind, chunk_x: i32, chunk_z: i32, ground: &dyn Fn(i
         if template.rigid { continue; }
         for b in 0..template.length {
             for a in 0..template.width {
-                for y in 0..template.height {
-                    if let Cell::Block(index) = template.cell(a, y, b) {
-                        let name = blocks::block_at_state(template.states[0][index as usize]).unwrap_or("");
-                        if matches!(name, "dirt_path" | "smooth_sandstone") || name.ends_with("_planks") || name.ends_with("_stairs") {
-                            let (dx, dz) = turn(a, b, piece.turns);
-                            roads.push((piece.origin.0 + dx, piece.origin.2 + dz, y));
-                            break;
-                        }
-                    }
+                if let Some(y) = road_layer(template, a, b) {
+                    let (dx, dz) = turn(a, b, piece.turns);
+                    roads.push((piece.origin.0 + dx, piece.origin.2 + dz, y));
                 }
             }
         }
@@ -457,6 +494,7 @@ pub fn plan(seed: i64, kind: Kind, chunk_x: i32, chunk_z: i32, ground: &dyn Fn(i
         let template = &library.templates[piece.template];
         if !template.rigid || !template.key.contains("/houses/") { continue; }
         let mut attachment = None;
+        let mut lowest_door = None;
         for y in 1..template.height {
             for b in 0..template.length {
                 for a in 0..template.width {
@@ -466,6 +504,7 @@ pub fn plan(seed: i64, kind: Kind, chunk_x: i32, chunk_z: i32, ground: &dyn Fn(i
                     // Верхняя половина той же двери не задаёт высоту пола.
                     if let Cell::Block(below) = template.cell(a, y - 1, b)
                         && blocks::block_at_state(template.states[0][below as usize]) == Some(name) { continue; }
+                    lowest_door.get_or_insert(y);
                     let (dx, dz) = turn(a, b, piece.turns);
                     let (x, z) = (piece.origin.0 + dx, piece.origin.2 + dz);
                     for &(rx, rz, ry) in &roads {
@@ -477,7 +516,11 @@ pub fn plan(seed: i64, kind: Kind, chunk_x: i32, chunk_z: i32, ground: &dyn Fn(i
             }
         }
         if let Some((_, x, z, road_y, door_y)) = attachment {
-            piece.origin.1 = ground(x, z) + road_y - (door_y - 1);
+            // Дверь на балконе иногда ближе к дороге, но к настилу
+            // должен выходить первый этаж.
+            let surface = ground(x, z);
+            let entrance = if surface == Street::Water { lowest_door.unwrap_or(door_y) } else { door_y };
+            piece.origin.1 = surface.level(road_y) - (entrance - 1);
         }
     }
 
@@ -490,9 +533,8 @@ pub enum Put {
 }
 
 /// Кладёт куски деревни в чанк `chunk` (мировые x0, z0, x1, z1). `ground` —
-/// высота верхнего блока рельефа в столбце. Вызывающий отбрасывает клетки
-/// вне чанка сам.
-pub fn paint(kind: Kind, pieces: &[Placed], chunk: [i32; 4], ground: &dyn Fn(i32, i32) -> i32, put: &mut dyn FnMut(Put)) {
+/// поверхность с учётом подгонки грунта под дома.
+pub(super) fn paint(kind: Kind, pieces: &[Placed], chunk: [i32; 4], ground: &dyn Fn(i32, i32) -> Street, put: &mut dyn FnMut(Put)) {
     let Some(library) = library(kind) else {
         return;
     };
@@ -515,7 +557,7 @@ pub fn paint(kind: Kind, pieces: &[Placed], chunk: [i32; 4], ground: &dyn Fn(i32
                         continue;
                     }
 
-                    let floor = ground(x, z);
+                    let Street::Land(floor) = ground(x, z) else { continue };
                     let dice = roll(i64::from(piece.origin.0), x, z, (piece.origin.2 as u64) ^ 0x4A7);
 
                     if (dice % 100) as u8 >= HAY[0][row][column] {
@@ -551,7 +593,16 @@ pub fn paint(kind: Kind, pieces: &[Placed], chunk: [i32; 4], ground: &dyn Fn(i32
                     continue;
                 }
 
-                let surface = ground(x, z);
+                let street = ground(x, z);
+                if !template.rigid && street == Street::Water {
+                    // Воздух по краям образца не должен вырезать полости
+                    // в воде. Над водой продолжается только полотно дороги.
+                    if road_layer(template, a, bb).is_some() {
+                        put(Put::Block(x, SEA, z, bridge(kind)));
+                    }
+                    continue;
+                }
+                let surface = street.level(0);
                 let base = if template.rigid { piece.origin.1 } else { surface };
 
                 for y in 0..template.height {
@@ -574,7 +625,7 @@ pub fn paint(kind: Kind, pieces: &[Placed], chunk: [i32; 4], ground: &dyn Fn(i32
 type Cache<K, V> = OnceLock<Mutex<HashMap<K, Arc<V>>>>;
 
 /// Раскладка деревни — одна на старт, хранится, пока мир жив.
-fn plan_cached(terrain: &super::terrain::Terrain, kind: Kind, chunk_x: i32, chunk_z: i32) -> Arc<Vec<Placed>> {
+pub(super) fn plan_cached(terrain: &super::terrain::Terrain, kind: Kind, chunk_x: i32, chunk_z: i32) -> Arc<Vec<Placed>> {
     static CACHE: Cache<(i64, u8, Kind, i32, i32), Vec<Placed>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (terrain.seed(), terrain.generation_profile(), kind, chunk_x, chunk_z);
@@ -584,7 +635,7 @@ fn plan_cached(terrain: &super::terrain::Terrain, kind: Kind, chunk_x: i32, chun
     }
 
     let source = super::structure_terrain::Ground::new(terrain);
-    let ground = |x: i32, z: i32| source.supported_height(x, z);
+    let ground = |x, z| Street::at(source.supported_height(x, z), source.height(x, z), terrain.preview());
     let pieces = Arc::new(plan(terrain.seed(), kind, chunk_x, chunk_z, &ground));
 
     cache.lock().unwrap_or_else(|poison| poison.into_inner()).insert(key, pieces.clone());
@@ -632,6 +683,18 @@ pub(super) fn beards_near(terrain: &super::terrain::Terrain, cx: i32, cz: i32) -
 /// Кладёт в сложенный чанк обычного мира куски ближних деревень — после
 /// рельефа, деревьев и растительности (дома вытесняют траву и цветы).
 #[cfg(not(seedmap_core))]
+pub(super) fn street(
+    terrain: &super::terrain::Terrain,
+    ground: &super::structure_terrain::Ground<'_>,
+    beards: &[super::structure_terrain::Beard],
+    x: i32,
+    z: i32,
+) -> Street {
+    let y = super::structure_terrain::street_height(ground, x, z, beards);
+    Street::at(y, ground.height(x, z), terrain.preview())
+}
+
+#[cfg(not(seedmap_core))]
 pub(super) fn build(generator: &super::Generator, chunk: &mut super::Chunk, chunk_x: i32, chunk_z: i32) {
     let super::Generator::Normal(terrain) = generator else {
         return;
@@ -642,7 +705,7 @@ pub(super) fn build(generator: &super::Generator, chunk: &mut super::Chunk, chun
         let pieces = plan_cached(terrain, kind, start_x, start_z);
         let source = super::structure_terrain::Ground::new(terrain);
         let beards = super::structure_terrain::near(terrain, chunk_x, chunk_z);
-        let ground = |x: i32, z: i32| super::structure_terrain::street_height(&source, x, z, &beards);
+        let ground = |x, z| street(terrain, &source, &beards, x, z);
 
         paint(kind, &pieces, [x0, z0, x0 + 15, z0 + 15], &ground, &mut |Put::Block(x, y, z, state)| {
             // Вики, Grass Block: «covered by any opaque blocks». Поздний
@@ -772,7 +835,7 @@ mod tests {
             }
         }
 
-        let pieces = plan(7, Kind::Plains, 10, -3, &|_, _| 64);
+        let pieces = plan(7, Kind::Plains, 10, -3, &|_, _| Street::Land(64));
         assert!(pieces.len() > 10);
     }
 
@@ -805,10 +868,10 @@ mod tests {
         let mut totals: HashMap<&'static str, f64> = HashMap::new();
 
         for at in 0..runs {
-            let pieces = plan(1_000 + at, Kind::Plains, 0, 0, &|_, _| 64);
+            let pieces = plan(1_000 + at, Kind::Plains, 0, 0, &|_, _| Street::Land(64));
             let mut cells = HashMap::new();
 
-            paint(Kind::Plains, &pieces, [-200, -200, 200, 200], &|_, _| 64, &mut |Put::Block(x, y, z, state)| {
+            paint(Kind::Plains, &pieces, [-200, -200, 200, 200], &|_, _| Street::Land(64), &mut |Put::Block(x, y, z, state)| {
                 cells.insert((x, y, z), state);
             });
 
@@ -881,9 +944,72 @@ mod taiga_measurement_tests {
     use super::*;
 
     #[test]
+    fn street_bridges_only_paint_the_deck_at_water_level() {
+        assert_eq!(Street::at(48, 48, false), Street::Land(48));
+        assert_eq!(Street::at(48, 70, true), Street::Land(48));
+        assert_eq!(Street::at(SEA, SEA, true), Street::Land(SEA));
+        assert_eq!(Street::at(65, 48, true), Street::Land(65));
+        let wet = |_, _| Street::at(48, 48, true);
+        for (kind, name) in [
+            (Kind::Plains, "oak_planks"),
+            (Kind::Taiga, "spruce_planks"),
+            (Kind::Desert, "smooth_sandstone"),
+            (Kind::Savanna, "acacia_planks"),
+        ] {
+            let lib = library(kind).unwrap();
+            let mut pieces = plan(42, kind, -1, 0, &wet);
+            pieces.retain(|p| p.template == HAY_PILE || !lib.templates[p.template].rigid);
+            let mut whole = HashMap::new();
+            paint(kind, &pieces, [-200, -200, 200, 200], &wet, &mut |Put::Block(x, y, z, state)| {
+                assert_eq!(y, SEA);
+                assert_eq!(blocks::block_at_state(state), Some(name));
+                whole.insert((x, z), state);
+            });
+            assert!(!whole.is_empty(), "нет переправы {kind:?}");
+            let mut halves = HashMap::new();
+            for bounds in [[-200, -200, -17, 200], [-16, -200, 200, 200]] {
+                paint(kind, &pieces, bounds, &wet, &mut |Put::Block(x, _, z, state)| {
+                    assert!((bounds[0]..=bounds[2]).contains(&x));
+                    halves.insert((x, z), state);
+                });
+            }
+            assert_eq!(whole, halves);
+        }
+    }
+
+    #[test]
+    fn coastal_doors_follow_the_bridge_instead_of_the_seabed() {
+        let lib = library(Kind::Taiga).unwrap();
+        let mut turns = std::collections::HashSet::new();
+        for seed in 0..32 {
+            let pieces = plan(seed, Kind::Taiga, -5, 7, &|_, _| Street::Water);
+            if !turns.insert(pieces[0].turns) { continue; }
+            let mut doors = 0;
+            for piece in pieces {
+                if piece.template == HAY_PILE { continue; }
+                let t = &lib.templates[piece.template];
+                if !t.rigid || !t.key.contains("/houses/") { continue; }
+                let is_door = |cell| match cell {
+                    Cell::Block(i) => blocks::block_at_state(t.states[0][i as usize]).is_some_and(|s| s.ends_with("_door")),
+                    _ => false,
+                };
+                let entry = (1..t.height).find(|&y| {
+                    (0..t.length).any(|b| (0..t.width).any(|a| is_door(t.cell(a, y, b)) && !is_door(t.cell(a, y - 1, b))))
+                });
+                if let Some(y) = entry {
+                    assert_eq!(piece.origin.1 + y, SEA + 1, "порог {}", t.key);
+                    doors += 1;
+                }
+            }
+            assert!(doors > 0);
+        }
+        assert_eq!(turns.len(), 4);
+    }
+
+    #[test]
     fn taiga_plan_paints_the_same_across_negative_chunk_borders() {
         for seed in 0..4 {
-            let ground = |x: i32,z: i32| 70+(x+z).div_euclid(32);
+            let ground = |x: i32,z: i32| Street::Land(70+(x+z).div_euclid(32));
             let pieces = plan(seed,Kind::Taiga,-1,-1,&ground);
             let mut whole = HashMap::new();
             let reach = RADIUS_CHUNKS*16;
@@ -912,7 +1038,7 @@ mod taiga_measurement_tests {
         for t in &lib.templates { assert_eq!(t.cells.len(),(t.width*t.length*t.height) as usize); }
         let mut rotations = std::collections::HashSet::new();
         for seed in 0..32 {
-            let pieces = plan(seed,Kind::Taiga,-5,7,&|_,_| 70);
+            let pieces = plan(seed,Kind::Taiga,-5,7,&|_,_| Street::Land(70));
             assert_eq!(pieces.len(),lib.layouts[0].len());
             rotations.insert(pieces[0].turns);
             assert!(pieces.iter().all(|p| p.bounds[0]<=p.bounds[2] && p.bounds[1]<=p.bounds[3]));

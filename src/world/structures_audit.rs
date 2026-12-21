@@ -26,7 +26,7 @@ fn description(marker: seedmap::Marker, generator: &Generator) -> Value {
                 0 => {
                     let (_, _, kind) = village::start_in(t, cx.div_euclid(village::SPACING), cz.div_euclid(village::SPACING)).unwrap();
                     out["kind"] = json!(format!("village_{}", kind.name()));
-                    let pieces = village::plan(t.seed(), kind, cx, cz, &|x,z| ground.supported_height(x,z));
+                    let pieces = village::plan_cached(t, kind, cx, cz);
                     out["pieces"] = json!(pieces.len());
                     out["piece_records"] = json!(village::audit_pieces(kind, &pieces));
                     out["footprints"] = json!(pieces.iter().map(|p| p.bounds).collect::<Vec<_>>());
