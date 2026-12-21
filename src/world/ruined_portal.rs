@@ -433,7 +433,7 @@ pub(super) fn build(generator: &super::Generator, chunk: &mut super::Chunk, chun
     };
 
     for portal in near(chunk_x, chunk_z, &|x, z| start_in(terrain, x, z)) {
-        paint(terrain.seed(), &portal, chunk, chunk_x, chunk_z);
+        paint(terrain.seed(), &portal, chunk, chunk_x, chunk_z, terrain.preview());
     }
 }
 
@@ -441,7 +441,7 @@ pub(super) fn build(generator: &super::Generator, chunk: &mut super::Chunk, chun
 #[cfg(not(seedmap_core))]
 pub(super) fn build_nether(nether: &super::nether::Nether, chunk: &mut super::Chunk, chunk_x: i32, chunk_z: i32) {
     for portal in near(chunk_x, chunk_z, &|x, z| start_in_nether(nether, x, z)) {
-        paint(nether.seed(), &portal, chunk, chunk_x, chunk_z);
+        paint(nether.seed(), &portal, chunk, chunk_x, chunk_z, false);
     }
 }
 
@@ -579,7 +579,7 @@ fn soft(state: i32) -> bool {
 
 /// Блоки портала в чанке: образец, разлив незеррака, заросли.
 #[cfg(not(seedmap_core))]
-fn paint(seed: i64, portal: &Portal, chunk: &mut super::Chunk, chunk_x: i32, chunk_z: i32) {
+fn paint(seed: i64, portal: &Portal, chunk: &mut super::Chunk, chunk_x: i32, chunk_z: i32, protect_seabed: bool) {
     let template = &library()[portal.template];
     let (sx, sz) = template.footprint(portal.orient);
     let (x0, y0, z0) = portal.origin;
@@ -597,16 +597,23 @@ fn paint(seed: i64, portal: &Portal, chunk: &mut super::Chunk, chunk_x: i32, chu
 
         let (lx, lz) = (x - cx0, z - cz0);
 
+        // Удалённый блок образца и ячейка воздуха одинаково открывают
+        // полость. Под сплошной водой оставляем прежнюю границу дна.
+        let clear = |chunk: &mut super::Chunk| {
+            if !protect_seabed || !super::terrain::supports_sea(chunk, lx, wy, lz) {
+                chunk.put_generated(lx, wy, lz, super::AIR, true);
+            }
+        };
         match cell {
             Cell::Keep => {}
             Cell::Air => {
                 if portal.air_pocket {
-                    chunk.put_generated(lx, wy, lz, super::AIR, true);
+                    clear(chunk);
                 }
             }
             Cell::Block(index) => {
                 let Some(text) = processed(seed, portal, &template.texts[usize::from(index)], (x, wy, z)) else {
-                    chunk.put_generated(lx, wy, lz, super::AIR, true);
+                    clear(chunk);
                     continue;
                 };
                 let turned = template::orient_text(&text, portal.orient);

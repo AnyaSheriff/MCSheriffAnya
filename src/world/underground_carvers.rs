@@ -39,16 +39,6 @@ fn path(key: u64, cx: i32, cz: i32) -> Vec<(f64,f64,f64,f64)> {
     points
 }
 
-// Вики, Ocean: «sea level» (https://minecraft.wiki/w/Ocean).
-// Сохраняем один блок дна под непрерывным столбом воды до поверхности.
-// Отдельный водоём в пещере не должен закрывать проход [проверить].
-fn supports_sea(chunk: &Chunk, x: i32, y: i32, z: i32, palette: &Palette) -> bool {
-    y < terrain::SEA && (y + 1..=terrain::SEA).all(|h| {
-        let above = chunk.block(x, h, z);
-        above == palette.water || h == terrain::SEA && above == palette.ice
-    })
-}
-
 pub(super) fn carve(chunk: &mut Chunk, cx: i32, cz: i32, key: u64, palette: &Palette, protect_seabed: bool) {
     let (bx,bz) = (cx*16,cz*16);
     // 64 блока пути и радиус <3: источники не дальше пяти чанков.
@@ -62,8 +52,7 @@ pub(super) fn carve(chunk: &mut Chunk, cx: i32, cz: i32, key: u64, palette: &Pal
                         if horizontal+((f64::from(wy)+0.5-y)/1.5).powi(2) >= 1.0 { continue; }
                         let here = chunk.block(wx-bx,wy,wz-bz);
                         if here == palette.bedrock || palette.liquid(here) || here == AIR { continue; }
-                        if protect_seabed && (wy == terrain::SEA && here == palette.ice
-                            || supports_sea(chunk, wx-bx, wy, wz-bz, palette)) { continue; }
+                        if protect_seabed && terrain::supports_sea(chunk, wx-bx, wy, wz-bz) { continue; }
                         chunk.put_generated(wx-bx,wy,wz-bz,AIR,true);
                     }
                 }
@@ -125,7 +114,7 @@ mod tests {
         let pool = run(rock.clone(), true);
         for x in 0..16 { for z in 0..16 {
             rock.put_generated(x, 61, z, palette.water, true);
-            let top = if x % 2 == 0 { palette.ice } else { palette.water };
+            let top = if x % 2 == 0 { terrain::block_named("ice") } else { palette.water };
             rock.put_generated(x, terrain::SEA, z, top, true);
         } }
         let sea = run(rock.clone(), true);

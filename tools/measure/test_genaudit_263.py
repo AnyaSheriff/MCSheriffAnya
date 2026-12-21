@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
 import struct
 import tempfile
 import unittest
@@ -10,12 +11,24 @@ import zlib
 
 import numpy as np
 
-from genaudit_263_io import Reader, container, level, packed
+from genaudit_263_io import REPO, Reader, container, level, packed, registry
 from genaudit_263_generate import windows
 from genaudit_263 import analyze, comparison, piece_boxes, batch, layout_metrics
 
 
 class CensusTests(unittest.TestCase):
+    def test_persisted_biome_names_do_not_come_from_surface_materials(self):
+        _, names, _ = registry()
+        terrain = (REPO / 'src/world/terrain.rs').read_text()
+        table = terrain.split('impl Biome {', 1)[1].split('pub fn name(self)', 1)[1].split('\n    }', 1)[0]
+        expected = re.findall(r'=>\s*"([^"]+)"', table)
+        expected.append(re.search(r'pub const AUTUMN_FOREST: &str = "([^"]+)"', terrain)[1])
+        self.assertCountEqual(names, expected)
+        self.assertEqual(names[6:9], ['lukewarm_ocean', 'deep_lukewarm_ocean', 'warm_ocean'])
+        self.assertNotIn('sand', names)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(names[-2:], ['dappled_forest', 'sulfur_caves'])
+
     def test_candidate_spacing_and_coincidence_are_separate_from_count(self):
         candidates=[{'type':'village','chunk':[x,0]} for x in (0,1,2)]
         official=[{'type':'village_plains','chunk':[x,0]} for x in (0,1,3)]

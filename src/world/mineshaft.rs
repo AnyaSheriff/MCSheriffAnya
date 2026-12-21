@@ -732,9 +732,11 @@ pub(super) fn build(generator: &super::Generator, chunk: &mut super::Chunk, chun
 
                 match mark {
                     Mark::Air => {
-                        if here != super::AIR {
-                            chunk.put_generated(lx, y, lz, cave_air, true);
-                        }
+                        // Крыша прохода может упираться в воду за рамкой
+                        // куска. Оставляем только дно, сам проход под ним открыт.
+                        if here == super::AIR { continue; }
+                        if terrain.preview() && super::terrain::supports_sea(chunk, lx, y, lz) { continue; }
+                        chunk.put_generated(lx, y, lz, cave_air, true);
                     }
                     Mark::Planks if !open(x, y, z) => chunk.put_generated(lx, y, lz, wood.planks, true),
                     Mark::Beam(fragile) if !open(x, y, z) && !weak(chunk, (x0, z0), fragile) => chunk.put_generated(lx, y, lz, wood.planks, true),

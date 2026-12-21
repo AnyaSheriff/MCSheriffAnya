@@ -3110,10 +3110,11 @@ impl Terrain {
             if depth != 0 || column.steep || q < bare {
                 return None;
             }
-            return Some(match column.biome {
-                Biome::WarmOcean | Biome::LukewarmOcean | Biome::DeepLukewarmOcean => "sand",
-                _ => "gravel",
-            });
+            // Список имён биомов читает и анализатор сохранений 26.3.
+            // Названия блоков не должны попадать в таблицу Biome::name.
+            let sandy = matches!(column.biome,
+                Biome::WarmOcean | Biome::LukewarmOcean | Biome::DeepLukewarmOcean);
+            return Some(if sandy { "sand" } else { "gravel" });
         }
 
         match column.biome {
@@ -3576,6 +3577,19 @@ fn common() -> &'static Common {
         lava: named("lava"),
         ice: named("ice"),
         bedrock: named("bedrock"),
+    })
+}
+
+/// При вырезании полости оставляем поверхность моря и один блок дна.
+/// Вода в отдельной пещере не должна заглушать проход, а лёд на уровне
+/// моря не прерывает столб (https://minecraft.wiki/w/Ocean, «sea level»).
+#[cfg(not(seedmap_core))]
+pub(super) fn supports_sea(chunk: &super::Chunk, x: i32, y: i32, z: i32) -> bool {
+    if y > SEA { return false; }
+    let c = common();
+    ((y + 1).min(SEA)..=SEA).all(|h| {
+        let state = chunk.block(x, h, z);
+        state == c.water || h == SEA && state == c.ice
     })
 }
 

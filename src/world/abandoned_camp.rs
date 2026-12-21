@@ -337,8 +337,10 @@ pub fn site_in(terrain: &super::terrain::Terrain, region_x: i32, region_z: i32) 
         let size = (library.templates[tent].width, library.templates[tent].length);
         let mut site = Site { chunk: (chunk_x, chunk_z), pivot, turns, base_y: 0, pieces, trees };
         let centre = site.world(size.0 / 2, size.1 / 2);
-        // Низ шатра — верхний блок земли в середине шатра (замер: PosY шатра = высота земли).
-        site.base_y = terrain.column_at(centre.0, centre.1).height;
+        // На отмели важна поверхность воды, иначе палатка и грядки
+        // врезаются в дно. Единая отметка для всех частей до разрезания
+        // по чанкам. В 18 контрольных лагерях низ шатра не ниже Y 62.
+        site.base_y = terrain.column_at(centre.0, centre.1).height.max(super::terrain::SEA);
         Some(Arc::new(site))
     })();
 
@@ -499,7 +501,7 @@ pub(super) fn beards_near(terrain: &super::terrain::Terrain, cx: i32, cz: i32) -
                     bounds: [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)],
                     floor: site.base_y + 1,
                     ceiling: site.base_y + piece.offset.1 + t.height - 1,
-                    keep_water: false,
+                    keep_water: true,
                 });
             }
         }

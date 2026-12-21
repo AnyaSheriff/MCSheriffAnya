@@ -90,6 +90,66 @@ fn assert_identical(ordinary: &Chunk, traced: &Chunk) {
 }
 
 #[test]
+fn submerged_mine_keeps_its_ceiling_and_two_open_blocks() {
+    let generator = Generator::Normal(Terrain::new(SEEDS[0], Style::Vanilla).with_preview(true));
+    let (x, z) = (-1749_i32, 99_i32);
+    let (lx, lz) = (x.rem_euclid(CHUNK_SIZE), z.rem_euclid(CHUNK_SIZE));
+    let mut ceiling = None;
+    let mut checked = false;
+    Chunk::generated_observed(&generator, x.div_euclid(CHUNK_SIZE), z.div_euclid(CHUNK_SIZE), |stage, chunk| {
+        if stage == "dungeons" {
+            assert!(terrain::supports_sea(chunk, lx, 49, lz));
+            let block = chunk.block(lx, 49, lz);
+            assert!(crate::blocks::full_cube(block));
+            ceiling = Some(block);
+        }
+        if matches!(stage, "mineshaft" | "final") {
+            assert_eq!(Some(chunk.block(lx, 49, lz)), ceiling, "{stage}");
+            for y in 47..=48 {
+                assert_eq!(crate::blocks::block_at_state(chunk.block(lx, y, lz)), Some("cave_air"), "{stage}");
+            }
+            checked |= stage == "mineshaft";
+        }
+    });
+    assert!(checked);
+}
+
+#[test]
+fn submerged_structures_keep_a_floor_across_chunk_edges() {
+    // В этих чанках были зазоры под водой у жеод, разрушенных порталов и лагеря.
+    let mut wet = 0;
+    for (seed, cx, cz) in [
+        (SEEDS[0], -48, 57), (SEEDS[1], 11, -15), (SEEDS[0], -25, 58),
+        (SEEDS[1], 9, 16), (SEEDS[0], 20, 54), (SEEDS[0], 21, 54),
+        (SEEDS[0], 20, 55), (SEEDS[0], 21, 55),
+    ] {
+        let generator = Generator::Normal(Terrain::new(seed, Style::Vanilla).with_preview(true));
+        let chunk = Chunk::generated(&generator, cx, cz);
+        for x in 0..CHUNK_SIZE { for z in 0..CHUNK_SIZE {
+            let block = |y| crate::blocks::block_at_state(chunk.block(x, y, z));
+            let mut y = terrain::SEA;
+            while y > MIN_Y && matches!(block(y), Some("water" | "bubble_column" | "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass")) {
+                y -= 1;
+            }
+            if y == terrain::SEA { continue; }
+            wet += 1;
+            assert!(!matches!(block(y), Some("air" | "cave_air" | "void_air")),
+                "вода над воздухом, сид {seed}, чанк ({cx}, {cz}), блок ({x}, {y}, {z})");
+        } }
+    }
+    assert!(wet > 256, "проверено всего {wet} водных столбцов");
+}
+
+#[test]
+fn swamp_camp_path_stays_at_the_waterline() {
+    let generator = Generator::Normal(Terrain::new(1_792_939_653_127_071_019, Style::Vanilla).with_preview(true));
+    let (x, z) = (2009_i32, -886_i32);
+    let chunk = Chunk::generated(&generator, x.div_euclid(CHUNK_SIZE), z.div_euclid(CHUNK_SIZE));
+    let path = chunk.block(x.rem_euclid(CHUNK_SIZE), terrain::SEA, z.rem_euclid(CHUNK_SIZE));
+    assert_eq!(crate::blocks::block_at_state(path), Some("dirt_path"));
+}
+
+#[test]
 fn observer_reads_all_stages_without_changing_flat_chunk() {
     let ordinary = Chunk::generated(&Generator::Flat, 0, 0);
     let mut stages = Vec::new();

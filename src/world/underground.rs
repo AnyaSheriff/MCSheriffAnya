@@ -60,7 +60,7 @@ pub(super) fn dig(generator: &Generator, chunk: &mut Chunk, chunk_x: i32, chunk_
     if !terrain.preview() { carvers::carve(chunk, chunk_x, chunk_z, key, &palette, false); }
 
     for geode in geodes_near(terrain, key, chunk_x, chunk_z) {
-        carve_geode(chunk, chunk_x, chunk_z, &geode, &palette);
+        carve_geode(chunk, chunk_x, chunk_z, &geode, &palette, terrain.preview());
     }
 }
 
@@ -128,7 +128,6 @@ struct Palette {
     deepslate: i32,
     bedrock: i32,
     water: i32,
-    ice: i32,
     lava: i32,
     /// Руда в камне и та же руда в глубинном сланце.
     deep_ores: Vec<(i32, i32)>,
@@ -162,7 +161,6 @@ impl Palette {
             deepslate: named("deepslate"),
             bedrock: named("bedrock"),
             water: named("water"),
-            ice: named("ice"),
             lava: named("lava"),
             deep_ores,
             granite: named("granite"),
@@ -721,7 +719,7 @@ impl Geode {
 
 /// Рисует часть жеоды, попавшую в чанк. Вики: «aquifers ... overridden»;
 /// жидкости заменяются оболочкой, бедрок остаётся.
-fn carve_geode(chunk: &mut Chunk, chunk_x: i32, chunk_z: i32, geode: &Geode, palette: &Palette) {
+fn carve_geode(chunk: &mut Chunk, chunk_x: i32, chunk_z: i32, geode: &Geode, palette: &Palette, protect_seabed: bool) {
     let wobble = Noise::new(scramble(geode.key ^ SALT_NOISE_GEODE) as i64);
     let (cx, cy, cz) = geode.center;
     let (base_x, base_z) = (chunk_x * CHUNK_SIZE, chunk_z * CHUNK_SIZE);
@@ -744,6 +742,11 @@ fn carve_geode(chunk: &mut Chunk, chunk_x: i32, chunk_z: i32, geode: &Geode, pal
                     continue;
                 }
 
+                // Трещина у внешней грани жеоды не должна открывать море.
+                if protect_seabed && layer == GeodeLayer::Hollow
+                    && terrain::supports_sea(chunk, local_x, y, local_z) {
+                    continue;
+                }
                 let state = match layer {
                     GeodeLayer::Hollow => match geode.bud(x, y, z, &wobble) {
                         Some((size, facing)) => crate::blocks::state_from_text(&format!("{}[facing={}]", size, facing))
