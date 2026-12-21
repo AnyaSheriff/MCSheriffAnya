@@ -682,14 +682,42 @@ mod tests {
 #[cfg(all(test, not(seedmap_core)))]
 #[test]
 fn camp_voids_remove_slope_material_in_generated_chunks() {
-    use super::terrain::{Terrain, Style};
+    use super::terrain::{SEA, Style, Terrain};
     let f: serde_json::Value = serde_json::from_str(include_str!("../../testdata/world-profile/genaudit-26.3/overworld-pieces-r3.json")).unwrap();
-    for row in f["camp_terrain_controls"].as_array().unwrap() {
+    let rows = f["camp_terrain_controls"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    for row in rows {
         let generator = super::Generator::Normal(Terrain::new(row["seed"].as_i64().unwrap(), Style::Vanilla).with_preview(true));
         let x = row["point"][0].as_i64().unwrap() as i32;
         let y = row["point"][1].as_i64().unwrap() as i32;
         let z = row["point"][2].as_i64().unwrap() as i32;
         let chunk = super::Chunk::generated(&generator, x.div_euclid(16), z.div_euclid(16));
-        assert_eq!(blocks::block_at_state(chunk.block(x.rem_euclid(16), y, z.rem_euclid(16))), Some("air"), "{row}");
+        let at = |h| chunk.block(x.rem_euclid(16), h, z.rem_euclid(16));
+        // В шести исходных срезах точка на два блока выше пола. На
+        // отмели вместе с полом поднимается и свободный проход.
+        let floor = (y - 2).max(SEA);
+        assert!(blocks::full_cube(at(floor)), "нет опоры на Y {floor}, {row}");
+        for h in [floor + 1, floor + 2] {
+            assert_eq!(blocks::block_at_state(at(h)), Some("air"), "Y {h}, {row}");
+        }
+    }
+}
+
+#[cfg(all(test, not(seedmap_core)))]
+#[test]
+fn beach_camp_has_a_dry_floor_instead_of_suspended_water() {
+    use super::terrain::{Style, Terrain};
+    // В сохранении 26.3 на (326, 879) песок до Y 64, выше воздух.
+    // Наш берег здесь ещё на два блока ниже. Прежде на Y 62 висела
+    // вода над пустотой, пробитой лагерем в толще песка.
+    let terrain = Terrain::new(1_792_932_773_345_722_119, Style::Vanilla).with_preview(true);
+    let site = site_in(&terrain, 21 / SPACING, 55 / SPACING).unwrap();
+    assert_eq!(site.chunk, (21, 55));
+    assert_eq!(site.base_y, 62);
+    let generator = super::Generator::Normal(terrain);
+    let chunk = super::Chunk::generated(&generator, 326 / 16, 879 / 16);
+    for h in 59..=65 {
+        let expected = if h <= 62 { "sand" } else { "air" };
+        assert_eq!(blocks::block_at_state(chunk.block(326 % 16, h, 879 % 16)), Some(expected), "Y {h}");
     }
 }
