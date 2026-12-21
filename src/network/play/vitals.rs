@@ -1774,9 +1774,7 @@ async fn send_base_attributes(stream: &mut Outgoing<'_>, player: &PlayerState) -
 /// `after_event` — пакет сразу за событием прав: звук якоря, отдавшего заряд
 /// (чёрный ящик, anchor-nether).
 pub(super) async fn send_respawn_extras(stream: &mut Outgoing<'_>, shared: &Shared, player: &mut PlayerState, after_event: Option<Vec<u8>>) -> io::Result<()> {
-    let level = shared.ops.lock().expect("права захвачены другим потоком").level_of(&player.uuid);
-
-    send_entity_event(stream, player.entity_id, (24 + level.clamp(0, 4)) as i8).await?;
+    send_op_level(stream, shared, player).await?;
 
     if let Some(body) = after_event {
         write_body(stream, body).await?;
@@ -1804,7 +1802,12 @@ pub(super) async fn send_respawn_extras(stream: &mut Outgoing<'_>, shared: &Shar
 pub(super) async fn send_op_level(stream: &mut Outgoing<'_>, shared: &Shared, player: &PlayerState) -> io::Result<()> {
     let level = shared.ops.lock().expect("права захвачены другим потоком").level_of(&player.uuid);
 
-    send_entity_event(stream, player.entity_id, (24 + level.clamp(0, 4)) as i8).await
+    send_permission_level(stream, player.entity_id, level).await
+}
+
+/// События 24–28 относятся только к собственному игроку, не к наблюдателям.
+pub(super) async fn send_permission_level(stream: &mut Outgoing<'_>, entity_id: i32, level: i32) -> io::Result<()> {
+    send_entity_event(stream, entity_id, (24 + level.clamp(0, 4)) as i8).await
 }
 
 /// Здоровье и опыт заново: клиент после смены измерения знает их заново.

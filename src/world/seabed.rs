@@ -1,0 +1,190 @@
+//! Пятна на мелководье 26.3. В срезах сохранённых миров песок, гравий
+//! и глина образуют округлые участки, обрезанные склоном. Размеры и число
+//! попыток подобраны по ширине пятен и частоте смены материала [проверить].
+
+use super::terrain::{Biome, Column, SEA};
+use super::underground::hash;
+use super::{CHUNK_SIZE, Chunk};
+
+pub(super) fn shallow(height: i32) -> bool {
+    (SEA - 10..SEA).contains(&height)
+}
+
+fn state(name: &str) -> i32 {
+    crate::blocks::state_by_name(name).expect("материал дна есть в таблице")
+}
+
+/// Координаты центра относительно чанка, который сейчас заполняем.
+struct Patch {
+    x: i32,
+    z: i32,
+    radius: i32,
+    half_height: i32,
+    block: i32,
+}
+
+impl Patch {
+    fn intersects(&self) -> bool {
+        let dx = self.x - self.x.clamp(0, CHUNK_SIZE - 1);
+        let dz = self.z - self.z.clamp(0, CHUNK_SIZE - 1);
+        dx * dx + dz * dz <= self.radius * self.radius
+    }
+
+    fn place(&self, chunk: &mut Chunk, column: &impl Fn(i32, i32) -> Column, dirt: i32, clay: i32) {
+        let center = column(self.x, self.z).height;
+        if !shallow(center) {
+            return;
+        }
+
+        // Центр по высоте — первый блок воды. На спуске пятно тоньше,
+        // на подъёме толще. Оно не перепрыгивает на другую полку.
+        let low = center + 1 - self.half_height;
+        let high = center + 1 + self.half_height;
+        let span = |v: i32| (v - self.radius).max(0)..=(v + self.radius).min(CHUNK_SIZE - 1);
+        for z in span(self.z) {
+            for x in span(self.x) {
+                let (dx, dz) = (x - self.x, z - self.z);
+                if dx * dx + dz * dz > self.radius * self.radius {
+                    continue;
+                }
+                let floor = column(x, z);
+                if !shallow(floor.height) || !(low..=high).contains(&floor.height) {
+                    continue;
+                }
+                if matches!(floor.biome, Biome::Swamp | Biome::MangroveSwamp) && self.block != clay {
+                    continue;
+                }
+                // Только непрерывный слой земли. Сохраняем камень, ил,
+                // песчаник и уже отложенные материалы.
+                for y in (low..=floor.height).rev() {
+                    if chunk.block(x, y, z) != dirt {
+                        break;
+                    }
+                    chunk.put_generated(x, y, z, self.block, true);
+                }
+            }
+        }
+    }
+}
+
+/// Каждый чанк видит одни и те же центры с обеих сторон границы. Максимальный
+/// радиус меньше ширины чанка, поэтому достаточно восьми соседей.
+pub(super) fn deposit(
+    chunk: &mut Chunk, seed: i64, chunk_x: i32, chunk_z: i32,
+    column: impl Fn(i32, i32) -> Column,
+) {
+    let (sand, clay, gravel, dirt) = (state("sand"), state("clay"), state("gravel"), state("dirt"));
+    let patches = [(sand, 6, 2), (sand, 6, 2), (sand, 6, 2), (clay, 3, 1), (gravel, 5, 2)];
+    // Общий порядок материалов важен там, где пересеклись пятна разных чанков.
+    for (slot, (block, max_radius, half_height)) in patches.into_iter().enumerate() {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let bits = hash(seed as u64, chunk_x + dx, 0, chunk_z + dz, 0x052a_b200 + slot as u64);
+                let patch = Patch {
+                    x: dx * CHUNK_SIZE + (bits & 15) as i32,
+                    z: dz * CHUNK_SIZE + ((bits >> 4) & 15) as i32,
+                    radius: 2 + ((bits >> 8) % (max_radius - 1)) as i32,
+                    half_height,
+                    block,
+                };
+                if patch.intersects() {
+                    patch.place(chunk, &column, dirt, clay);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shelf(height: impl Fn(i32) -> i32) -> Chunk {
+        let mut chunk = Chunk::new();
+        let (water, dirt) = (state("water"), state("dirt"));
+        for x in 0..CHUNK_SIZE {
+            for z in 0..CHUNK_SIZE {
+                let top = height(x);
+                for y in top - 4..=SEA {
+                    chunk.put_generated(x, y, z, if y > top { water } else { dirt }, true);
+                }
+            }
+        }
+        chunk
+    }
+
+    #[test]
+    fn deposits_end_at_waterline_and_follow_the_local_slope() {
+        let (dirt, sand, clay) = (state("dirt"), state("sand"), state("clay"));
+        let height = |x| match x {
+            4 => SEA,
+            5 => 55,
+            6 => 56,
+            8 => 58,
+            _ => 57,
+        };
+        let mut chunk = shelf(height);
+        let patch = Patch { x: 7, z: 7, radius: 4, half_height: 2, block: sand };
+        chunk.put_generated(8, 57, 7, state("stone"), true);
+        patch.place(&mut chunk, &|x, _| Column::flat(height(x)), dirt, clay);
+        for (x, y, block) in [
+            (4, SEA, dirt), (5, 55, dirt), (6, 56, sand), (6, 57, state("water")),
+            (7, 57, sand), (7, 56, sand), (7, 55, dirt),
+            (8, 58, sand), (8, 57, state("stone")), (8, 56, dirt),
+            (11, 57, sand), (12, 57, dirt),
+        ] {
+            assert_eq!(chunk.block(x, y, 7), block, "x={x}, y={y}");
+        }
+        assert_eq!(chunk.block(11, 57, 8), dirt, "за пределом круга");
+    }
+
+    fn flat_patch(seed: i64, cx: i32, cz: i32) -> Vec<i32> {
+        let mut chunk = shelf(|_| 58);
+        deposit(&mut chunk, seed, cx, cz, |_, _| Column::flat(58));
+        let mut result = Vec::new();
+        for z in 0..CHUNK_SIZE {
+            for x in 0..CHUNK_SIZE {
+                result.push(chunk.block(x, 58, z));
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn patches_are_repeatable_and_cross_negative_chunk_boundaries() {
+        let seed = 100_554_032_945_340;
+        let first = flat_patch(seed, -1, -1);
+        assert_ne!(first, flat_patch(seed + 1, -1, -1));
+        const SIDE: usize = 128;
+        let mut map = vec![0; SIDE * SIDE];
+        for cx in -4..4 {
+            for cz in -4..4 {
+                let blocks = flat_patch(seed, cx, cz);
+                let offset = ((cz + 4) as usize * SIDE + (cx + 4) as usize) * 16;
+                for (z, row) in blocks.chunks_exact(16).enumerate() {
+                    let start = offset + z * SIDE;
+                    map[start..start + 16].copy_from_slice(row);
+                }
+            }
+        }
+        assert_eq!(first, flat_patch(seed, -1, -1));
+        for (name, range) in [("sand", 35..=62), ("dirt", 22..=55), ("clay", 1..=8), ("gravel", 3..=15)] {
+            let block = state(name);
+            let coverage = map.iter().filter(|&&id| id == block).count() * 100 / map.len();
+            assert!(range.contains(&coverage), "{name}: {coverage}%");
+        }
+        // Переход через границу чанка не должен давать сетку швов.
+        for stride in [1, SIDE] {
+            let mut seam = 0;
+            let mut inside = 0;
+            for i in stride..map.len() {
+                let pos = i / stride % SIDE;
+                if pos != 0 && map[i] != map[i - stride] {
+                    if pos.is_multiple_of(16) { seam += 1; } else { inside += 1; }
+                }
+            }
+            assert!((60..=240).contains(&seam), "по швам: {seam}");
+            assert!((1450..=3150).contains(&inside), "внутри: {inside}");
+        }
+    }
+}

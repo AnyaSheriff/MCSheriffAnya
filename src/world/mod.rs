@@ -61,6 +61,7 @@ pub mod trail_ruins;
 pub mod the_end;
 pub mod noise;
 pub mod ocean;
+mod seabed;
 pub mod region;
 pub mod terrain;
 pub mod trees;
@@ -716,6 +717,21 @@ impl Chunk {
                     }
                 }
             }
+        }
+
+        // Центр пятна может быть за краем чанка. Высоту там считаем по
+        // тому же рельефу, без загрузки соседнего чанка и его построек.
+        if let Generator::Normal(terrain) = generator
+            && terrain.preview()
+            && columns.iter().any(|c| seabed::shallow(c.height))
+        {
+            seabed::deposit(&mut chunk, terrain.seed(), chunk_x, chunk_z, |x, z| {
+                if (-1..=CHUNK_SIZE).contains(&x) && (-1..=CHUNK_SIZE).contains(&z) {
+                    at(x, z)
+                } else {
+                    terrain.column_at(chunk_x * CHUNK_SIZE + x, chunk_z * CHUNK_SIZE + z)
+                }
+            });
         }
 
         // Руда и пятна камня — после рельефа и пещер: им надо знать, где

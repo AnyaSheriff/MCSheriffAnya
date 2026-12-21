@@ -36,6 +36,9 @@ check_plugins() {
     python3 "$launcher/check_plugins.py" "${probe[@]}" "${schemas[@]}" "$@"
 }
 
+# При входе и после op/deop клиент получает уровень прав своей сущности.
+python3 tools/protocol-bridge/probe_op_levels.py --binary "$out/hosting-core" --port 27146 "${schemas[@]}"
+
 # Тестируем даже при отсутствии Java в PATH дочернего процесса ядра.
 check_plugins --binary "$out/hosting-core" --first 774 --modes mixed \
   --output "$out/hosting-glibc" --port 27001

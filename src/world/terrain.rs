@@ -1770,7 +1770,14 @@ impl Terrain {
             ..*column
         };
 
-        match self.surface(&surface_column, x, y, z, depth) {
+        // Уступы под навесами тоже бывают ниже уровня моря. Морские отложения
+        // кладём только под настоящей толщей воды, на верхнем уступе столбца.
+        let cover = if self.preview && run_top < SEA && run_top == column.height {
+            self.seabed(&surface_column, x, z, depth)
+        } else {
+            self.surface(&surface_column, x, y, z, depth)
+        };
+        match cover {
             Some(name) if name.contains('[') => crate::blocks::state_from_text(name).unwrap_or_else(|| named("stone")),
             Some(name) => named(name),
             None => self.underground_at(column, x, y, z),
@@ -3080,6 +3087,48 @@ impl Terrain {
         )
     }
 
+    /// Общая толщина грунта по обе стороны берега.
+    #[cfg(not(seedmap_core))]
+    fn soil_quantile(&self, x: i32, z: i32) -> f64 {
+        patch_share(self.detail.octaves(x as f64 / 16.0 + 731.0, z as f64 / 16.0 - 419.0, 2))
+    }
+
+    /// Разрезы сохранённых миров 26.3: на мелководье 2–5 слоёв грунта,
+    /// на глубине обычно один слой прямо на камне. На переходе в 8–10
+    /// блоков воды толстый грунт тянется дальше тонкого [проверить].
+    #[cfg(not(seedmap_core))]
+    fn seabed(&self, column: &Column, x: i32, z: i32, depth: i32) -> Option<&'static str> {
+        let water = SEA - column.height;
+        if depth >= 8 || (water > 10 && depth > 0) {
+            return None;
+        }
+        let q = self.soil_quantile(x, z);
+        let soil = beach_sand_depth(q);
+        if water > 5 + soil {
+            // На крутых склонах и в тонких местах грунт не закрывает породу.
+            let bare = if water >= 16 { 0.045 } else { 0.04 };
+            if depth != 0 || column.steep || q < bare {
+                return None;
+            }
+            return Some(match column.biome {
+                Biome::WarmOcean | Biome::LukewarmOcean | Biome::DeepLukewarmOcean => "sand",
+                _ => "gravel",
+            });
+        }
+
+        match column.biome {
+            Biome::Beach | Biome::SnowyBeach | Biome::Desert | Biome::WarmOcean => {
+                if depth < soil { Some("sand") }
+                else { (depth < beach_base_depth(q)).then_some("sandstone") }
+            }
+            Biome::StonyShore => (depth == 0 && q > 0.9).then_some("gravel"),
+            Biome::MangroveSwamp if q > 0.22 => (depth < soil).then_some("mud"),
+            // Песок, гравий и глина заменяют землю отдельными пятнами
+            // после заполнения столбцов, когда видна форма дна вокруг.
+            _ => (depth < soil).then_some("dirt"),
+        }
+    }
+
     /// Чем укрыт биом сверху: запись блока на такой глубине от поверхности.
     /// `None` — значит, дальше идёт камень. Пятна (подзол, лёд, кальцит,
     /// дно рек) решает мелкий шум по месту, полосы терракоты — высота.
@@ -3091,10 +3140,9 @@ impl Terrain {
         let patch = || self.detail.octaves(x as f64 / 9.0 + 131.0, z as f64 / 9.0 - 77.0, 2);
         // Материал и толщина покрова — разные поля: отбор песчаных пятен
         // не должен одновременно отбирать только толстые слои песка.
-        let beach_depth = || patch_share(self.detail.octaves(
-            x as f64 / 16.0 + 731.0, z as f64 / 16.0 - 419.0, 2));
+        let beach_depth = || self.soil_quantile(x, z);
 
-        // Под водой трава не растёт. Доли и толщина слоёв дна — по переписи
+        // Старые профили и внутренние уступы. Доли и толщина слоёв — по переписи
         // мира оригинала (`tools/measure/seabed_census.py`): у моря гравий
         // в один слой прямо на камне, у тёплых морей песок, у рек гравий,
         // песок и земля вперемешку, у болот земля, в озёрцах суши — земля
@@ -3538,6 +3586,38 @@ fn named(name: &str) -> i32 {
 #[cfg(all(test, not(seedmap_core)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submerged_cover_transitions_from_soil_to_a_single_deep_layer() {
+        let terrain = Terrain::smooth(37).with_preview(true);
+        let at = |biome, water, depth, x| {
+            let column = Column { biome, ..Column::flat(SEA - water) };
+            terrain.seabed(&column, x, -47, depth)
+        };
+        let mut gravel = 0;
+        for x in -256..256 {
+            let q = terrain.soil_quantile(x, -47);
+            let soil = beach_sand_depth(q);
+            for biome in [Biome::River, Biome::ColdOcean, Biome::LukewarmOcean] {
+                assert_eq!(at(biome, 5 + soil, soil - 1, x), Some("dirt"));
+                assert_eq!(at(biome, 5 + soil, soil, x), None);
+                assert_eq!(at(biome, 6 + soil, 1, x), None);
+            }
+            for biome in [Biome::Beach, Biome::SnowyBeach, Biome::WarmOcean] {
+                assert_eq!(at(biome, 2, soil - 1, x), Some("sand"));
+                assert_eq!(at(biome, 2, soil, x), Some("sandstone"));
+                assert_eq!(at(biome, 2, beach_base_depth(q), x), None);
+            }
+            let cold = at(Biome::ColdOcean, 18, 0, x);
+            assert!(matches!(cold, None | Some("gravel")));
+            gravel += i32::from(cold.is_some());
+            for biome in [Biome::WarmOcean, Biome::LukewarmOcean, Biome::DeepLukewarmOcean] {
+                assert_eq!(at(biome, 18, 0, x), cold.map(|_| "sand"));
+                assert_eq!(at(biome, 18, 1, x), None);
+            }
+        }
+        assert!(gravel >= 450, "не сплошное дно на глубине: {gravel}/512");
+    }
 
     /// Независимый контроль формы в готовых чанках: биомы и природный верх,
     /// а не совпадение координат с оригиналом. Границы — перепись регионов,

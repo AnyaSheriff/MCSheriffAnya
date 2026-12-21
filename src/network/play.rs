@@ -1119,12 +1119,8 @@ async fn enter_world(
             players.set_main_hand(&player.uuid, look.main_hand);
         }
 
-        // Дерево команд: без него клиент не знает, что можно вводить после косой
-        // черты, и не подсказывает.
-        player.net.command_protocol = stream.stream().client_version().protocol();
-        let access = command_access(shared, &player.uuid);
-        send_commands(stream, shared, &player.uuid, access.1).await?;
-        player.net.command_access = Some(access);
+        player.net.command_protocol = stream.client_version().protocol();
+        sync_command_access(stream, shared, player).await?;
         let recipes = crate::stonecutter::recipe_packet_for_client(shared.catalog(), stream.client_version(), None);
         write_body(stream, recipes).await?;
 
@@ -4033,15 +4029,27 @@ fn command_access(shared: &Shared, who: &[u8; 16]) -> (i32, bool, usize) {
     (level, may_tnt, crate::plugins::command_generation())
 }
 
-async fn send_commands(stream: &mut Outgoing<'_>, shared: &Shared, who: &[u8; 16], may_tnt: bool) -> io::Result<()> {
-    let level = shared.ops.lock().expect("права").level_of(who);
-    let protocol = stream.stream().client_version().protocol();
+/// Для F3+F4 клиенту нужен уровень прав своей сущности. Одного дерева команд
+/// недостаточно. Фиксируем отправленный допуск только после обоих пакетов.
+async fn sync_command_access(stream: &mut Outgoing<'_>, shared: &Shared, player: &mut PlayerState) -> io::Result<()> {
+    let who = &player.uuid;
+    let access @ (level, may_tnt, _) = command_access(shared, who);
+    if player.net.command_access == Some(access) {
+        return Ok(());
+    }
+    if player.net.command_access.map(|previous| previous.0) != Some(level) {
+        vitals::send_permission_level(stream, player.entity_id, level).await?;
+    }
+
+    let protocol = player.net.command_protocol;
     let body = if protocol >= 775 {
         let names = crate::plugins::command_names(shared, who);
         if names.is_empty() { command_tree::packet(level, protocol, may_tnt) }
         else { command_tree::packet_with_plugins(level, protocol, may_tnt, &names) }
     } else { legacy_commands(shared, who, may_tnt) };
-    write_body(stream, body).await
+    write_body(stream, body).await?;
+    player.net.command_access = Some(access);
+    Ok(())
 }
 
 fn legacy_commands(shared: &Shared, who: &[u8; 16], may_tnt: bool) -> Vec<u8> {
@@ -7020,12 +7028,8 @@ async fn read_and_log_play_packets(
         note_criteria(shared, player, &mut criteria_seen);
         send_pending_score(stream, shared, &player.uuid, &mut score_sent).await?;
 
-        // После op/deop или смены плагинов обновляем дерево без переподключения.
-        let access = command_access(shared, &player.uuid);
-        if Some(access) != player.net.command_access {
-            send_commands(stream, shared, &player.uuid, access.1).await?;
-            player.net.command_access = Some(access);
-        }
+        // После op/deop или смены плагинов обновляем допуск без переподключения.
+        sync_command_access(stream, shared, player).await?;
 
         // Поручения от команд: выгнать, перенести. Их отдаёт не то
         // подключение, которого они касаются, поэтому забираем их отсюда.
