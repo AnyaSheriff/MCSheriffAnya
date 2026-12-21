@@ -63,6 +63,8 @@ pub struct Beard {
     /// Низ и верх рамки образца, включительно.
     pub floor: i32,
     pub ceiling: i32,
+    /// Деревенская насыпь сохраняет воду. Пустоты лагеря должны остаться открытыми.
+    pub keep_water: bool,
 }
 
 fn smooth(t: f64) -> f64 {
@@ -94,7 +96,8 @@ impl Beard {
 fn influence(x: i32, z: i32, beards: &[Beard]) -> Option<(Beard, f64)> {
     beards.iter().copied().map(|beard| (beard, beard.weight(x, z)))
         .filter(|(_, weight)| *weight > 0.0)
-        .max_by(|(a, aw), (b, bw)| aw.total_cmp(bw).then(a.floor.cmp(&b.floor)).then(a.ceiling.cmp(&b.ceiling)))
+        .max_by(|(a, aw), (b, bw)| aw.total_cmp(bw).then(a.floor.cmp(&b.floor)).then(a.ceiling.cmp(&b.ceiling))
+            .then(b.keep_water.cmp(&a.keep_water)))
 }
 
 /// Верх после подгонки — из той же плотности, которой заполнен чанк.
@@ -145,7 +148,7 @@ fn adapt(terrain: &Terrain, chunk: &mut super::Chunk, cx: i32, cz: i32, ground: 
             let top = height(ground, x, z, beards);
             let mut column = ground.column(x, z);
             column.height = top;
-            let submerged = terrain.preview() && old < super::terrain::SEA && top < super::terrain::SEA;
+            let submerged = beard.keep_water && old < super::terrain::SEA && top < super::terrain::SEA;
             for y in old.min(beard.floor) - FALLOFF..=old.max(beard.ceiling) + FALLOFF {
                 let density = ground.density(x, y, z, old);
                 let solid = beard.density(density, old, y, weight) > 0.0;
@@ -207,7 +210,7 @@ mod tests {
         let terrain = Terrain::new(1_791_716_133_710_533_940, Style::Vanilla);
         let ground = Ground::new(&terrain);
         let base = ground.height(-176, 340);
-        let beard = Beard { bounds: [-176, 340, -172, 344], floor: base + 8, ceiling: base + 14 };
+        let beard = Beard { bounds: [-176, 340, -172, 344], floor: base + 8, ceiling: base + 14, keep_water: false };
         let generator = super::super::Generator::Normal(Terrain::new(terrain.seed(), Style::Vanilla));
         let mut raised_outside = 0;
         for cx in -12..=-10 {
@@ -251,7 +254,13 @@ mod tests {
                 chunk.put_generated(x, SEA, z, ice, true);
             }
         }
-        let beard = Beard { bounds: [7, 7, 9, 9], floor: old - 2, ceiling: SEA + 2 };
+        let beard = Beard { bounds: [7, 7, 9, 9], floor: old - 2, ceiling: SEA + 2, keep_water: true };
+        let cut = Beard { keep_water: false, ..beard };
+        for overlap in [[beard, cut], [cut, beard]] {
+            let mut camp = chunk.clone();
+            adapt(&terrain, &mut camp, 0, 0, &ground, &overlap);
+            assert_eq!(camp.block(8, old - 2, 8), super::super::AIR);
+        }
         let mut unchanged = chunk.clone();
         adapt(&terrain, &mut unchanged, 0, 0, &ground, &[Beard { floor: old + 1, ..beard }]);
         assert_eq!(unchanged.block(8, old, 8), clay);
@@ -270,7 +279,7 @@ mod tests {
 
     #[test]
     fn beard_adds_below_carves_inside_and_fades_outside() {
-        let beard = Beard { bounds: [0, 0, 8, 8], floor: 75, ceiling: 82 };
+        let beard = Beard { bounds: [0, 0, 8, 8], floor: 75, ceiling: 82, keep_water: false };
         assert!(beard.density(-10.0, 64, 74, 1.0) > 0.0);
         assert!(beard.density(10.0, 85, 75, 1.0) < 0.0);
         assert_eq!(beard.weight(-FALLOFF, 4), 0.0);

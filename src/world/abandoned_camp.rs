@@ -499,6 +499,7 @@ pub(super) fn beards_near(terrain: &super::terrain::Terrain, cx: i32, cz: i32) -
                     bounds: [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)],
                     floor: site.base_y + 1,
                     ceiling: site.base_y + piece.offset.1 + t.height - 1,
+                    keep_water: false,
                 });
             }
         }

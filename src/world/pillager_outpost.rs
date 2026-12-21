@@ -325,6 +325,7 @@ pub(super) fn beards_near(terrain: &super::terrain::Terrain, cx: i32, cz: i32) -
         plan_cached(terrain, sx, sz).iter().map(|piece| super::structure_terrain::Beard {
             bounds: piece.bounds, floor: piece.origin.1,
             ceiling: piece.origin.1 + library().templates[piece.template].height - 1,
+            keep_water: false,
         }).collect::<Vec<_>>()
     }).collect()
 }

@@ -673,7 +673,10 @@ pub(super) fn beards_near(terrain: &super::terrain::Terrain, cx: i32, cz: i32) -
             if piece.template == HAY_PILE { continue; }
             let template = &library.templates[piece.template];
             if template.rigid && template.cells.iter().any(|cell| matches!(cell, Cell::Block(_))) {
-                out.push(super::structure_terrain::Beard { bounds: piece.bounds, floor: piece.origin.1, ceiling: piece.origin.1 + template.height - 1 });
+                out.push(super::structure_terrain::Beard {
+                    bounds: piece.bounds, floor: piece.origin.1, ceiling: piece.origin.1 + template.height - 1,
+                    keep_water: terrain.preview(),
+                });
             }
         }
     }
