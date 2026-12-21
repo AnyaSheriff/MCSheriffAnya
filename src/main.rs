@@ -158,6 +158,9 @@ use world::World;
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "--license") {
+        return io::Write::write_all(&mut io::stdout().lock(), include_bytes!("../LICENSE"));
+    }
     if args.get(1).is_some_and(|v| v == "--check-jars") {
         #[cfg(feature = "plugins")]
         return match args.as_slice() {

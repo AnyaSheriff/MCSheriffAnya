@@ -3,7 +3,7 @@ name = "mcsheriffanya"
 default-run = "mcsheriffanya"
 version = "0.2.11-alpha"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 description = "A Minecraft-compatible game server written from scratch in Rust"
 repository = "https://github.com/MCSheriffAnya-Rust/MCSheriffAnya"
 

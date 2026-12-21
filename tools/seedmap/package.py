@@ -12,3 +12,4 @@ worker = glue + "\nconst WASM_BASE64 = " + json.dumps(wasm) + ";\n" + (root / "w
 (dist / "runtime.js").write_text("window.SEEDMAP_WORKER = " + json.dumps(worker, ensure_ascii=False) + ";\n")
 for name in ("index.html", "app.js"):
     shutil.copyfile(root / name, dist / name)
+shutil.copyfile(root.parents[1] / "LICENSE", dist / "LICENSE")

@@ -9,7 +9,7 @@
 [![Java Edition 26.3](https://img.shields.io/badge/Java_Edition-26.3-62B47A?style=for-the-badge&logo=openjdk&logoColor=white)](#что-работает)
 [![Bedrock 26.10–26.13](https://img.shields.io/badge/Bedrock_26.10–26.13-partial-F28C28?style=for-the-badge&logo=xbox&logoColor=white)](#состояние)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-CE422B?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
-[![MIT](https://img.shields.io/badge/Лицензия-MIT-3DA639?style=for-the-badge)](LICENSE)
+[![MITNC-1.0](https://img.shields.io/badge/Лицензия-MITNC--1.0-B45309?style=for-the-badge)](LICENSE)
 
 [![Last commit](https://img.shields.io/github/last-commit/MCSheriffAnya-Rust/MCSheriffAnya?style=flat-square&label=последний%20коммит)](https://github.com/MCSheriffAnya-Rust/MCSheriffAnya/commits/main)
 [![Stars](https://img.shields.io/github/stars/MCSheriffAnya-Rust/MCSheriffAnya?style=flat-square&label=звёзды)](https://github.com/MCSheriffAnya-Rust/MCSheriffAnya/stargazers)
@@ -36,7 +36,7 @@ MCSheriffAnya — независимая реализация серверног
 - **Поддержка Bedrock:** игроки Bedrock Edition 26.10–26.13 заходят прямо в
   ядро с проверкой аккаунта и кроссплеем.
 - **Стек:** Rust (edition 2024), Tokio, Serde, TOML.
-- **Лицензия:** MIT.
+- Исходный код доступен по [MITNC-1.0](LICENSE). Раздел 2 исключает Anthropic и связанных с ней лиц. Для прежних выпусков и сторонних компонентов действуют их собственные условия. Команда `mcsheriffanya --license` выводит полный текст.
 
 ## Что работает
 

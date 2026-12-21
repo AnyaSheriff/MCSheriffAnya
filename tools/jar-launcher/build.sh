@@ -24,6 +24,8 @@ if [[ -n ${MCSA_BUNDLE_CORE:-} ]]; then
   cp -- "$MCSA_BUNDLE_CORE" "$BUILD_DIR/classes/mcsa/linux-x64"
   (cd "$BUILD_DIR/classes/mcsa" && sha256sum linux-x64 | cut -d' ' -f1 > linux-x64.sha256)
 fi
+mkdir -p "$BUILD_DIR/classes/META-INF"
+cp -- ../../LICENSE "$BUILD_DIR/classes/META-INF/LICENSE"
 "$JDK/jar" --create --file "$BUILD_DIR/server.jar" \
   --main-class ru.sheriffanya.launcher.Launcher -C "$BUILD_DIR/classes" .
 mv -- "$BUILD_DIR/server.jar" dist/server.jar

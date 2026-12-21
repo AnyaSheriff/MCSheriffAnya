@@ -3,7 +3,7 @@ name = "mcsa-logreceiver"
 version = "0.1.0"
 edition = "2021"
 description = "Приёмник анонимных отчётов об ошибках серверов MCSheriffAnya"
-license = "MIT"
+license-file = "../../LICENSE"
 publish = false
 
 # Отдельная программа, не часть сервера: собирается сама по себе.

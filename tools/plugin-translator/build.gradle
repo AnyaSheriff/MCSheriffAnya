@@ -53,6 +53,7 @@ def compileTool = tasks.register('compileTool', JavaCompile) {
 tasks.register('buildSdk', Jar) {
     dependsOn copyRuntime, compileTool
     from compileSdk.flatMap { it.destinationDirectory }
+    from('../../LICENSE') { into 'META-INF' }
     archiveFileName = 'mcsa-bukkit.jar'
     destinationDirectory = output
     preserveFileTimestamps = false

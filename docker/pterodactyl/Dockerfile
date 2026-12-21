@@ -25,7 +25,7 @@ ARG VERSION=dev
 LABEL org.opencontainers.image.title="MCSheriffAnya (Pterodactyl / Pelican)" \
       org.opencontainers.image.description="Minecraft-compatible Rust server for hosting panels" \
       org.opencontainers.image.source="https://github.com/AnyaSheriff/MCSheriffAnya" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0" \
       org.opencontainers.image.version="${VERSION}"
 
 # Панели требуют имя container и /home/container; UID 999 — выбор образа.

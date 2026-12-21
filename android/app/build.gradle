@@ -6,6 +6,7 @@ def selectedRuntime = runtimePin.runtimes[selectedAbi]
 def sharedCore = runtimePin.format == 2
 def quoteConfig = { value -> groovy.json.JsonOutput.toJson(value.toString()) }
 def testUpdatePinFile = rootProject.file(providers.gradleProperty('coreUpdateTestPin').getOrElse('runtime-pin.json'))
+def licenseAssets = layout.buildDirectory.dir('generated/license-assets')
 def generatedUpdateAssets = layout.buildDirectory.dir('generated/core-update-test-assets')
 
 android {
@@ -31,7 +32,7 @@ android {
         buildConfigField 'String', 'CORE_MANIFEST_URL', quoteConfig(providers.gradleProperty('coreManifestUrl').getOrElse('https://raw.githubusercontent.com/AnyaSheriff/MCSheriffAnya/android-updates/preview.json'))
     }
     buildFeatures { buildConfig true }
-    sourceSets { androidTest { assets.srcDir generatedUpdateAssets }; main { jniLibs.srcDirs = [providers.gradleProperty('runtimeDir').getOrElse('../runtime')] } }
+    sourceSets { androidTest { assets.srcDir generatedUpdateAssets }; main { assets.srcDir licenseAssets; jniLibs.srcDirs = [providers.gradleProperty('runtimeDir').getOrElse('../runtime')] } }
     packaging { jniLibs { useLegacyPackaging true; keepDebugSymbols += ['**/libmcsa.so', '**/libmcsa_core.so'] } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
     lint { abortOnError true; checkTestSources true }
@@ -55,7 +56,11 @@ tasks.register('checkRuntime') {
         }
     }
 }
-tasks.named('preBuild').configure { dependsOn 'checkRuntime' }
+tasks.register('copyProjectLicense', Sync) {
+    from rootProject.file('../LICENSE')
+    into licenseAssets
+}
+tasks.named('preBuild').configure { dependsOn 'checkRuntime', 'copyProjectLicense' }
 tasks.register('generateCoreUpdateTestFixture') {
     inputs.file testUpdatePinFile
     outputs.dir generatedUpdateAssets

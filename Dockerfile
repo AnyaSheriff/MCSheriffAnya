@@ -25,7 +25,7 @@ ARG VERSION=dev
 LABEL org.opencontainers.image.title="MCSheriffAnya" \
       org.opencontainers.image.description="A Minecraft-compatible game server written from scratch in Rust, with Java and Bedrock support" \
       org.opencontainers.image.source="https://github.com/AnyaSheriff/MCSheriffAnya" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0" \
       org.opencontainers.image.version="${VERSION}"
 
 RUN apt-get update \

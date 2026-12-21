@@ -1,7 +1,7 @@
 # MCSheriffAnya на Minecraft-хостинге
 
-MCSheriffAnya — самостоятельное серверное ядро на Rust с открытым исходным
-кодом и лицензией [MIT](../LICENSE). Java Runtime для запуска не нужен.
+MCSheriffAnya — самостоятельное серверное ядро на Rust. Исходный код доступен
+по лицензии [MITNC-1.0](../LICENSE). Java Runtime для запуска не нужен.
 Проект: https://github.com/AnyaSheriff/MCSheriffAnya.
 Это **альфа**: совместимость с игровыми механиками неполная. Поддерживается
 основная версия Minecraft Java **26.3, протокол 777**; поддержка Bedrock
