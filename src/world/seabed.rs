@@ -161,7 +161,9 @@ mod tests {
             for cz in -4..4 {
                 let blocks = flat_patch(seed, cx, cz);
                 let offset = ((cz + 4) as usize * SIDE + (cx + 4) as usize) * 16;
-                for (z, row) in blocks.chunks_exact(16).enumerate() {
+                let (rows, rest) = blocks.as_chunks::<16>();
+                assert!(rest.is_empty());
+                for (z, row) in rows.iter().enumerate() {
                     let start = offset + z * SIDE;
                     map[start..start + 16].copy_from_slice(row);
                 }
