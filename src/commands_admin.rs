@@ -2373,19 +2373,42 @@ fn seed(ctx: &mut Ctx, rd: &mut Rd) -> R<()> {
 fn version(ctx: &mut Ctx, rd: &mut Rd) -> R<()> {
     rd.finish()?;
 
-    // Сведения о версии 26.1.2 — со снимка оригинала (чёрный ящик, cmd-version).
-    ctx.ok(translate("commands.version.header", vec![]));
-    ctx.ok(translate("commands.version.id", vec![s("26.1.2")]));
-    ctx.ok(translate("commands.version.name", vec![s("26.1.2")]));
-    ctx.ok(translate("commands.version.data", vec![Tag::Int(4790)]));
-    ctx.ok(translate("commands.version.series", vec![s("main")]));
-    ctx.ok(translate("commands.version.protocol", vec![Tag::Int(775), s("0x307")]));
-    ctx.ok(translate("commands.version.build_time", vec![s("Thu Apr 09 13:11:03 MSK 2026")]));
-    ctx.ok(translate("commands.version.pack.resource", vec![s("84.0")]));
-    ctx.ok(translate("commands.version.pack.data", vec![s("101.1")]));
-    ctx.ok(translate("commands.version.stable.yes", vec![]));
-
+    // У подключившегося через переводчик игрока протокол может быть другим.
+    let server = ctx.shared.settings.java_version.expect("версия проверена при запуске");
+    for line in version_messages(server) {
+        ctx.ok(line);
+    }
     Ok(())
+}
+
+fn version_messages(server: mcsa_protocol::JavaVersion) -> Vec<Tag> {
+    use mcsa_protocol::JavaVersion;
+
+    // Снимки ответа консоли на version в часовом поясе Москвы.
+    // Дата относится к сборке игры соответствующего профиля.
+    let metadata = match server {
+        JavaVersion::V26_3 => Some((5023, "Tue Sep 15 14:20:48 MSK 2026", "97.1", "121.0")),
+        JavaVersion::V26_1_2 => Some((4790, "Thu Apr 09 13:11:03 MSK 2026", "84.0", "101.1")),
+        _ => None,
+    };
+    let mut lines = vec![
+        translate("commands.version.header", vec![]),
+        translate("commands.version.id", vec![s(server.name())]),
+        translate("commands.version.name", vec![s(server.name())]),
+    ];
+    if let Some((data, ..)) = metadata {
+        lines.push(translate("commands.version.data", vec![Tag::Int(data)]));
+        lines.push(translate("commands.version.series", vec![s("main")]));
+    }
+    let protocol = server.protocol();
+    lines.push(translate("commands.version.protocol", vec![Tag::Int(protocol), s(&format!("{protocol:#x}"))]));
+    if let Some((_, build_time, resource_pack, data_pack)) = metadata {
+        lines.push(translate("commands.version.build_time", vec![s(build_time)]));
+        lines.push(translate("commands.version.pack.resource", vec![s(resource_pack)]));
+        lines.push(translate("commands.version.pack.data", vec![s(data_pack)]));
+        lines.push(translate("commands.version.stable.yes", vec![]));
+    }
+    lines
 }
 
 /// `reload`: наборов данных у нас нет, перечитывать нечего — только ответ.
@@ -2806,6 +2829,25 @@ fn save_switch(ctx: &mut Ctx, rd: &mut Rd, on: bool) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_reports_the_server_profile_and_matching_pack_formats() {
+        use mcsa_protocol::JavaVersion;
+        let output = |v| version_messages(v).iter().map(render).collect::<Vec<_>>();
+        assert_eq!(output(JavaVersion::V26_3), [
+            "Server version info:", "id = 26.3", "name = 26.3", "data = 5023", "series = main",
+            "protocol = 777 (0x309)", "build_time = Tue Sep 15 14:20:48 MSK 2026",
+            "pack_resource = 97.1", "pack_data = 121.0", "stable = yes",
+        ]);
+        assert_eq!(output(JavaVersion::V26_1_2), [
+            "Server version info:", "id = 26.1.2", "name = 26.1.2", "data = 4790", "series = main",
+            "protocol = 775 (0x307)", "build_time = Thu Apr 09 13:11:03 MSK 2026",
+            "pack_resource = 84.0", "pack_data = 101.1", "stable = yes",
+        ]);
+        assert_eq!(output(JavaVersion::V1_12_2), [
+            "Server version info:", "id = 1.12.2", "name = 1.12.2", "protocol = 340 (0x154)",
+        ]);
+    }
 
     #[test]
     fn admin_reads_and_updates_first_key_with_bom_without_duplicating_it() {

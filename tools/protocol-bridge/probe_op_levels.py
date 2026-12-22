@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Уровни прав и пакеты F3+F4 до и после op/deop. Только временный сервер."""
+"""Версия сервера, права и пакеты F3+F4 до и после op/deop. Только временный сервер."""
 import argparse
 from pathlib import Path
 import struct
@@ -38,6 +38,8 @@ def check_session(binary, work, env, port, schemas, returning):
     session = Check(server, dict(checks=[], commands=[], rows=[]), log)
     try:
         session.wait_log('Готово (', timeout=90)
+        session.console('version', 'id = 26.3', 'data = 5023', 'protocol = 777 (0x309)',
+                        'pack_resource = 97.1', 'pack_data = 121.0')
         for version, nick in ((774, 'AliceTest'), (777, 'BobTest')):
             def factory(sock, table, name=nick, v=version):
                 return Client(sock, table, name, v, session.report['rows'])
@@ -64,6 +66,18 @@ def check_session(binary, work, env, port, schemas, returning):
                 session.pump(6, lambda: peer.has('нет прав'))
                 require(not peer.modes, 'переключатель обошёл снятие прав')
             else:
+                # У сервера один профиль для обоих клиентов, даже когда
+                # ответ в списке серверов учитывает версию входящего клиента.
+                session.phase(f'version-{peer.version}')
+                peer.command('version')
+                session.pump(6, lambda: peer.has('commands.version.stable.yes', 'system_chat'))
+                fields = {'id': b'26.3', 'data': struct.pack('>i', 5023),
+                          'protocol': struct.pack('>i', 777), 'pack.resource': b'97.1', 'pack.data': b'121.0'}
+                for key, value in fields.items():
+                    label = f'commands.version.{key}'.encode()
+                    require(any(label in msg and value in msg for msg in peer.messages()),
+                            f'{peer.version} неверное поле версии сервера: {key}')
+                session.phase(f'gamemode-{peer.version}')
                 peer.command('gamemode survival')
                 session.pump(6, lambda: peer.modes == [0.0])
                 # F3+F4 отправляет отдельный пакет. Повтор того же режима
