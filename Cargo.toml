@@ -5,7 +5,7 @@ version = "0.2.12-alpha"
 edition = "2024"
 license-file = "LICENSE"
 description = "A Minecraft-compatible game server written from scratch in Rust"
-repository = "https://github.com/MCSheriffAnya-Rust/MCSheriffAnya"
+repository = "https://github.com/AnyaSheriff/MCSheriffAnya"
 
 exclude = ["plugins-examples/**"]
 

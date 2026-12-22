@@ -1497,6 +1497,10 @@ impl Terrain {
                 // кроны больше не завышают тайгу у общей границы.
                 Biome::Taiga => density = 0.032,
                 Biome::SnowyTaiga => density = 0.018,
+                // После возврата снега и почвы на склоны место для ели
+                // находится чаще. В сохранениях 26.3 у рощ около 1,5 ствола
+                // на 100 столбцов с учётом расстояния между деревьями.
+                Biome::Grove => density = 0.019,
                 // Старый общий порог 0,045 давал избыток и брёвен, и
                 // листвы в обоих типах старой тайги. Восемь разнесённых
                 // окон подтверждают частоту целых деревьев; кроны и
@@ -1706,6 +1710,25 @@ const DENSEST_FOREST: f64 = 0.06;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_grove_keeps_gaps_between_spruces() {
+        let column = Column { biome: Biome::Grove, ..Column::flat(120) };
+        for seed in [1_792_932_773_345_722_119, 100_554_032_945_340] {
+            let terrain = Terrain::new(seed, super::super::terrain::Style::Vanilla).with_preview(true);
+            let mut count = 0;
+            for x in -128..128 {
+                for z in -128..128 {
+                    if let Some(tree) = terrain.tree_at(&column, x, z) {
+                        assert!(tree_possible(seed, x, z));
+                        assert_eq!(tree.log, "spruce_log");
+                        count += 1;
+                    }
+                }
+            }
+            assert!((850..=1150).contains(&count), "стволов на 256 × 256: {count}");
+        }
+    }
 
     /// В сохранённой переписи обоих семян медиана ствола джунглей в
     /// бамбуковом биоме — один блок. Прореживание кустов вместе с дубами

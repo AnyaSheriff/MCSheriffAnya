@@ -11,9 +11,9 @@
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-CE422B?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![MITNC-1.0](https://img.shields.io/badge/Лицензия-MITNC--1.0-B45309?style=for-the-badge)](LICENSE)
 
-[![Last commit](https://img.shields.io/github/last-commit/MCSheriffAnya-Rust/MCSheriffAnya?style=flat-square&label=последний%20коммит)](https://github.com/MCSheriffAnya-Rust/MCSheriffAnya/commits/main)
-[![Stars](https://img.shields.io/github/stars/MCSheriffAnya-Rust/MCSheriffAnya?style=flat-square&label=звёзды)](https://github.com/MCSheriffAnya-Rust/MCSheriffAnya/stargazers)
-[![Issues](https://img.shields.io/github/issues/MCSheriffAnya-Rust/MCSheriffAnya?style=flat-square&label=задачи)](https://github.com/MCSheriffAnya-Rust/MCSheriffAnya/issues)
+[![Last commit](https://img.shields.io/github/last-commit/AnyaSheriff/MCSheriffAnya?style=flat-square&label=последний%20коммит)](https://github.com/AnyaSheriff/MCSheriffAnya/commits/main)
+[![Stars](https://img.shields.io/github/stars/AnyaSheriff/MCSheriffAnya?style=flat-square&label=звёзды)](https://github.com/AnyaSheriff/MCSheriffAnya/stargazers)
+[![Issues](https://img.shields.io/github/issues/AnyaSheriff/MCSheriffAnya?style=flat-square&label=задачи)](https://github.com/AnyaSheriff/MCSheriffAnya/issues)
 
 [![English](https://img.shields.io/badge/English-read-555555?style=flat-square)](README.md)
 [![Русский](https://img.shields.io/badge/Русский-выбран-0969DA?style=flat-square)](README_ru.md)
@@ -307,8 +307,12 @@ UID/GID `10001:10001` право записи. Настройки Java меня�
 
 Местная сборка: `docker build --build-arg VERSION=dev -t sheriffanya/mcsa:dev .`.
 Если `Cargo.lock` есть, сборка использует его; иначе создаёт перед сборкой
-с `--locked`. Отправка тега `v*` публикует образ с версией без `v` и с тегом
-`latest`. В секретах репозитория нужны `DOCKERHUB_USERNAME` и `DOCKERHUB_TOKEN`.
+с `--locked`. Если в репозитории настроены `DOCKERHUB_USERNAME` и
+`DOCKERHUB_TOKEN`, отправка тега `v*` публикует обычный образ и образ для
+панели с тегами версии, `latest` и `panel`. Без этих настроек и при ручном
+запуске Docker Hub в GitHub Actions собираются архивы для AMD64 и ARM64.
+Перед сохранением архивов проверяются запуск, консоль и запись мира.
+Архивы доступны в результатах сборки семь дней.
 
 ## Настройки
 

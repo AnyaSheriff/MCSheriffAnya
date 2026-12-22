@@ -299,8 +299,12 @@ the firewall. If you change an internal port, update the mapping too.
 
 Build locally with `docker build --build-arg VERSION=dev -t sheriffanya/mcsa:dev .`.
 An existing `Cargo.lock` is used; otherwise the image generates one before the
-locked release build. Tag pushes (`v*`) publish the version without `v` and
-`latest`; configure repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`.
+locked release build. When `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` are
+configured, tag pushes (`v*`) publish the regular and panel images with version
+tags and the `latest` and `panel` aliases. Without those secrets, or on a manual
+run, the Docker Hub workflow builds AMD64 and ARM64 archives. It checks startup,
+console input and world saves before storing the archives in GitHub Actions for
+seven days.
 
 ## Configuration
 
