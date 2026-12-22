@@ -592,6 +592,49 @@ struct Relief {
     cap: f64,
 }
 
+impl Relief {
+    /// В срезах сохранений 26.3 у рек на равнине в середине около восьми
+    /// блоков воды, у рек в ущельях — около двадцати. Ширину и глубину
+    /// оцениваем отдельно. На других сидах границы пойм [проверить].
+    fn inland_river(&mut self, climate: &Climate) {
+        let erosion = climate.erosion;
+        let offset = climate.weirdness.abs();
+        if offset >= 0.25 || climate.continent <= -0.1 || !(-0.48..0.6).contains(&erosion) {
+            return;
+        }
+
+        // В поясе ветреных холмов русло расширяется, но меньше со стороны
+        // высоких гребней. За пределами долины оставляем исходный склон.
+        let upland = smooth_step((climate.continent - 0.3) / 0.2);
+        let gorge = smooth_step((-0.09 - erosion) / 0.25);
+        let plain = smooth_step((erosion - 0.38) / 0.07) * smooth_step((0.59 - erosion) / 0.07);
+        let ridge = smooth_step(climate.weirdness / 0.1);
+        let width = 0.057 - 0.012 * upland + 0.03 * gorge + plain * (0.08 - 0.04 * ridge);
+        let edge = width + 0.05 - offset;
+        if edge <= 0.0 { return; }
+
+        let influence = smooth_step((climate.continent + 0.1) / 0.13)
+            * smooth_step((erosion + 0.48) / 0.21)
+            * smooth_step((0.6 - erosion) / 0.06)
+            * smooth_step(edge / 0.055);
+        let depth = 8.5 + 20.0 * gorge + 1.5 * plain;
+        let distance = offset / width;
+        let bed = SEA as f64 + depth * (distance - 1.0) * (1.0 + 0.5 * distance.min(1.0));
+
+        // Перестраиваем середину русла и выступы над дном. На краю
+        // сохраняем низкие протоки. Небольшой уклон на мелководье убирает
+        // перемычки высотой в один блок после округления уровня земли.
+        let middle = smooth_step((0.065 - offset) / 0.035);
+        let cut = middle.max(smooth_step((self.surface - bed) / 2.5));
+        self.surface -= 0.8 * influence * (1.0 - cut) * smooth_step((erosion - 0.12) / 0.24);
+        let weight = influence * cut;
+        self.surface += (bed - self.surface) * weight;
+        self.wobble += (1.5 - self.wobble) * weight;
+        self.rugged *= 1.0 - weight;
+        self.cap += (bed + 1.5 - self.cap) * weight;
+    }
+}
+
 /// Сетка плотности над участком: значения в узлах через 4 блока по
 /// горизонтали и 8 по высоте. Между узлами плотность интерполируется,
 /// ниже сетки — заведомо камень, выше — заведомо воздух.
@@ -1652,12 +1695,16 @@ impl Terrain {
             surface += (island_height-surface)*island;
             cap += (island_height+12.0-cap).max(0.0)*island;
         }
-        Relief {
+        let mut relief = Relief {
             surface,
             wobble: wobble*(1.0-0.75*island),
             rugged: rugged*(1.0-island),
             cap,
+        };
+        if self.preview && self.style == Style::Vanilla {
+            relief.inland_river(climate);
         }
+        relief
     }
 
     /// Мягкий рельеф «Супер плавности»: основной уровень от континентальности,

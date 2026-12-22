@@ -248,6 +248,89 @@ fn river_mouth_spreads_onto_the_low_banks() {
 }
 
 #[test]
+fn lowland_rivers_have_a_shallower_centre_than_gorges() {
+    // По трём участкам 8×8 чанков на каждом из двух сидов. В готовых
+    // сохранениях 26.3 у оси реки в среднем 7,88 и 20,44 блока воды.
+    let lowland = [[(-32, 0), (-72, -16), (24, 24)], [(40, 0), (112, -32), (56, 80)]];
+    let (n, wet, depth) = shoreline_sample(lowland, |c| {
+        c.weirdness.abs() < 0.018 && c.erosion > 0.0 && c.erosion < 0.35
+            && (0.1..0.43).contains(&c.continent)
+    });
+    let average = f64::from(depth) / f64::from(n);
+    assert!(n > 1200 && wet * 100 >= 98 * n && (6.0..=9.5).contains(&average),
+        "равнина: вода {wet}/{n}, глубина {average}");
+
+    let gorges = [[(-80, 16), (-56, 24), (-96, 40)], [(56, 48), (-32, -80), (-24, -56)]];
+    let (n, wet, depth) = shoreline_sample(gorges, |c| {
+        c.weirdness.abs() < 0.03 && c.erosion > -0.32 && c.erosion < -0.205
+            && c.continent > -0.07 && c.continent < 0.45
+    });
+    let average = f64::from(depth) / f64::from(n);
+    assert!(n > 800 && wet * 100 >= 98 * n && (15.0..=25.0).contains(&average),
+        "ущелье: вода {wet}/{n}, глубина {average}");
+}
+
+#[test]
+fn lowland_rivers_keep_their_shallow_edges() {
+    // Вода в 715 из 946 точек. Средняя глубина с сухими берегами 2,55.
+    let tiles = [[(-72, 0), (-72, -16), (24, 24)], [(40, 0), (64, 80), (56, -32)]];
+    let (n, wet, depth) = shoreline_sample(tiles, |c| {
+        c.weirdness.abs() > 0.039 && c.weirdness.abs() < 0.061
+            && c.erosion > 0.0 && c.erosion < 0.35
+            && (0.1..0.43).contains(&c.continent)
+    });
+    let share = f64::from(wet) / f64::from(n);
+    let average = f64::from(depth) / f64::from(n);
+    assert!(n > 900 && (0.6..=0.93).contains(&share), "вода {wet}/{n}");
+    assert!((1.5..=3.7).contains(&average), "глубина {average}");
+}
+
+fn river_reach(
+    terrain: &Terrain,
+    (x0, z0): (i32, i32),
+    start: (i32, i32),
+) -> std::collections::HashSet<(i32, i32)> {
+    let side = 9 * CHUNK_SIZE;
+    let grid = terrain.relief_grid(x0, z0, x0 + side - 1, z0 + side - 1);
+    let mut reached = std::collections::HashSet::new();
+    let mut todo = vec![start];
+    while let Some((x, z)) = todo.pop() {
+        if !(x0..x0 + side).contains(&x) || !(z0..z0 + side).contains(&z)
+            || grid.top(x, z) >= terrain::SEA || !reached.insert((x, z))
+        {
+            continue;
+        }
+        todo.extend([(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)]);
+    }
+    reached
+}
+
+#[test]
+fn river_passes_four_shoals_without_submerging_the_banks() {
+    // У каждой пары в сохранении 26.3 путь проходит по воде в пределах
+    // окна. Выход за границу и диагональный контакт за проход не считаем.
+    let terrain = Terrain::new(SEEDS[0], Style::Vanilla).with_preview(true);
+    let reached = river_reach(&terrain, (-80, -48), (-45, 3));
+    for (x, z) in [(-45, 3), (-14, 17), (-60, 43), (-29, 10)] {
+        assert!(reached.contains(&(x, z)) && reached.contains(&(x + 64, z)),
+            "разрыв реки на пути от X {x} по Z {z}");
+    }
+    // Не даём пройти тесту за счёт затопления соседних склонов.
+    assert!((6000..=9200).contains(&reached.len()), "площадь русла {}", reached.len());
+}
+
+#[test]
+fn neighbouring_pools_keep_their_divide() {
+    // Здесь на втором сиде в сохранении 26.3 глубина 2 и 5 блоков.
+    // Две разные заводи сливались при одинаковой ширине русла на всей суше.
+    let terrain = Terrain::new(SEEDS[1], Style::Vanilla).with_preview(true);
+    let reached = river_reach(&terrain, (1808, -352), (1840, -304));
+    assert!(!reached.is_empty());
+    assert!(terrain.column_at(1904, -272).height < terrain::SEA);
+    assert!(!reached.contains(&(1904, -272)));
+}
+
+#[test]
 fn shoreline_crosses_four_chunks_at_the_axis() {
     // В сохранении 26.3 глубина в углах этих чанков 5–7 блоков.
     // Раньше гребень суши перекрывал здесь всю полосу воды.
