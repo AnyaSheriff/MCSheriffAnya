@@ -1407,12 +1407,32 @@ impl Terrain {
     /// поперёк моря и оставляла слишком мало склонов между ними.
     /// Масштабы волн подобраны по перепадам через 4 и 16 блоков
     /// в сохранениях, за пределами выборки [проверить].
-    fn ocean_relief(&self, x: f64, z: f64, continent: f64, surface: f64) -> f64 {
-        // Плавно возвращаем прежний рельеф у суши и грибных островов.
-        // У кромки воды сохраняем склон пляжа, чтобы не топить острова.
-        let weight = smooth_step((-0.13 - continent) / 0.09)
+    fn ocean_relief(&self, x: f64, z: f64, climate: &Climate, mut surface: f64) -> f64 {
+        let continent = climate.continent;
+        if continent >= -0.1 { return surface; }
+        // У грибных островов плавно возвращаем исходный рельеф.
+        let mut weight = smooth_step((-0.13 - continent) / 0.09)
             * smooth_step((continent + 1.08) / 0.08)
             * smooth_step((SEA as f64 + 0.5 - surface) / 4.0);
+        // В срезах 26.3 у берега внешние гребни остаются под водой,
+        // а внутренний склон обычно выходит на сушу. Для этих двух
+        // переходов нужны разные уклоны. За пределами замеров [проверить].
+        if continent > -0.25 {
+            let coast = smooth_step((continent + 0.25) / 0.03)
+                * smooth_step((-0.1 - continent) / 0.03);
+            let submerged = smooth_step((-0.155 - continent) / 0.032);
+            weight += (submerged - weight) * coast;
+
+            // Поднимаем низкие участки пляжа, оставляя проход к морю
+            // в долинах. На уже высоком берегу сохраняем свой рельеф.
+            let low = smooth_step((climate.erosion - 0.05) / 0.35);
+            let rim = SEA as f64 + 3.4 - low * 1.6;
+            let bank = surface + (rim - surface).max(0.0) * 0.8;
+            let channel = smooth_step((-climate.peaks_valleys() - 0.5) / 0.48);
+            let bed = (rim - channel * 15.0).min(bank);
+            let shore = bank + (bed - bank) * smooth_step(channel / 0.5);
+            surface += (shore - surface) * coast;
+        }
         if weight == 0.0 { return surface; }
 
         let shelf = smooth_step((continent + 0.50) / 0.07);
@@ -1545,7 +1565,7 @@ impl Terrain {
         let sea_floor = if self.preview { sea_floor - 2.0 } else { sea_floor };
         let mut surface = sea_floor + (ground - sea_floor) * land;
         if self.preview {
-            surface = self.ocean_relief(fx, fz, climate.continent, surface);
+            surface = self.ocean_relief(fx, fz, climate, surface);
         }
 
         // Насколько место далеко от воды: у берега раскачка стихает, иначе
@@ -1606,6 +1626,20 @@ impl Terrain {
 
             surface += (surface.min(bank) - surface) * valley;
             cap = cap.min(river + (1.0 - valley) * 60.0);
+        }
+
+        // К морю мелкое русло расширяется у подножия долины. Не опускаем
+        // дно глубоких рек и ослабляем поправку у болот и высоких скал.
+        if self.preview && (-0.19..0.25).contains(&climate.continent) && climate.peaks_valleys() < -0.65 {
+            let outlet = smooth_step((climate.continent + 0.19) / 0.08)
+                * smooth_step((0.25 - climate.continent) / 0.16);
+            let channel = smooth_step((-climate.peaks_valleys() - 0.65) / 0.29);
+            let depth = 6.0 + 3.0 * smooth_step((0.08 - climate.erosion) / 0.36);
+            let bed = SEA as f64 + 2.0 - channel * depth;
+            let plain = smooth_step((climate.erosion + 0.46) / 0.18)
+                * smooth_step((0.55 - climate.erosion) / 0.12)
+                * smooth_step((SEA as f64 + 14.0 - surface) / 10.0);
+            surface += (bed - surface).min(0.0) * channel * outlet * plain;
         }
 
         // https://minecraft.wiki/w/Mushroom_Fields: «islands surrounded by deep oceans».

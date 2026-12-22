@@ -183,6 +183,86 @@ fn cold_ocean_shelves_keep_deep_water_and_short_slopes() {
     }
 }
 
+// Срезы сохранений 26.3. Для каждой полосы взяты по три квадрата 8×8
+// чанков на каждом из двух сидов. Шаг 4, точка в центре клетки.
+// Проверяем рельеф до пещер и построек, поэтому оставляем запас.
+fn shoreline_sample(
+    tiles: [[(i32, i32); 3]; 2],
+    select: impl Fn(&terrain::Climate) -> bool,
+) -> (i32, i32, i32) {
+    let (mut total, mut wet, mut depth) = (0, 0, 0);
+    for (seed, squares) in SEEDS.into_iter().zip(tiles) {
+        let terrain = Terrain::new(seed, Style::Vanilla).with_preview(true);
+        for (cx, cz) in squares {
+            let (x0, z0) = (cx * CHUNK_SIZE, cz * CHUNK_SIZE);
+            let side = 8 * CHUNK_SIZE;
+            let grid = terrain.relief_grid(x0, z0, x0 + side - 1, z0 + side - 1);
+            for z in (z0 + 2..z0 + side).step_by(4) {
+                for x in (x0 + 2..x0 + side).step_by(4) {
+                    if !select(&terrain.climate_at(x, z)) { continue; }
+                    total += 1;
+                    let water = (terrain::SEA - grid.top(x, z)).max(0);
+                    wet += i32::from(water > 0);
+                    depth += water;
+                }
+            }
+        }
+    }
+    (total, wet, depth)
+}
+
+#[test]
+fn ocean_ridges_stop_below_the_waterline() {
+    // Вода в 1644 из 1647 точек, средняя глубина по всей полосе 13,0.
+    let tiles = [[(48, -24), (-8, 24), (56, 56)], [(24, -56), (16, -56), (-64, 40)]];
+    let (n, wet, depth) = shoreline_sample(tiles, |c| {
+        (-0.21..-0.18).contains(&c.continent) && c.peaks_valleys() > 0.2
+    });
+    assert!(n > 1500 && wet * 10 >= n * 9, "вода {wet}/{n}");
+    assert!((n * 10..=n * 16).contains(&depth), "сумма глубин {depth} на {n} точках");
+}
+
+#[test]
+fn low_beach_slopes_rise_out_of_the_water() {
+    // Вода в 240 из 1434 точек. Раньше в этой полосе почти весь берег затапливало.
+    let tiles = [[(56, 8), (0, 24), (-128, -40)], [(-48, -8), (-40, 0), (-56, -8)]];
+    let (n, wet, _) = shoreline_sample(tiles, |c| {
+        (-0.16..-0.13).contains(&c.continent) && (-0.5..0.2).contains(&c.peaks_valleys())
+    });
+    let share = f64::from(wet) / f64::from(n);
+    assert!(n > 1300 && (0.05..=0.3).contains(&share), "вода {wet}/{n}");
+}
+
+#[test]
+fn river_mouth_spreads_onto_the_low_banks() {
+    // Вода в 1169 из 1516 точек, средняя глубина с учётом сухих берегов 3,1.
+    let tiles = [[(48, 40), (-64, -72), (-64, 16)], [(88, 56), (0, 16), (104, 56)]];
+    let (n, wet, depth) = shoreline_sample(tiles, |c| {
+        (-0.1..0.09).contains(&c.continent) && (-0.88..-0.78).contains(&c.peaks_valleys())
+            && (-0.24..0.3).contains(&c.erosion)
+    });
+    let share = f64::from(wet) / f64::from(n);
+    let avg = f64::from(depth) / f64::from(n);
+    assert!(n > 1300 && (0.6..=0.9).contains(&share), "вода {wet}/{n}");
+    assert!((1.5..=5.0).contains(&avg), "глубина {avg}");
+}
+
+#[test]
+fn shoreline_crosses_four_chunks_at_the_axis() {
+    // В сохранении 26.3 глубина в углах этих чанков 5–7 блоков.
+    // Раньше гребень суши перекрывал здесь всю полосу воды.
+    let terrain = Terrain::new(SEEDS[0], Style::Vanilla).with_preview(true);
+    let z0 = 24 * CHUNK_SIZE;
+    let grid = terrain.relief_grid(-CHUNK_SIZE, z0 - CHUNK_SIZE, CHUNK_SIZE - 1, z0 + CHUNK_SIZE - 1);
+    for x in [-1, 0] {
+        for z in [z0 - 1, z0] {
+            let top = grid.top(x, z);
+            assert_eq!(terrain.column_at(x, z).height, top, "{x} {z}");
+            assert!((3..=10).contains(&(terrain::SEA - top)), "{x} {z}, дно {top}");
+        }
+    }
+}
+
 #[test]
 fn ocean_floor_is_independent_of_the_neighbouring_grid() {
     let terrain = Terrain::new(SEEDS[0], Style::Vanilla).with_preview(true);
