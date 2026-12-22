@@ -475,6 +475,17 @@ impl Climate {
         level(self.humidity, &[-0.35, -0.1, 0.1, 0.3])
     }
 
+    /// Старая тайга и снежные рощи встречаются при одной эрозии.
+    /// В полосе тайги сохраняем прежний рельеф, иначе сдвигается и
+    /// глубина биомов под ним. Переход идёт по влажности между поясами
+    /// обычной и старой тайги, без ступеньки на границе клеток.
+    fn ridge_weight(&self) -> f64 {
+        let taiga = smooth_step((self.humidity - 0.1) / 0.2)
+            * smooth_step((self.temperature + 0.5) / 0.05)
+            * smooth_step((-0.1 - self.temperature) / 0.05);
+        1.0 - taiga
+    }
+
     /// Уровень эрозии, от 0 (горы) до 6 (ровно).
     pub fn erosion_level(&self) -> u8 {
         level(self.erosion, &[-0.78, -0.375, -0.2225, 0.05, 0.45, 0.55])
@@ -1609,13 +1620,14 @@ impl Terrain {
         // вершины. Поднимаем плечи хребта, а узкий гребень оставляем наверху.
         // Одной эрозии недостаточно: такой же пояс есть у тёплых плато.
         // В умеренном климате меняем только верхушки высоких гребней.
-        let alpine = if shape_ridges && climate.erosion < -0.15 {
+        let ridge_weight = if shape_ridges { climate.ridge_weight() } else { 0.0 };
+        let alpine = if ridge_weight > 0.0 && climate.erosion < -0.15 {
             let cold = smooth_step((-0.15 - climate.temperature) / 0.25);
             let peak = smooth_step((0.2 - climate.temperature) / 0.18)
                 * smooth_step((climate.peaks_valleys() - 0.25) / 0.22)
                 * smooth_step((-0.32 - climate.erosion) / 0.09)
                 * smooth_step((climate.continent + 0.07) / 0.1);
-            cold.max(peak) * smooth_step((-0.15 - climate.erosion) / 0.27)
+            ridge_weight * cold.max(peak) * smooth_step((-0.15 - climate.erosion) / 0.27)
                 * smooth_step((climate.continent + 0.09) / 0.13)
         } else { 0.0 };
         let crest_weight = smooth_step((climate.peaks_valleys() + 0.35) / 1.35).powi(2);
@@ -1649,13 +1661,13 @@ impl Terrain {
         // У болот переход начинается дальше от долины, а высота берега
         // сохраняется. На тёплой суше и у моря остаётся прежняя волна.
         let upper = smooth_step((0.55 - climate.erosion) / 0.025);
-        let wide = if shape_ridges && shattered > 0.0 {
+        let wide = if ridge_weight > 0.0 && shattered > 0.0 {
             let limit = 0.15 - 0.1 * upper;
             let flank = smooth_step((climate.weirdness - limit) / 0.1);
             let cool = smooth_step((0.3 - climate.temperature) / 0.1);
             let interior = smooth_step((climate.continent + 0.03) / 0.06);
             let slope = smooth_step((0.615 - climate.erosion) / 0.045);
-            interior * flank * cool * slope
+            ridge_weight * interior * flank * cool * slope
         } else { 0.0 };
         let lift = if self.preview && climate.weirdness > 0.0 { 52.0 } else { 16.0 };
         let hill_lift = lift + (32.0 - lift) * wide * upper;
@@ -3971,6 +3983,28 @@ mod tests {
                         assert_eq!(terrain.density(&base, u, y, v), terrain.density(&shaped, u, y, v),
                             "изменился узел {u} {y} {v}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ridge_changes_fade_out_in_humid_taiga() {
+        let terrain = Terrain::new(1_792_932_773_345_722_119, Style::Vanilla).with_preview(true);
+        // Одна и та же граница у снежного гребня и у ветреных холмов.
+        for erosion in [-0.5, 0.5] {
+            for temperature in [-0.42, -0.31, -0.18] {
+                let relief = |humidity, shape| {
+                    let c = Climate { continent: 0.35, erosion, weirdness: 0.6, temperature, humidity };
+                    terrain.relief_for(&c, 48, -32, shape)
+                };
+                let dry = relief(0.1, true);
+                let edge = relief(0.2, true);
+                let forest = relief(0.4, true);
+                let base = relief(0.4, false);
+                assert!((edge.surface - dry.surface) * (forest.surface - edge.surface) > 0.0);
+                for y in (48..=160).step_by(CELL_HEIGHT as usize) {
+                    assert_eq!(terrain.density(&forest, 48, y, -32), terrain.density(&base, 48, y, -32));
                 }
             }
         }
