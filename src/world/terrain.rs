@@ -585,9 +585,10 @@ struct Relief {
     surface: f64,
     /// На сколько блоков шум может её сдвинуть.
     wobble: f64,
-    /// Мелкая изломанность ветреных холмов: ещё один объёмный шум,
-    /// частый по горизонтали, — на столько блоков он сдвигает поверхность.
+    /// Размах второго объёмного шума у подножий и на ветреных холмах.
     rugged: f64,
+    /// У ветреных холмов 26.3 уступы шире, чем у подножий гор.
+    windy: bool,
     /// Выше этой высоты камня нет.
     cap: f64,
 }
@@ -1439,7 +1440,8 @@ impl Terrain {
         let mut density = relief.surface - fy + relief.wobble * shake;
 
         if relief.rugged > 0.0 {
-            density += relief.rugged * self.relief.octaves3(fx / 12.0 + 900.0, fy / 12.0, fz / 12.0, 2) * 1.5;
+            let scale = if relief.windy { 32.0 } else { 12.0 };
+            density += relief.rugged * self.relief.octaves3(fx / scale + 900.0, fy / scale, fz / scale, 2) * 1.5;
         }
 
         density.min(relief.cap - fy)
@@ -1593,9 +1595,20 @@ impl Terrain {
         // немного срезают — как у оригинала, где горы стоят хребтами, а не
         // одиночными холмами среди ям.
         let far_inland = smooth_step((climate.continent + 0.19) / 0.25);
-        let lift = if ridges >= 0.0 { 0.15 + 0.85 * ridges } else { 0.15 + 0.15 * ridges };
+        let mut lift = if ridges >= 0.0 { 0.15 + 0.85 * ridges } else { 0.15 + 0.15 * ridges };
+        // По разрезам сохранённых гор 26.3 подъём начинается задолго до
+        // вершины. Поднимаем плечи хребта, а узкий гребень оставляем наверху.
+        // У моря массив ниже. На равнины и дно эта поправка не распространяется.
+        let alpine = if self.preview && self.style == Style::Vanilla {
+            smooth_step((-0.15 - climate.erosion) / 0.27)
+                * smooth_step((climate.continent + 0.09) / 0.13)
+        } else { 0.0 };
+        let crest_weight = smooth_step((climate.peaks_valleys() + 0.35) / 1.35).powi(2);
+        let shoulder = 0.40 + 0.66 * crest_weight;
+        lift += (shoulder - lift) * alpine;
+        let inland_peak = 1.0 - 0.55 * alpine * smooth_step((0.31 - climate.continent) / 0.30);
         let sea_floor = base + spread.min(10.0) * ridges;
-        let mut ground = base + spread * lift * (0.35 + 0.65 * far_inland);
+        let mut ground = base + spread * lift * (0.35 + 0.65 * far_inland) * inland_peak;
         let mountains = smooth_step((spread - 30.0) / 60.0) * far_inland;
 
         // Острые пики: гребневой шум — единица минус модуль обычного —
@@ -1606,7 +1619,9 @@ impl Terrain {
             let crest = self.detail.octaves(fx / 200.0 + 400.0, fz / 200.0, 2);
             let ridge = 1.0 - (crest * crest + 0.004).sqrt() * 2.2;
 
-            ground += ridge.max(0.0).powi(2) * 28.0 * smooth_step((spread - 30.0) / 50.0) * ridges;
+            let summit = 1.0 - alpine * (1.0 - 0.75 * crest_weight);
+            ground += ridge.max(0.0).powi(2) * 28.0 * smooth_step((spread - 30.0) / 50.0)
+                * ridges * summit * inland_peak;
         }
 
         // Раздробленная земля ветреных холмов: у оригинала при эрозии около
@@ -1615,7 +1630,10 @@ impl Terrain {
         // пар у ветреных холмов против долей процента у равнин).
         let shattered = (1.0 - ((climate.erosion - 0.5) / 0.12).powi(2)).max(0.0) * far_inland;
 
-        ground += (if self.preview && climate.weirdness > 0.0 { 52.0 } else { 16.0 }) * shattered * (0.4 + 0.6 * ridges.max(0.0));
+        // Без скачка высоты на границе знака weirdness.
+        let windy = self.preview && shattered > 0.0;
+        let hill_lift = if windy { 32.0 } else { 16.0 };
+        ground += hill_lift * shattered * (0.4 + 0.6 * ridges.max(0.0));
 
         // Плато: дальняя от моря суша при невысокой эрозии, не в долине.
         // По таблице биомов здесь луга, вишнёвые рощи, плоскогорья саванны и
@@ -1648,14 +1666,10 @@ impl Terrain {
         // каждый четвёртый столбец — ступенька (замер terrain-measured-2).
         let foot = mountains * (1.0 - smooth_step((surface - 95.0) / 30.0));
         // https://minecraft.wiki/w/World_generation: «shattered».
-        // Положительная W в поясе E=5 меняет размах объёмной плотности,
-        // а не только поднимает весь массив. Хвост максимумов [проверить].
-        let broken = if self.preview {
-            30.0 + (80.0 + 40.0 * climate.continent.clamp(0.0,1.0)) * smooth_step(climate.weirdness / 0.1)
-                * smooth_step((climate.erosion - 0.43) / 0.02)
-                * (1.0 - smooth_step((climate.erosion - 0.55) / 0.02))
-        } else { 30.0 };
-        let rugged = (broken * shattered + MOUNTAIN_FOOT * foot) * inland * land;
+        // В замерах ветреных холмов 26.3 редкие уступы разделены склонами.
+        // Прежний размах до 150 блоков превращал их в частокол скал.
+        let broken = if windy { 42.0 } else { 30.0 };
+        let rugged = (broken * shattered + (MOUNTAIN_FOOT - 8.0 * alpine) * foot) * inland * land;
 
         // Болота и мангры: по таблице биомов это самая ровная суша (эрозия
         // выше 0.55) в низинах в тепле. Земля там лежит вровень с водой и
@@ -1731,6 +1745,7 @@ impl Terrain {
             surface,
             wobble: wobble*(1.0-0.75*island),
             rugged: rugged*(1.0-island),
+            windy,
             cap,
         };
         if self.preview && self.style == Style::Vanilla {
@@ -2031,7 +2046,10 @@ impl Terrain {
     #[cfg(not(seedmap_core))]
     fn snows_on(&self, column: &Column, x: i32, z: i32) -> bool {
         let biome = self.weather_biome(column, x, z);
-
+        // Ледяные полосы на пиках в сохранениях 26.3 остаются открытыми.
+        if self.preview && self.style == Style::Vanilla && biome == Biome::FrozenPeaks {
+            return self.frozen_peak_top(column.steep, x, z) == "snow_block";
+        }
         biome.snows_at(column.height + 1) && biome != Biome::FrozenRiver
     }
 
@@ -2392,14 +2410,15 @@ impl Terrain {
 
         for from_x in (chunk_x - 1)..=(chunk_x + 1) {
             for from_z in (chunk_z - 1)..=(chunk_z + 1) {
-                // Биом решает только для горного изумруда и золота бесплодных
-                // земель; берём его один раз — по середине чанка.
+                // Биом центра ограничивает золото бесплодных земель и изумруд
+                // старого профиля. В 26.3 изумруд проверяется в клетке блока.
                 let biome = self.column_at(from_x * 16 + 8, from_z * 16 + 8).biome;
 
                 for (index, placement) in ORE_PLACEMENTS.iter().enumerate() {
+                    let preview_emerald = self.preview && placement.biomes == OreBiomes::Mountains;
                     let allowed = match placement.biomes {
                         OreBiomes::All => true,
-                        OreBiomes::Mountains => is_mountain(biome),
+                        OreBiomes::Mountains => preview_emerald || is_mountain(biome),
                         OreBiomes::Badlands => matches!(
                             biome,
                             Biome::Badlands | Biome::ErodedBadlands | Biome::WoodedBadlands
@@ -2446,6 +2465,21 @@ impl Terrain {
                         // Треугольник у глубинных руд уходит под дно мира:
                         // что оказалось ниже дна, просто не ложится.
                         let in_world = |by: i32| (BOTTOM..crate::world::MIN_Y + crate::world::WORLD_HEIGHT).contains(&by);
+
+                        if preview_emerald {
+                            let mut shape = Random::new(seed as i64);
+                            let count = emerald_count(&mut shape);
+                            if count == 1 && inside(x, z) && in_world(y) {
+                                found.push((x, y, z, placement));
+                            } else if count > 1 {
+                                for (bx, by, bz) in grow_blob(&mut shape, (x, y, z), count, reach) {
+                                    if inside(bx, bz) && in_world(by) {
+                                        found.push((bx, by, bz, placement));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
 
                         let partial_ore = self.preview && placement.has_deep;
                         match Lump::new(seed, (x, y, z), placement.size, partial_ore) {
@@ -3036,8 +3070,28 @@ fn blob(seed: u64, start: (i32, i32, i32), size: u32, partial_ore: bool) -> Vec<
         (most / 2, most)
     };
     let count = (from + (random.next() % (to - from + 1) as u64) as u32).max(1);
-    let reach = blob_reach(size);
+    grow_blob(&mut random, start, count, blob_reach(size))
+}
 
+/// По замерам сохранённых миров 26.3: большинство попыток пустые,
+/// большинство найденных гнёзд одиночные. В среднем 0,456 блока на попытку.
+#[cfg(not(seedmap_core))]
+fn emerald_count(random: &mut Random) -> u32 {
+    match random.next() % 1000 {
+        0..=584 => 0,
+        585..=964 => 1,
+        965..=994 => 2,
+        995..=998 => 3,
+        _ => 4,
+    }
+}
+
+fn grow_blob(
+    random: &mut Random,
+    start: (i32, i32, i32),
+    count: u32,
+    reach: i32,
+) -> Vec<(i32, i32, i32)> {
     // Сетка вокруг начала: заняло ли место уже. Своя у потока и общая для
     // всех гнёзд: вместо очистки у каждого гнезда своя метка, и занятым
     // считается место с меткой этого гнезда. Выделять память на каждое из
@@ -3284,6 +3338,70 @@ impl Terrain {
         patch_share(self.detail.octaves(x as f64 / 16.0 + 731.0, z as f64 / 16.0 - 419.0, 2))
     }
 
+    #[cfg(not(seedmap_core))]
+    fn surface_patch(&self, x: i32, z: i32) -> f64 {
+        self.detail.octaves(x as f64 / 9.0 + 131.0, z as f64 / 9.0 - 77.0, 2)
+    }
+
+    /// На пологих участках снег и плотный лёд почти поровну, на крутых
+    /// склонах около 5/6 поверхности занимает плотный лёд (замеры 26.3).
+    #[cfg(not(seedmap_core))]
+    fn frozen_peak_top(&self, steep: bool, x: i32, z: i32) -> &'static str {
+        let patch = patch_share(self.surface_patch(x, z));
+        let snow_share = if steep { 0.16 } else { 0.52 };
+        if patch < snow_share {
+            "snow_block"
+        } else if !steep && patch > 0.98 {
+            "ice"
+        } else {
+            "packed_ice"
+        }
+    }
+
+    /// Покров гор по разрезам сохранений 26.3. Материал выбирается для
+    /// целого пятна, толщина меняется независимо от него [проверить].
+    #[cfg(not(seedmap_core))]
+    fn mountain_surface(&self, column: &Column, x: i32, z: i32, depth: i32) -> Option<&'static str> {
+        if depth > 5 { return None; }
+        let patch = || patch_share(self.surface_patch(x, z));
+        let soil = || self.soil_quantile(x, z);
+        let steep = column.steep;
+        match column.biome {
+            // На крутых склонах рощи камень выходит наружу лишь примерно
+            // в одном столбце из десяти. Под снегом остаётся земля.
+            Biome::Grove => {
+                let q = patch();
+                if steep && q < 0.09 { return None; }
+                if depth == 0 {
+                    return Some(if q > 0.94 { "powder_snow" } else { "snow_block" });
+                }
+                (depth <= (1.7 + 2.8 * soil()) as i32).then_some("dirt")
+            }
+            Biome::FrozenPeaks if depth == 0 => Some(self.frozen_peak_top(steep, x, z)),
+            Biome::FrozenPeaks => (depth <= (1.5 + 2.8 * soil()) as i32).then_some("packed_ice"),
+            Biome::JaggedPeaks => (depth == 0 && !steep).then_some("snow_block"),
+            Biome::SnowySlopes if !steep => {
+                if depth == 0 && patch() > 0.92 { return Some("powder_snow"); }
+                (depth <= (2.7 + 1.4 * soil()) as i32).then_some("snow_block")
+            }
+            Biome::WindsweptForest | Biome::WindsweptHills | Biome::WindsweptGravellyHills => {
+                if column.biome == Biome::WindsweptGravellyHills {
+                    let q = patch();
+                    if q < 0.21 { return None; }
+                    if q < 0.69 { return (depth <= (2.0 + 3.5 * soil()) as i32).then_some("gravel"); }
+                } else if column.biome == Biome::WindsweptHills {
+                    let bare = if steep { 0.4 } else { 0.27 };
+                    if patch() < bare { return None; }
+                }
+                if depth == 0 {
+                    return Some(if self.snows_on(column, x, z) { "grass_block[snowy=true]" } else { "grass_block" });
+                }
+                (depth <= (1.7 + 2.8 * soil()) as i32).then_some("dirt")
+            }
+            _ => None,
+        }
+    }
+
     /// Разрезы сохранённых миров 26.3: на мелководье 2–5 слоёв грунта,
     /// на глубине обычно один слой прямо на камне. На переходе в 8–10
     /// блоков воды толстый грунт тянется дальше тонкого [проверить].
@@ -3329,7 +3447,7 @@ impl Terrain {
         let biome = column.biome;
         let height = column.height;
         let under_water = height < SEA;
-        let patch = || self.detail.octaves(x as f64 / 9.0 + 131.0, z as f64 / 9.0 - 77.0, 2);
+        let patch = || self.surface_patch(x, z);
         // Материал и толщина покрова — разные поля: отбор песчаных пятен
         // не должен одновременно отбирать только толстые слои песка.
         let beach_depth = || self.soil_quantile(x, z);
@@ -3406,8 +3524,14 @@ impl Terrain {
             };
         }
 
-        // Крутой склон в горах оголён до камня — так у оригинала горы каменные
-        // по склонам и зелёные или снежные на полках.
+        if self.preview && self.style == Style::Vanilla && matches!(biome,
+            Biome::Grove | Biome::FrozenPeaks | Biome::JaggedPeaks | Biome::SnowySlopes
+            | Biome::WindsweptForest | Biome::WindsweptHills | Biome::WindsweptGravellyHills)
+        {
+            return self.mountain_surface(column, x, z, depth);
+        }
+
+        // Оголённые крутые склоны старого профиля и каменистого берега.
         if column.steep && biome.bares_steep_slopes()
             && !(self.preview && matches!(biome, Biome::Meadow | Biome::CherryGrove)) {
             return None;
@@ -4580,6 +4704,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn preview_emerald_attempts_are_mostly_empty_or_single() {
+        let start = (0, 0, 0);
+        let mut counts = [0; 5];
+        for seed in 0..10_000 {
+            let mut random = Random::new(seed);
+            let count = emerald_count(&mut random);
+            assert_eq!(count, emerald_count(&mut Random::new(seed)));
+            counts[count as usize] += 1;
+
+            if count > 1 {
+                let vein = grow_blob(&mut random, start, count, blob_reach(3));
+                assert_eq!(vein.len(), count as usize);
+            }
+
+            // Размер 3 в старом профиле по-прежнему даёт один или два блока.
+            assert!((1..=2).contains(&blob(seed as u64, start, 3, false).len()));
+        }
+        let total: usize = counts.iter().enumerate().map(|(size, count)| size * count).sum();
+        assert!((4300..=4800).contains(&total), "{counts:?}");
+        assert!(counts[0] > counts[1] && counts[1] > 8 * counts[2], "{counts:?}");
+        assert!(counts[3] > 0 && counts[4] > 0, "{counts:?}");
     }
 
     /// Гнездо не больше наибольшего по таблице вики и не меньше половины.

@@ -136,6 +136,21 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual([e['text'] for e in events if e['kind'] == 'COMMAND'], ['say Привет', 'say 67'])
         self.assertEqual(events[-1]['kind'], 'SAVED')
 
+    def test_panel_signal_follows_port_from_environment(self):
+        command = self.command(args=['--exit-now'])
+        command.remove('-DSERVER_PORT=25951')
+        env = os.environ.copy()
+        env.pop('MCSA_PANEL_READY', None)
+        env.pop('SERVER_PORT', None)
+        for port, expected in [(None, None), ('25951', '1')]:
+            with self.subTest(port=port):
+                result = subprocess.run(command, cwd=self.cwd, input=b'', stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, timeout=10,
+                                        env=dict(env, SERVER_PORT=port) if port else env)
+                self.assertEqual(result.returncode, 7, result.stdout)
+                events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith(b'{')]
+                self.assertEqual([e['panel'] for e in events if e['kind'] == 'READY'], [expected])
+
     def test_exit_does_not_wait_for_blocked_input_thread(self):
         process, master = self.start_pty(args=['--exit-now'])
         self.until(master, 'SAVED')

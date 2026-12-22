@@ -5247,6 +5247,15 @@ impl Generator {
                 continue;
             }
 
+            // В 26.3 даже соседние блоки гнезда могут попасть в разные биомы.
+            if terrain.preview()
+                && placement.biomes == terrain::OreBiomes::Mountains
+                && !terrain::Biome::by_number(usize::from(chunk.biome(local_x, y, local_z)))
+                    .is_some_and(terrain::is_mountain)
+            {
+                continue;
+            }
+
             if placement.air_skip > 0.0 {
                 // Соседи за краем чанка нам не видны — считаем их камнем.
                 let open = [
