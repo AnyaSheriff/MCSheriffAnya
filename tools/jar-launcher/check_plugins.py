@@ -244,8 +244,12 @@ def run(args, mode, port):
             with (work / 'config/mcsa.properties').open('a', encoding='utf-8') as config:
                 config.write('jvm-plugins=' + selected + '\n')
         # Пустой PATH даже в режиме JVM. Плагину доступна только Java лаунчера.
+        panel = mode == 'mixed'
+        panel_args = [f'-Dspt={port}'] if panel else []
         cmd = [binary] if native else [args.java, '-Xms16m', '-Xmx224m', '-XX:ActiveProcessorCount=2',
-                                      '-jar', server_jar, 'nogui']
+                                      *panel_args, '-jar', server_jar, 'nogui']
+        env.pop('SERVER_PORT', None)
+        env.pop('MCSA_PANEL_READY', None)
         env['MCSA_AUTO_UPDATE'] = '0'
         log = out / 'server.log'
         path = work / 'plugins/JvmProbe/state.txt'
@@ -285,6 +289,9 @@ def run(args, mode, port):
         require(state(path) == previous + ([f'disabled-world-read {server.pid}', f'disable {server.pid}'] if enabled else []), 'ошибка при остановке')
         require(all(digest(work / dest) == h for dest, h in report['jars'].items()), 'входной JAR изменился')
         text = log.read_text(encoding='utf-8')
+        require(text.count('Done (') == int(panel), 'неверное число сигналов готовности панели')
+        if panel:
+            require(text.index('Готово (') < text.index('Done ('), 'преждевременный сигнал панели')
         if mode in ('disabled', 'default', 'no-launcher'):
             require('Включены доверенные плагины JVM' not in text, 'незапрошенный мост JVM')
         for marker in ('panicked at', 'probe-private-example', 'sched unexpected', 'unexpected task',

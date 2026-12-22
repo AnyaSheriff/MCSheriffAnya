@@ -27,7 +27,8 @@ def stop_signal(*_):
     sys.exit(0)
 
 signal.signal(signal.SIGTERM, stop_signal)
-emit('READY', stdin_tty=os.isatty(0), stdout_tty=os.isatty(1), args=sys.argv[1:])
+emit('READY', stdin_tty=os.isatty(0), stdout_tty=os.isatty(1), args=sys.argv[1:],
+     panel=os.getenv('MCSA_PANEL_READY'))
 print('STDERR_CHECK', file=sys.stderr, flush=True)
 if '--exit-now' not in sys.argv:
     for raw in sys.stdin.buffer:
@@ -105,6 +106,7 @@ class ConsoleTests(unittest.TestCase):
             with self.subTest(entry=entry):
                 process, master = self.start_pty(entry)
                 ready = self.until(master, 'READY')
+                self.assertEqual(ready['panel'], '1')
                 self.assertFalse(ready['stdin_tty'], 'Ядро не должно включать перерисовку ввода в панели')
                 self.assertTrue(ready['stdout_tty'])
                 for chunk in (b'say', b' ', b'67\r', b'\n'):

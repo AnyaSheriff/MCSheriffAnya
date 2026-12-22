@@ -351,14 +351,33 @@ const SET_CREATIVE_MODE_SLOT: i32 = 0x38;
 /// Serverbound Chat Message — игрок написал в чат.
 const SERVERBOUND_CHAT_MESSAGE: i32 = 0x09;
 
+/// Переключатель F3+F4. Мост приводит пакет 0x04 клиента 774 к 0x05 версии 777.
+const SERVERBOUND_CHANGE_GAME_MODE: i32 = 0x05;
+
 /// Serverbound Chat Command — игрок ввёл команду, начиная с косой черты.
 /// Клиент присылает команду без самой черты, одним полем.
 const SERVERBOUND_CHAT_COMMAND: i32 = 0x07;
 // ViaProxy forwards older clients' commands in the signed packet form.
 // Both forms start with the same command string; unsigned commands remain allowed.
 const SERVERBOUND_CHAT_COMMAND_SIGNED: i32 = 0x08;
-fn is_chat_command(id: i32) -> bool {
-    matches!(id, SERVERBOUND_CHAT_COMMAND | SERVERBOUND_CHAT_COMMAND_SIGNED)
+fn is_command_packet(id: i32) -> bool {
+    matches!(id, SERVERBOUND_CHAT_COMMAND | SERVERBOUND_CHAT_COMMAND_SIGNED | SERVERBOUND_CHANGE_GAME_MODE)
+}
+
+fn command_text(id: i32, payload: &[u8]) -> Option<String> {
+    if id != SERVERBOUND_CHANGE_GAME_MODE {
+        return Cursor::new(payload).string();
+    }
+    // У меню ровно один VarInt. Все четыре режима занимают по байту.
+    // Команда проходит обычные проверки прав, обработчики плагинов и смену полёта.
+    let command = match payload {
+        [0] => "gamemode survival",
+        [1] => "gamemode creative",
+        [2] => "gamemode adventure",
+        [3] => "gamemode spectator",
+        _ => return None,
+    };
+    Some(command.to_owned())
 }
 
 /// Clientbound System Chat Message — сообщение в чат от сервера.
@@ -7736,7 +7755,7 @@ async fn read_and_log_play_packets(
                     // перенос на +1 мс при любой фазе, у нас на +27 — падающий робот
                     // успевал на тик меньше). Мир при этом не меняется: до начала
                     // такта всё равно ничего не идёт.
-                    let at_once = is_chat_command(packet.id) && *ticks.borrow() >= *starts.borrow();
+                    let at_once = is_command_packet(packet.id) && *ticks.borrow() >= *starts.borrow();
 
                     if gated && !at_once {
                         // Ждать начала такта с неотправленным нельзя: оно
@@ -7801,7 +7820,7 @@ async fn read_and_log_play_packets(
                     // уже в этом такте, до шага сущностей, как у оригинала
                     // (minecart-push: вагонетку толкает в такте команды). Пакет
                     // переноса клиенту уйдёт с поручением на ближайшем круге.
-                    let moved = if is_chat_command(packet.id) {
+                    let moved = if is_command_packet(packet.id) {
                         shared.players.lock().expect("список игроков захвачен другим потоком").pending_teleport(&player.uuid)
                     } else {
                         None
@@ -7826,7 +7845,7 @@ async fn read_and_log_play_packets(
                     // Пакеты одной границы — подряд, без рассылки чанков и хода
                     // здоровья между движением и броском. FIFO сохраняется;
                     // команду и её поручения разбирает следующий круг.
-                    incoming = if is_chat_command(packet.id) { None } else { inbound.take_gameplay(*starts.borrow()) };
+                    incoming = if is_command_packet(packet.id) { None } else { inbound.take_gameplay(*starts.borrow()) };
                 }
                 // Запись на диск — после пачки: она не задерживает движение
                 // перед следующим Use Item на той же границе такта.
@@ -7843,9 +7862,9 @@ async fn read_and_log_play_packets(
 
 /// Действия с миром: их применяют только в начале такта.
 fn is_gated(packet_id: i32) -> bool {
-    matches!(
+    is_command_packet(packet_id) || matches!(
         packet_id,
-        USE_ITEM_ON | PLAYER_ACTION | USE_ITEM | SERVERBOUND_CHAT_COMMAND | SERVERBOUND_CHAT_COMMAND_SIGNED | ATTACK
+        USE_ITEM_ON | PLAYER_ACTION | USE_ITEM | ATTACK
             | SET_PLAYER_POSITION | SET_PLAYER_POSITION_AND_ROTATION | SET_PLAYER_ROTATION | SET_PLAYER_ON_GROUND
             | vitals::PLAYER_COMMAND | PLAYER_INPUT | vehicle::VEHICLE_MOVE | vehicle::STEER_BOAT
             // Взмах и смена ячейки тоже ждут начала такта: взмах сбрасывает
@@ -8847,8 +8866,8 @@ fn handle_client_packet_inner(
                     .push(format!("<{}> {}", player.name, text));
             }
         }
-        SERVERBOUND_CHAT_COMMAND | SERVERBOUND_CHAT_COMMAND_SIGNED => {
-            if let Some(mut command) = Cursor::new(payload).string() {
+        id if is_command_packet(id) => {
+            if let Some(mut command) = command_text(id, payload) {
                 if !crate::auth::sensitive_command(&command) {
                     log_debug!("{} ввёл команду: /{}", player.name, command);
                     if crate::plugins::active() {
@@ -13402,6 +13421,7 @@ fn read_f64(body: &[u8], offset: usize) -> Option<f64> {
 fn packet_name(packet_id: i32) -> &'static str {
     match packet_id {
         0x00 => "Confirm Teleportation",
+        SERVERBOUND_CHANGE_GAME_MODE => "Change Game Mode",
         0x0D => "Client Tick End",
         0x0E => "Client Information",
         0x1C => "Keep Alive",

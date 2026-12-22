@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Уровень для F3+F4 при входе и после op/deop. Только временный сервер."""
+"""Уровни прав и пакеты F3+F4 до и после op/deop. Только временный сервер."""
 import argparse
 from pathlib import Path
 import struct
@@ -59,11 +59,28 @@ def check_session(binary, work, env, port, schemas, returning):
                 peer.command('gamemode creative')
                 session.pump(6, lambda: peer.has('нет прав'))
                 require(not peer.modes, 'игрок без прав сменил режим')
+                session.phase(f'switch-denied-{peer.version}')
+                peer.send('change_gamemode', bytes([1]))
+                session.pump(6, lambda: peer.has('нет прав'))
+                require(not peer.modes, 'переключатель обошёл снятие прав')
             else:
                 peer.command('gamemode survival')
                 session.pump(6, lambda: peer.modes == [0.0])
+                # F3+F4 отправляет отдельный пакет. Повтор того же режима
+                # не должен присылать ещё одно событие смены режима.
+                expected = [0.0]
+                for mode in (1, 3, 3, 2, 0):
+                    session.phase(f'switch-{peer.version}-{mode}-{len(expected)}')
+                    peer.send('change_gamemode', bytes([mode]))
+                    if expected[-1] != mode:
+                        expected.append(float(mode))
+                        session.pump(6, lambda: peer.modes == expected)
+                session.check_chat()
+                require(peer.modes == expected, f'{peer.version} события F3+F4: {peer.modes}')
         session.check_chat()
         for peer in session.clients:
+            require(peer.modes == ([] if returning else [0.0, 1.0, 3.0, 2.0, 0.0]),
+                    f'{peer.version} неверная смена своего или чужого режима: {peer.modes}')
             require(peer.access == [initial, 'tree', target, 'tree'], f'лишняя рассылка: {peer.access}')
             print(f'{peer.version} {command}: {peer.access}, режим проверен', flush=True)
     finally:

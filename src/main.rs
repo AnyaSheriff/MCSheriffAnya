@@ -418,10 +418,13 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
 
     let mut via = viaproxy::Supervisor::start(&shared.settings, properties.server_port).await?;
 
-    log_info!(
-        "Готово ({:.3} с)! Чтобы узнать команды, набери help",
-        started.elapsed().as_secs_f32()
-    );
+    let startup_seconds = started.elapsed().as_secs_f32();
+    log_info!("Готово ({startup_seconds:.3} с)! Чтобы узнать команды, набери help");
+    // У некоторых Java-панелей признак успешного запуска — строка «Done (».
+    // Печатаем её только после открытия порта и инициализации мира и плагинов.
+    if std::env::var("MCSA_PANEL_READY").as_deref() == Ok("1") {
+        log_info!("Done ({startup_seconds:.3}s)! For help, type \"help\"");
+    }
 
     loop {
         tokio::select! {

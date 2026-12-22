@@ -219,8 +219,9 @@ The ARM64 build includes WASM plugins, just like the regular build.
 
 ## Running
 
-On a Linux x86_64 hosting panel, use the [server.jar launcher](tools/jar-launcher/README.md)
-with Java 17 or newer. The standalone JAR includes the native server. Only add
+On a Linux x86_64 hosting panel with Java 17 or newer, upload `mcsa.jar` and set
+it as the startup file. It includes the native server. The smaller
+[server.jar launcher](tools/jar-launcher/README.md) downloads the server from GitHub on first use. Only add
 trusted Bukkit files to `jvm-plugins` in `config/mcsa.properties`. They inherit
 the launcher's file and network access. The list is empty by default.
 

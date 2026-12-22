@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "mcsheriffanya"
-version = "0.2.11-alpha"
+version = "0.2.12-alpha"
 dependencies = [
  "aes",
  "argon2",

@@ -107,6 +107,8 @@ public final class Launcher {
                     ProcessBuilder builder = new ProcessBuilder(command).directory(cwd.toFile())
                             .redirectOutput(ProcessBuilder.Redirect.INHERIT)
                             .redirectError(ProcessBuilder.Redirect.INHERIT);
+                    // При запуске с портом панели сигнал готовности выдаёт само ядро.
+                    if (port != null) builder.environment().put("MCSA_PANEL_READY", "1");
                     bridge.prepare(builder, cwd, args);
                     child[0] = builder.start();
                     forwardInput(child[0]);

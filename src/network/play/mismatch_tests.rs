@@ -21,6 +21,30 @@ fn packet(id: i32, payload: &[u8]) -> PacketInfo {
 }
 
 #[test]
+fn game_mode_switcher_only_accepts_one_known_mode() {
+    let id = SERVERBOUND_CHANGE_GAME_MODE;
+    assert!(is_gated(id) && is_command_packet(id));
+    for mode in 0..=3 {
+        let command = command_text(id, &[mode]).unwrap();
+        let name = command.strip_prefix("gamemode ").unwrap();
+        assert_eq!(commands::game_mode_by_name(name), Some(i32::from(mode)));
+    }
+    for bad in [&[][..], &[4], &[0x80], &[1, 0], &[0xff, 0xff, 0xff, 0xff, 15]] {
+        assert_eq!(command_text(id, bad), None);
+    }
+}
+
+#[test]
+fn game_mode_switcher_cannot_bypass_operator_check() {
+    let shared = shared();
+    let mut p = player();
+    vitals::change_game_mode(&mut p, GAME_MODE_SURVIVAL);
+    let reply = handle_client_packet(&packet(SERVERBOUND_CHANGE_GAME_MODE, &[1]), &mut p, &shared);
+    assert!(reply.reply.as_deref().is_some_and(|s| s.contains("нет прав")));
+    assert_eq!(p.game_mode, GAME_MODE_SURVIVAL);
+}
+
+#[test]
 fn confirmed_777_pose_keeps_the_first_real_fall_step_and_775_keeps_its_old_anchor() {
     use mcsa_protocol::teleport::{Confirmation, Pose};
     let shared = shared();

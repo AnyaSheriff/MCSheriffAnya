@@ -135,9 +135,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Publish GitHub Release
+    name: Check packages and publish tagged releases
     needs: [build, launcher]
-    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -150,7 +149,25 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Publish exact source lock and global checksums
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Package the offline Linux x64 launcher and check its installed binary
+        run: |
+          MCSA_JDK_BIN="$JAVA_HOME/bin" MCSA_BUNDLE_CORE="$PWD/dist/mcsa-linux-x64.bin" bash tools/jar-launcher/build.sh
+          cp tools/jar-launcher/dist/server.jar dist/mcsa.jar
+          "$JAVA_HOME/bin/java" -jar dist/mcsa.jar --launcher-self-test
+          probe="$(mktemp -d "$RUNNER_TEMP/mcsa-install-XXXXXXXX")"
+          jar="$PWD/dist/mcsa.jar"
+          (cd "$probe" && timeout 60 "$JAVA_HOME/bin/java" -jar "$jar" --license > license.log)
+          cmp "$probe/mcsheriffanya" dist/mcsa-linux-x64.bin
+          test -x "$probe/mcsheriffanya"
+          test ! -e "$probe/world"
+          "$probe/mcsheriffanya" --license | cmp - LICENSE
+
+      - name: Check exact source lock and global checksums
         run: |
           python tools/fetch-release-lock.py
           cp Cargo.lock dist/Cargo.lock
@@ -160,7 +177,7 @@ jobs:
           files = sorted(path for path in directory.iterdir() if path.is_file())
           names = ['mcsa-windows-x64', 'mcsa-linux-x64', 'mcsa-linux-x64-gnu',
                    'mcsa-linux-arm64', 'mcsa-macos-arm64', 'mcsa-macos-x64']
-          expected = {'Cargo.lock', 'server.jar', 'ServerWrapper.jar'}
+          expected = {'Cargo.lock', 'server.jar', 'ServerWrapper.jar', 'mcsa.jar'}
           for name in names:
               raw = name + ('.exe' if name == 'mcsa-windows-x64' else '.bin')
               archive = name + ('.zip' if name == 'mcsa-windows-x64' else '.tar.gz')
@@ -176,6 +193,7 @@ jobs:
           PY_SUMS
 
       - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           files: dist/*
           generate_release_notes: true
