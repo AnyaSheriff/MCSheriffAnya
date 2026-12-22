@@ -808,6 +808,13 @@ impl Chunk {
         // Заброшенные шахты — после пещер: проходы режут камень и пещеры,
         // над пустотой — мосты (mineshaft.rs).
         mineshaft::build(generator, &mut chunk, chunk_x, chunk_z);
+        // После проходки шахт известны и полости под дном, и их потолки.
+        if let Generator::Normal(terrain) = generator
+            && terrain.preview() && terrain.style() == terrain::Style::Vanilla
+        {
+            const SIDE: i32 = CHUNK_SIZE + 2;
+            seabed::support_bed(&mut chunk, |x, z| columns[((x + 1) * SIDE + z + 1) as usize].height);
+        }
         observe("mineshaft", &chunk);
         stronghold::build(generator, &mut chunk, chunk_x, chunk_z);
         observe("stronghold", &chunk);

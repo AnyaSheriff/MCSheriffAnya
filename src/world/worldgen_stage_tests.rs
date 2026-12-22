@@ -94,24 +94,49 @@ fn submerged_mine_keeps_its_ceiling_and_two_open_blocks() {
     let generator = Generator::Normal(Terrain::new(SEEDS[0], Style::Vanilla).with_preview(true));
     let (x, z) = (-1749_i32, 99_i32);
     let (lx, lz) = (x.rem_euclid(CHUNK_SIZE), z.rem_euclid(CHUNK_SIZE));
-    let mut ceiling = None;
-    let mut checked = false;
+    let mut checked = Vec::new();
     Chunk::generated_observed(&generator, x.div_euclid(CHUNK_SIZE), z.div_euclid(CHUNK_SIZE), |stage, chunk| {
+        if !matches!(stage, "dungeons" | "mineshaft" | "final") { return; }
+        checked.push(stage);
+        let at = |y| crate::blocks::block_at_state(chunk.block(lx, y, lz));
+        assert!(crate::blocks::full_cube(chunk.block(lx, 49, lz)));
         if stage == "dungeons" {
             assert!(terrain::supports_sea(chunk, lx, 49, lz));
-            let block = chunk.block(lx, 49, lz);
-            assert!(crate::blocks::full_cube(block));
-            ceiling = Some(block);
+            assert_eq!(at(49), Some("gravel"));
+            return;
         }
-        if matches!(stage, "mineshaft" | "final") {
-            assert_eq!(Some(chunk.block(lx, 49, lz)), ceiling, "{stage}");
-            for y in 47..=48 {
-                assert_eq!(crate::blocks::block_at_state(chunk.block(lx, y, lz)), Some("cave_air"), "{stage}");
-            }
-            checked |= stage == "mineshaft";
+        // Тонкий слой гравия над ходом заменён на камень на той же высоте.
+        assert_eq!(at(49), Some("stone"), "{stage}");
+        for y in 47..=48 {
+            assert_eq!(at(y), Some("cave_air"), "{stage}");
+        }
+        for y in 50..=terrain::SEA {
+            assert!(matches!(at(y), Some("water" | "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant")),
+                "{stage}: над шахтой на Y {y} обнаружен блок {:?}", at(y));
         }
     });
-    assert!(checked);
+    assert_eq!(checked, ["dungeons", "mineshaft", "final"]);
+}
+
+#[test]
+fn beaches_keep_their_sand_and_air_pockets_after_carving() {
+    // Здесь на первом берегу после обновления соседей песок опускался
+    // на три блока. На втором до захода игрока держался над пустотой.
+    let generator = Generator::Normal(Terrain::new(SEEDS[0], Style::Vanilla).with_preview(true));
+    for (x, z, top, gap) in [(2707_i32, -1245_i32, 60, 3), (2658, -1124, 61, 2)] {
+        let chunk = Chunk::generated(&generator, x.div_euclid(CHUNK_SIZE), z.div_euclid(CHUNK_SIZE));
+        let at = |y| crate::blocks::block_at_state(chunk.block(x.rem_euclid(CHUNK_SIZE), y, z.rem_euclid(CHUNK_SIZE)));
+        for y in top + 1..=terrain::SEA {
+            assert!(matches!(at(y), Some("water" | "seagrass" | "tall_seagrass")), "({x},{y},{z})");
+        }
+        for y in top - 2..=top {
+            assert_eq!(at(y), Some("sand"), "({x},{y},{z})");
+        }
+        assert_eq!(at(top - 3), Some("sandstone"), "({x},{z})");
+        for y in top - 3 - gap..top - 3 {
+            assert_eq!(at(y), Some("air"), "({x},{y},{z})");
+        }
+    }
 }
 
 #[test]
@@ -245,6 +270,49 @@ fn river_mouth_spreads_onto_the_low_banks() {
     let avg = f64::from(depth) / f64::from(n);
     assert!(n > 1300 && (0.6..=0.9).contains(&share), "вода {wet}/{n}");
     assert!((1.5..=5.0).contains(&avg), "глубина {avg}");
+}
+
+#[test]
+fn coastal_bay_stays_open_behind_a_dry_bar() {
+    // В сохранении 26.3 из 289 точек в бухте 281 под водой. На перемычке
+    // между бухтой и морем сухие 149 из 153. Отдельно проверяем обе стороны.
+    let terrain = Terrain::new(SEEDS[0], Style::Vanilla).with_preview(true);
+    let grid = terrain.relief_grid(3020, -1000, 3100, -913);
+    let wet = |x, z| grid.top(x, z) < terrain::SEA;
+    let row = |z| (3055..=3071).filter(|&x| wet(x, z)).count();
+    let bay: usize = (-948..=-932).map(row).sum();
+    let bar: usize = (-977..=-969).map(row).sum();
+    assert!(bay >= 245, "в бухте вода в {bay} точках из 289");
+    assert!(bar <= 20, "перемычку залило в {bar} точках из 153");
+    assert!(terrain::SEA - grid.top(3063, -940) >= 2);
+    assert!(wet(3063, -995) && wet(3063, -920));
+    assert!(!wet(3020, -940) && !wet(3100, -940));
+}
+
+#[test]
+fn outer_beach_keeps_a_strip_above_water() {
+    // В сохранениях 26.3 вода в 176 из 1048 точек у кромки суши.
+    // Высоты здесь проверяем до нанесения поверхностного слоя.
+    let tiles = [[(-56, -48), (56, 72), (48, 56)], [(56, -80), (-40, -24), (-40, 0)]];
+    let (n, wet, _) = shoreline_sample(tiles, |c| {
+        (-0.17..-0.155).contains(&c.continent) && c.weirdness.abs() > 0.26 && c.erosion < 0.3
+    });
+    let share = f64::from(wet) / f64::from(n);
+    assert!(n > 900 && (0.10..=0.24).contains(&share), "вода {wet}/{n}");
+}
+
+#[test]
+fn flat_estuaries_are_shallower_than_gorges() {
+    // В этих пологих устьях на двух сидах 26.3 вода в 1025 из 2089 точек,
+    // средняя глубина по затопленной части 3,46 блока. Льда в выборке нет.
+    let tiles = [[(48, -16), (48, 8), (56, -8)], [(-56, 56), (-56, 48), (-64, 80)]];
+    let (n, wet, depth) = shoreline_sample(tiles, |c| {
+        (-0.16..-0.11).contains(&c.continent) && c.weirdness.abs() < 0.24 && c.erosion > 0.39
+    });
+    let share = f64::from(wet) / f64::from(n);
+    assert!(n > 1900 && (0.35..=0.63).contains(&share), "вода {wet}/{n}");
+    let avg = f64::from(depth) / f64::from(wet);
+    assert!((2.0..=5.5).contains(&avg), "глубина {avg}");
 }
 
 #[test]

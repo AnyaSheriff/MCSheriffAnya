@@ -4,7 +4,7 @@
 
 use super::terrain::{Biome, Column, SEA};
 use super::underground::hash;
-use super::{CHUNK_SIZE, Chunk};
+use super::{AIR, CHUNK_SIZE, Chunk, MIN_Y};
 
 const SHALLOW_FLOOR: i32 = SEA - 10;
 
@@ -14,6 +14,41 @@ pub(super) fn shallow(height: i32) -> bool {
 
 fn state(name: &str) -> i32 {
     crate::blocks::state_by_name(name).expect("материал дна есть в таблице")
+}
+
+/// У сухого хода под водой последний блок сыпучего слоя служит
+/// потолком. Закрепляем его породой, сохраняя высоту дна и весь просвет.
+/// https://minecraft.wiki/w/Falling_Block — «block below is replaceable».
+/// Затопленные полости оставляем как есть. Их связь с морем [проверить].
+pub(super) fn support_bed(chunk: &mut Chunk, height: impl Fn(i32, i32) -> i32) {
+    let (sand, gravel) = (state("sand"), state("gravel"));
+    let (sandstone, stone) = (state("sandstone"), state("stone"));
+    let cave_air = state("cave_air");
+    let loose = |block| block == gravel || block == sand;
+
+    for x in 0..CHUNK_SIZE {
+        for z in 0..CHUNK_SIZE {
+            let top = height(x, z);
+            if !(MIN_Y + 1..SEA).contains(&top) {
+                continue;
+            }
+
+            let mut bottom = top;
+            let mut material = chunk.block(x, top, z);
+            while loose(material) && bottom > MIN_Y {
+                let below = chunk.block(x, bottom - 1, z);
+                if (below == AIR || below == cave_air)
+                    && super::terrain::supports_sea(chunk, x, top, z)
+                {
+                    let rock = if material == sand { sandstone } else { stone };
+                    chunk.put_generated(x, bottom, z, rock, true);
+                    break;
+                }
+                bottom -= 1;
+                material = below;
+            }
+        }
+    }
 }
 
 fn river(biome: Biome) -> bool {
@@ -179,6 +214,74 @@ mod tests {
             }
         }
         chunk
+    }
+
+    #[test]
+    fn loose_seabed_keeps_a_rock_ceiling_without_filling_the_tunnel() {
+        let (sand, gravel) = (state("sand"), state("gravel"));
+        let (water, ice) = (state("water"), state("ice"));
+        let mut chunk = Chunk::new();
+        // Один и тот же случай у четырёх краёв чанка. На двух краях
+        // верхний слой воды замёрз, под остальными открытое море.
+        for (x, z) in [(0, 0), (0, 15), (15, 0), (15, 15)] {
+            chunk.put_generated(x, SEA, z, if x == 0 { ice } else { water }, true);
+            chunk.put_generated(x, SEA - 1, z, water, true);
+            if z == 0 {
+                chunk.put_generated(x, SEA - 2, z, sand, true);
+                chunk.put_generated(x, SEA - 3, z, gravel, true);
+                chunk.put_generated(x, SEA - 4, z, sand, true);
+            } else {
+                chunk.put_generated(x, SEA - 2, z, gravel, true);
+                for y in SEA - 4..SEA - 2 {
+                    chunk.put_generated(x, y, z, state("cave_air"), true);
+                }
+            }
+        }
+
+        for _ in 0..2 {
+            support_bed(&mut chunk, |_, _| SEA - 2);
+            for x in [0, 15] {
+                for z in [0, 15] {
+                    assert_eq!(chunk.block(x, SEA, z), if x == 0 { ice } else { water });
+                    assert_eq!(chunk.block(x, SEA - 1, z), water);
+                }
+                assert_eq!(chunk.block(x, SEA - 2, 0), sand);
+                assert_eq!(chunk.block(x, SEA - 3, 0), gravel);
+                assert_eq!(chunk.block(x, SEA - 4, 0), state("sandstone"));
+                assert_eq!(chunk.block(x, SEA - 5, 0), AIR);
+                assert_eq!(chunk.block(x, SEA - 2, 15), state("stone"));
+                for y in SEA - 4..SEA - 2 {
+                    assert_eq!(chunk.block(x, y, 15), state("cave_air"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seabed_support_skips_land_pools_solid_strata_and_flooded_caves() {
+        let (sand, water) = (state("sand"), state("water"));
+        let mut chunk = Chunk::new();
+        for x in 0..5 {
+            chunk.put_generated(x, SEA - 2, 0, sand, true);
+            if x > 0 { chunk.put_generated(x, SEA - 1, 0, water, true); }
+            if x > 1 { chunk.put_generated(x, SEA, 0, water, true); }
+        }
+        chunk.put_generated(2, SEA - 3, 0, state("dirt"), true);
+        chunk.put_generated(3, SEA - 3, 0, water, true);
+        chunk.put_generated(4, SEA - 1, 0, state("clay"), true);
+        chunk.put_generated(5, SEA, 0, sand, true);
+        chunk.put_generated(6, MIN_Y, 0, sand, true);
+        let before = chunk.clone();
+        support_bed(&mut chunk, |x, _| match x {
+            5 => SEA,
+            6 => MIN_Y,
+            _ => SEA - 2,
+        });
+        for x in 0..7 {
+            for y in MIN_Y..=SEA {
+                assert_eq!(chunk.block(x, y, 0), before.block(x, y, 0));
+            }
+        }
     }
 
     #[test]

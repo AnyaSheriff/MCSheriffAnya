@@ -1463,29 +1463,50 @@ impl Terrain {
         let mut weight = smooth_step((-0.13 - continent) / 0.09)
             * smooth_step((continent + 1.08) / 0.08)
             * smooth_step((SEA as f64 + 0.5 - surface) / 4.0);
+        let wave = || self.detail.octaves(x / 144.0 + 441.61, z / 144.0 + 93.07, 2);
+        let mut shoal = None;
         // В срезах 26.3 у берега внешние гребни остаются под водой,
         // а внутренний склон обычно выходит на сушу. Для этих двух
         // переходов нужны разные уклоны. За пределами замеров [проверить].
         if continent > -0.25 {
             let coast = smooth_step((continent + 0.25) / 0.03)
                 * smooth_step((-0.1 - continent) / 0.03);
-            let submerged = smooth_step((-0.155 - continent) / 0.032);
+            let submerged = smooth_step((-0.16 - continent) / 0.022);
             weight += (submerged - weight) * coast;
 
             // Поднимаем низкие участки пляжа, оставляя проход к морю
             // в долинах. На уже высоком берегу сохраняем свой рельеф.
             let low = smooth_step((climate.erosion - 0.05) / 0.35);
             let rim = SEA as f64 + 3.4 - low * 1.6;
-            let bank = surface + (rim - surface).max(0.0) * 0.8;
-            let channel = smooth_step((-climate.peaks_valleys() - 0.5) / 0.48);
-            let bed = (rim - channel * 15.0).min(bank);
+            // У пологого выхода долины отмечаем небольшие заливы на
+            // продолжении гребней шельфа. Второй раз волны не считаем.
+            let flat = smooth_step((climate.erosion - 0.31) / 0.1);
+            let marsh = smooth_step((climate.erosion - 0.51) / 0.08);
+            let inlet = smooth_step((climate.erosion - 0.33) / 0.06)
+                * smooth_step((0.295 - climate.weirdness.abs()) / 0.13)
+                * smooth_step((68.0 - surface) / 4.0);
+            let cut = if inlet > 0.0 && weight < 1.0 {
+                let crest = wave();
+                shoal = Some(crest);
+                (4.5 - 2.0 * marsh) * inlet * smooth_step((crest - 0.1) / 0.1)
+            } else {
+                0.0
+            };
+            let bank = surface + (rim - surface).max(0.0) * 0.8 - cut;
+
+            // На плоском побережье даже в центре русла слой воды тоньше.
+            // Сужаем русло к краям и поднимаем дно у болот [проверить].
+            let edge = 0.05 * flat;
+            let channel = smooth_step((-climate.peaks_valleys() - 0.5 - edge) / (0.48 - edge));
+            let depth = 15.0 - 8.0 * flat - 5.0 * marsh;
+            let bed = (rim - channel * depth).min(bank);
             let shore = bank + (bed - bank) * smooth_step(channel / 0.5);
             surface += (shore - surface) * coast;
         }
         if weight == 0.0 { return surface; }
 
         let shelf = smooth_step((continent + 0.50) / 0.07);
-        let bank = self.detail.octaves(x / 144.0 + 441.61, z / 144.0 + 93.07, 2);
+        let bank = shoal.unwrap_or_else(wave);
         let slope = self.relief.octaves(x / 22.0 - 51.59, z / 22.0 + 301.47, 2);
         let rise = (bank + slope) * (14.5 + 6.0 * shelf);
         // На шельфе впадины мельче холмов. У верхней границы не
@@ -1669,7 +1690,12 @@ impl Terrain {
             // уровней 0–1, средняя и дальняя суша), — долина сухая: дно чуть
             // выше воды, а не озеро посреди суши.
             let dry = smooth_step((-0.3 - climate.erosion) / 0.15) * smooth_step(climate.continent / 0.06);
-            let river = SEA as f64 - 1.0 - depth * depth * RIVER_DEPTH * (1.0 - dry) + dry * 6.0;
+            let shoal = if self.preview && self.style == Style::Vanilla && climate.continent < -0.1 {
+                let plain = smooth_step((climate.erosion - 0.31) / 0.1);
+                let swamp = smooth_step((climate.erosion - 0.51) / 0.08);
+                (0.24 * plain + 0.4 * swamp) * smooth_step((-0.1 - climate.continent) / 0.025)
+            } else { 0.0 };
+            let river = SEA as f64 - 1.0 - depth * depth * RIVER_DEPTH * (1.0 - dry) * (1.0 - shoal) + dry * 6.0;
             // Берег не плоский: от кромки воды суша поднимается склоном.
             let bank = river + (0.9 - pv).max(0.0) * RIVER_BANK;
 
@@ -1878,14 +1904,12 @@ impl Terrain {
             };
         }
 
-        // Биом для правил поверхности берётся со сдвигом на пару блоков, как
-        // у снега: у оригинала блок берёт биом одной из соседних клеток по
-        // своему случайному сдвигу, и край песка пустыни или пляжа выходит
-        // рваным, а не ровной лесенкой по клеткам 4×4. Глубже правил
-        // поверхности нет — там сдвиг незачем считать.
+        // На мелководье соседние столбцы делят одну границу грунта.
+        // В остальных местах сохраняем сдвиг снега и льда. На глубине
+        // правила поверхности уже не действуют.
         let surface_column = Column {
             height: run_top,
-            biome: if depth <= 12 { self.weather_biome(column, x, z) } else { column.biome },
+            biome: if depth <= 12 { self.cover_biome(column, x, z, run_top) } else { column.biome },
             ..*column
         };
 
@@ -1903,6 +1927,54 @@ impl Terrain {
         }
     }
 
+    #[cfg(not(seedmap_core))]
+    fn surface_roll(&self, x: i32, z: i32) -> u64 {
+        let mixed = (x as i64)
+            .wrapping_mul(341_873_128_712)
+            .wrapping_add((z as i64).wrapping_mul(132_897_987_541))
+            ^ self.seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        Random::new(mixed).next()
+    }
+
+    /// На мелководье 26.3 у границы пляжа в срезах редко встречаются
+    /// отдельные столбцы песка посреди земли. Для каждой клетки 4×4
+    /// сдвигаем её центр один раз. Соседи делят одну и ту же границу,
+    /// даже если их чанки строятся раздельно [проверить].
+    #[cfg(not(seedmap_core))]
+    fn shelf_cell(&self, x: i32, z: i32) -> (i32, i32) {
+        let (left, north) = (x.wrapping_sub(2) & !3, z.wrapping_sub(2) & !3);
+        let mut nearest = (left, north);
+        let mut best = i32::MAX;
+        // Из четырёх соседних центров выбираем ближайший после сдвига.
+        // В блоке 1024 доли, от середины первого блока до центра клетки 1,5.
+        let jitter = |v: u64| (2 * (v & 255) as i32 - 255) * 8;
+        for cz in [north, north.wrapping_add(4)] {
+            for cx in [left, left.wrapping_add(4)] {
+                let bits = self.surface_roll(cx, cz);
+                let dx = x.wrapping_sub(cx) * 1024 - 1536 - jitter(bits >> 16);
+                let dz = z.wrapping_sub(cz) * 1024 - 1536 - jitter(bits >> 40);
+                let distance = dx * dx + dz * dz;
+                if distance < best {
+                    best = distance;
+                    nearest = (cx, cz);
+                }
+            }
+        }
+        nearest
+    }
+
+    #[cfg(not(seedmap_core))]
+    fn cover_biome(&self, column: &Column, x: i32, z: i32, top: i32) -> Biome {
+        if self.preview && self.style == Style::Vanilla
+            && column.height == top && super::seabed::shallow(top)
+        {
+            let (cx, cz) = self.shelf_cell(x, z);
+            self.shifted_biome(column, x, z, cx, cz)
+        } else {
+            self.weather_biome(column, x, z)
+        }
+    }
+
     /// Биом, по которому решаются снег и лёд в этом месте: биом клетки 4×4,
     /// куда попадает место, сдвинутое на пару блоков в свою случайную
     /// сторону. Так край снега и льда рваный, как у оригинала, а не ровная
@@ -1910,13 +1982,13 @@ impl Terrain {
     /// лишь блок поверх земли.
     #[cfg(not(seedmap_core))]
     fn weather_biome(&self, column: &Column, x: i32, z: i32) -> Biome {
-        let mixed = (x as i64)
-            .wrapping_mul(341_873_128_712)
-            .wrapping_add((z as i64).wrapping_mul(132_897_987_541))
-            ^ self.seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        let roll = Random::new(mixed).next();
+        let roll = self.surface_roll(x, z);
         let (to_x, to_z) = (x + (roll % 5) as i32 - 2, z + ((roll >> 8) % 5) as i32 - 2);
+        self.shifted_biome(column, x, z, to_x, to_z)
+    }
 
+    #[cfg(not(seedmap_core))]
+    fn shifted_biome(&self, column: &Column, x: i32, z: i32, to_x: i32, to_z: i32) -> Biome {
         if (to_x & !3, to_z & !3) == (x & !3, z & !3) {
             return column.biome;
         }
@@ -3719,6 +3791,70 @@ fn named(name: &str) -> i32 {
 #[cfg(all(test, not(seedmap_core)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shallow_bay_keeps_connected_sand_without_a_four_block_grid() {
+        // Выравниваем только высоту, сохраняя биомы бухты. На мелководье
+        // без пятен глины и гравия проверяем саму границу двух грунтов.
+        const SIDE: usize = 136;
+        let terrain = Terrain::new(1_792_932_773_345_722_119, Style::Vanilla).with_preview(true);
+        let mut sand = Vec::with_capacity(SIDE * SIDE);
+        for z in -1036..-900 {
+            for x in 2996..3132 {
+                let mut column = Column { biome: terrain.biome_at(x, z), ..Column::flat(SEA - 3) };
+                column.biome = terrain.cover_biome(&column, x, z, column.height);
+                sand.push(terrain.seabed(&column, x, z, 0) == Some("sand"));
+            }
+        }
+        let area = sand.iter().filter(|&&sandy| sandy).count();
+        let (mut isolated, mut edges, mut grid) = (0, 0, 0);
+        for i in SIDE..sand.len() - SIDE {
+            let (x, z) = (i % SIDE, i / SIDE);
+            if x == 0 || x == SIDE - 1 { continue; }
+            if [i - 1, i + 1, i - SIDE, i + SIDE].iter().all(|&j| sand[i] != sand[j]) {
+                isolated += 1;
+            }
+            for (j, axis) in [(i + 1, x), (i + SIDE, z)] {
+                if sand[i] != sand[j] {
+                    edges += 1;
+                    if axis % 4 == 3 { grid += 1; }
+                }
+            }
+        }
+        assert!((5000..7500).contains(&area), "песок занял {area} столбцов");
+        assert!(isolated <= 12, "одиночных столбцов на мелководье {isolated}");
+        assert!((450..1100).contains(&edges), "длина края {edges}");
+        assert!(grid * 2 < edges, "граница повторяет сетку в {grid} из {edges} мест");
+    }
+
+    #[test]
+    fn shelf_selection_is_local_and_preserves_weather_land_and_lower_ledges() {
+        for (style, preview) in [(Style::Vanilla, true), (Style::Vanilla, false), (Style::Smooth, true)] {
+            let terrain = Terrain::new(1_792_932_773_345_722_119, style).with_preview(preview);
+            let edges = (-33..=33).flat_map(|x| [-33, -32, -1, 0, 15, 16].map(|z| (x, z)));
+            let bay = (2996..3132).flat_map(|x| [-1028, -967].map(|z| (x, z)));
+            let mut changed = 0;
+            for (x, z) in edges.chain(bay) {
+                let column = Column { biome: terrain.biome_at(x, z), ..Column::flat(SEA - 3) };
+                let (cx, cz) = terrain.shelf_cell(x, z);
+                assert_eq!((cx & 3, cz & 3), (0, 0));
+                assert!((-2..=5).contains(&(x - cx)) && (-2..=5).contains(&(z - cz)));
+                let roll = terrain.surface_roll(x, z);
+                let weather = terrain.biome_at(x + (roll % 5) as i32 - 2, z + ((roll >> 8) % 5) as i32 - 2);
+                assert_eq!(terrain.weather_biome(&column, x, z), weather);
+                for depth in [-2, 0, 1, 3, 10, 11, 24] {
+                    let top = SEA - depth;
+                    let level = Column { height: top, ..column };
+                    let shallow = preview && style == Style::Vanilla && (1..=10).contains(&depth);
+                    let expected = if shallow { terrain.biome_at(cx, cz) } else { weather };
+                    if expected != weather { changed += 1; }
+                    assert_eq!(terrain.cover_biome(&level, x, z, top), expected);
+                    assert_eq!(terrain.cover_biome(&level, x, z, top - 1), weather);
+                }
+            }
+            assert_eq!(changed > 0, preview && style == Style::Vanilla);
+        }
+    }
 
     #[test]
     fn submerged_cover_transitions_from_soil_to_a_single_deep_layer() {
