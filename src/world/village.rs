@@ -674,7 +674,7 @@ type Cache<K, V> = OnceLock<Mutex<HashMap<K, Arc<V>>>>;
 
 /// Раскладка деревни — одна на старт, хранится, пока мир жив.
 pub(super) fn plan_cached(terrain: &super::terrain::Terrain, kind: Kind, chunk_x: i32, chunk_z: i32) -> Arc<Vec<Placed>> {
-    static CACHE: Cache<(i64, u8, Kind, i32, i32), Vec<Placed>> = OnceLock::new();
+    static CACHE: Cache<(i64, u64, Kind, i32, i32), Vec<Placed>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (terrain.seed(), terrain.generation_profile(), kind, chunk_x, chunk_z);
 

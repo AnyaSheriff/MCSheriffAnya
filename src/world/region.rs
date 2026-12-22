@@ -247,24 +247,60 @@ pub fn read_slot(path: &Path, slot: usize) -> io::Result<Stored> {
     Ok(parse_record(raw, length))
 }
 
-/// Начало файла должно быть нашим и нашей версии: чужой файл не читаем и,
-/// главное, не пишем — он мог бы пропасть.
-/// Строгий офлайн-анализ: усечённая таблица не означает пустой регион.
-#[cfg(target_os = "linux")]
-pub(super) fn validate_for_migration(path: &Path) -> io::Result<()> {
-    let file=File::open(path)?;
-    let mut header=vec![0;HEADER_LEN];file.read_exact_at(&mut header,0)?;check_head(&header)?;
-    let size=file.metadata()?.len();let mut ranges=Vec::new();
+/// Для чтения заголовков и служебных файлов под замком мира.
+pub(super) fn open_regular(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    crate::layout::check_open_world_file(path, &file)?;
+    Ok(file)
+}
+
+/// Строка z, бит x. Усечённая таблица не означает пустой регион.
+pub(super) fn occupied_slots(path: &Path) -> io::Result<[u32; 32]> {
+    let file = open_regular(path)?;
+    let mut header = vec![0; HEADER_LEN];
+    file.read_exact_at(&mut header, 0)?;
+    check_head(&header)?;
+    let size = file.metadata()?.len();
+    let mut ranges = Vec::new();
+    let mut rows = [0u32; 32];
     for slot in 0..SLOTS {
-        let (offset,length)=entry(&header[TABLE_AT..],slot);
-        if length==0 {continue;}
-        let first=(offset as u64)*UNIT as u64;let end=first+length as u64;
-        if offset<HEADER_UNITS || length<PRELUDE || end>size {return Err(io::Error::new(io::ErrorKind::InvalidData,"повреждена таблица региона"));}
-        ranges.push((first,end));
+        let (offset, length) = entry(&header[TABLE_AT..], slot);
+        if length == 0 {
+            if offset != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "повреждена пустая запись региона"));
+            }
+            continue;
+        }
+        let first = (offset as u64) * UNIT as u64;
+        let end = first + length as u64;
+        if offset < HEADER_UNITS || length < PRELUDE || end > size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "повреждена таблица региона"));
+        }
+        ranges.push((first, end));
+        rows[slot / 32] |= 1u32 << (slot % 32);
     }
     ranges.sort_unstable();
-    if ranges.windows(2).any(|pair|pair[0].1>pair[1].0){return Err(io::Error::new(io::ErrorKind::InvalidData,"пересекаются записи чанков"));}
-    Ok(())
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "пересекаются записи чанков"));
+    }
+    Ok(rows)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn validate_for_migration(path: &Path) -> io::Result<()> {
+    occupied_slots(path).map(|_| ())
 }
 
 fn check_head(head: &[u8]) -> io::Result<()> {
@@ -600,6 +636,56 @@ mod tests {
                 state as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn occupied_slots_reads_rows_and_empty_region() {
+        let dir = directory("occupied_slots");
+        let path = path_for(&dir, -1, -1);
+        write_slots(&path, &[]).unwrap();
+        assert_eq!(occupied_slots(&path).unwrap(), [0; 32]);
+        write_slots(&path, &[(slot_of(-1, -1), &[1]), (slot_of(-32, -32), &[2])]).unwrap();
+        let rows = occupied_slots(&path).unwrap();
+        assert_eq!(rows[0], 1);
+        assert_eq!(rows[31], 1 << 31);
+        assert_eq!(rows.iter().map(|row| row.count_ones()).sum::<u32>(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn occupied_slots_rejects_bad_headers_and_overlaps() {
+        let dir = directory("occupied_bad");
+        let path = path_for(&dir, 0, 0);
+        write_slots(&path, &[(0, &[1])]).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut bad = original.clone();
+        bad[0] = 0;
+        fs::write(&path, &bad).unwrap();
+        assert!(occupied_slots(&path).is_err());
+        fs::write(&path, &original[..HEADER_LEN - 1]).unwrap();
+        assert!(occupied_slots(&path).is_err());
+        let mut bad = original.clone();
+        let first = bad[TABLE_AT..TABLE_AT + 8].to_vec();
+        bad[TABLE_AT + 8..TABLE_AT + 16].copy_from_slice(&first);
+        fs::write(&path, &bad).unwrap();
+        assert!(occupied_slots(&path).is_err());
+        let mut bad = original;
+        set_entry(&mut bad[TABLE_AT..], 0, HEADER_UNITS, u32::MAX as usize);
+        fs::write(&path, &bad).unwrap();
+        assert!(occupied_slots(&path).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn occupied_slots_rejects_symlink() {
+        let dir = directory("occupied_link");
+        let path = path_for(&dir, 0, 0);
+        write_slots(&path, &[]).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(occupied_slots(&link).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Записанный чанк читается обратно ровно таким же.

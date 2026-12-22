@@ -143,7 +143,7 @@ fn turned_box(library: &Library, entry: &Entry, turns: u8) -> ((i32, i32), (i32,
 }
 
 pub fn site_in(terrain: &super::terrain::Terrain, region_x: i32, region_z: i32) -> Option<Arc<Site>> {
-    type Sites = Mutex<HashMap<(i64, u8, i32, i32), Option<Arc<Site>>>>;
+    type Sites = Mutex<HashMap<(i64, u64, i32, i32), Option<Arc<Site>>>>;
     static CACHE: OnceLock<Sites> = OnceLock::new();
     #[cfg(not(seedmap_core))]
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));

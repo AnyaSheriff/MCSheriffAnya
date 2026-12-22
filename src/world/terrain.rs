@@ -899,6 +899,10 @@ const RIVER_BANK: f64 = 300.0;
 
 /// Рельеф мира: набор шумов от одного семени.
 pub struct Terrain {
+    /// Контур на момент обновления. Он один для всех потоков и не растёт
+    /// при открытии или сохранении соседних чанков.
+    #[cfg(not(seedmap_core))]
+    pub(super) edges: Option<Box<super::terrain_edges::Edges>>,
     /// Опыт A6: включается только MCSA_A6_DENSITY=1, приёмка не пройдена [проверить].
     density_router: Option<Box<terrain_density::Router>>,
     /// Фазы климата 26.3; старые профили оставляют прежние шумы.
@@ -949,6 +953,8 @@ impl Terrain {
     /// климат и рельеф повторяли бы друг друга.
     pub fn new(seed: i64, style: Style) -> Terrain {
         Terrain {
+            #[cfg(not(seedmap_core))]
+            edges: None,
             density_router: None,
             climate_fields: None,
             continent: Noise::new(seed),
@@ -1034,10 +1040,16 @@ impl Terrain {
 
     /// Ключ кэшей генерации: профиль влияет на высоту и декорации даже
     /// при одинаковом семени. Стиль занимает младший бит, 26.3 — следующий,
-    /// опытная плотность A6 — третий.
-    pub fn generation_profile(&self) -> u8 {
-        u8::from(self.style == Style::Vanilla) | (u8::from(self.preview) << 1)
-            | (u8::from(self.density_router.is_some()) << 2)
+    /// опытная плотность A6 — третий. Старшие биты различают контуры
+    /// двух обновлённых миров, даже если у них совпадают семена.
+    pub fn generation_profile(&self) -> u64 {
+        let flags = u64::from(self.style == Style::Vanilla) | (u64::from(self.preview) << 1)
+            | (u64::from(self.density_router.is_some()) << 2);
+        #[cfg(not(seedmap_core))]
+        if let Some(edges) = &self.edges {
+            return flags | edges.cache_key();
+        }
+        flags
     }
 
     /// Семя мира, от которого заведены шумы.
@@ -1621,6 +1633,16 @@ impl Terrain {
         // Одной эрозии недостаточно: такой же пояс есть у тёплых плато.
         // В умеренном климате меняем только верхушки высоких гребней.
         let ridge_weight = if shape_ridges { climate.ridge_weight() } else { 0.0 };
+        // Меняем сразу обе составляющие высоты в узлах общей сетки,
+        // до интерполяции и расчёта пещер. У самого шва прежняя плотность
+        // должна совпадать и при генерации соседей в обратном порядке.
+        #[cfg(not(seedmap_core))]
+        let ridge_weight = if ridge_weight > 0.0
+            && (climate.erosion < -0.15 || (climate.erosion - 0.5).abs() < 0.12)
+            && let Some(edges) = &self.edges
+        {
+            ridge_weight * smooth_step(edges.progress(x, z))
+        } else { ridge_weight };
         let alpine = if ridge_weight > 0.0 && climate.erosion < -0.15 {
             let cold = smooth_step((-0.15 - climate.temperature) / 0.25);
             let peak = smooth_step((0.2 - climate.temperature) / 0.18)
@@ -2056,7 +2078,7 @@ impl Terrain {
         // в них попадает, — сотни: биом клетки запоминаем, чтобы не считать
         // климат заново. Кэш свой у потока и сбрасывается, когда разрастётся.
         thread_local! {
-            static CELLS: std::cell::RefCell<std::collections::HashMap<(i64, u8, i32, i32), Biome>> =
+            static CELLS: std::cell::RefCell<std::collections::HashMap<(i64, u64, i32, i32), Biome>> =
                 std::cell::RefCell::new(std::collections::HashMap::new());
         }
 
@@ -2306,7 +2328,7 @@ impl Terrain {
     /// Тоже запоминается: соседние клетки спрашивают одни и те же чанки.
     fn rough_surface(&self, chunk_x: i32, chunk_z: i32) -> i32 {
         thread_local! {
-            static SURFACES: std::cell::RefCell<std::collections::HashMap<(i64, u8, i32, i32), i32>> =
+            static SURFACES: std::cell::RefCell<std::collections::HashMap<(i64, u64, i32, i32), i32>> =
                 std::cell::RefCell::new(std::collections::HashMap::new());
         }
 
@@ -3809,7 +3831,7 @@ enum Fluid {
 
 /// Запомненные клетки водоёмов: (семя, профиль генерации, клетка) →
 /// уровень и род жидкости.
-type FillCache = std::collections::HashMap<(i64, u8, (i32, i32, i32)), Option<(i32, Fluid)>>;
+type FillCache = std::collections::HashMap<(i64, u64, (i32, i32, i32)), Option<(i32, Fluid)>>;
 
 /// Своё число клетки водоёмов.
 fn cell_seed((x, y, z): (i32, i32, i32)) -> i64 {
@@ -3985,6 +4007,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn old_ridge_density_at_edges_and_current_density_in_unexplored_country() {
+        let fresh = Terrain::new(13, Style::Vanilla).with_preview(true);
+        let mut upgraded = Terrain::new(13, Style::Vanilla).with_preview(true);
+        upgraded.edges = Some(crate::world::terrain_edges::fixture(&[(-1, -1)]));
+        assert_ne!(fresh.generation_profile(), upgraded.generation_profile());
+        for erosion in [-0.55, 0.5] {
+            let c = Climate { continent: 0.35, erosion, weirdness: 0.48, temperature: -0.35, humidity: 0.0 };
+            let mut partial = false;
+            for x in (-16..=128).step_by(4) {
+                let base = fresh.relief_for(&c, x, -8, false);
+                let latest = fresh.relief_at(&c, x, -8);
+                let sample = upgraded.relief_at(&c, x, -8);
+                let values = |r: &Relief| [r.surface, r.wobble, r.rugged, r.wide, r.cap];
+                if x <= 8 {
+                    assert_eq!(values(&sample), values(&base));
+                } else if x >= 104 {
+                    assert_eq!(values(&sample), values(&latest));
+                } else {
+                    partial |= values(&sample) != values(&base) && values(&sample) != values(&latest);
+                }
+            }
+            assert!(partial, "не сработал плавный переход при эрозии {erosion}");
         }
     }
 

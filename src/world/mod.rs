@@ -64,6 +64,7 @@ pub mod ocean;
 mod seabed;
 pub mod region;
 pub mod terrain;
+mod terrain_edges;
 pub mod trees;
 mod tree_shapes_26_3;
 pub mod underground;
@@ -1923,7 +1924,6 @@ impl World {
             chunks: HashMap::default(),
             events: Journal::new(),
             parked: Vec::new(),
-            storage,
             tick,
             scheduled: BinaryHeap::new(),
             waiting: HashMap::new(),
@@ -1937,11 +1937,18 @@ impl World {
             kind,
             generator: Arc::new(match kind {
                 WorldKind::Flat => Generator::Flat,
-                WorldKind::Normal => Generator::Normal(Terrain::new(seed, Style::Vanilla).with_preview(preview)),
+                WorldKind::Normal => {
+                    let mut terrain = Terrain::new(seed, Style::Vanilla).with_preview(preview);
+                    if preview && !level.new {
+                        terrain.edges = terrain_edges::load(&storage, seed, level.ridges)?;
+                    }
+                    Generator::Normal(terrain)
+                }
                 WorldKind::SuperSmooth => Generator::Normal(Terrain::new(seed, Style::Smooth).with_preview(preview)),
                 WorldKind::Nether => Generator::Nether(nether::Nether::new(seed)),
                 WorldKind::End => Generator::End(the_end::End::new(seed)),
             }),
+            storage,
             block_events: std::collections::VecDeque::new(),
             redstone: redstone::Memory::new(),
             destroyed: Vec::new(),
@@ -4245,6 +4252,13 @@ impl World {
             }
         }
 
+        if let Generator::Normal(terrain) = self.generator.as_ref()
+            && terrain.preview() && terrain.style() == Style::Vanilla
+        {
+            let version = if terrain.edges.is_some() { "blended" } else { "current" };
+            text.push_str(&format!("ridges-0.2.12 = {version}\n"));
+        }
+
         if self.fight.started {
             text.push_str(&self.fight.save());
         }
@@ -4348,7 +4362,7 @@ impl World {
         }
 
         let path = self.storage.data.clone();
-        writer::write_file(TICKS, move || write_atomically(&path, TICKS, &text));
+        writer::write_file(TICKS, move || write_atomically(&path, TICKS, text.as_bytes()));
         self.ticks_written.set(print);
     }
 
@@ -4798,7 +4812,7 @@ impl World {
 
         let text: String = self.portals.iter().map(|(x, y, z)| format!("portal = {} {} {}\n", x, y, z)).collect();
 
-        if let Err(error) = write_atomically(&self.storage.data, PORTALS, &text) {
+        if let Err(error) = write_atomically(&self.storage.data, PORTALS, text.as_bytes()) {
             log_error!("Не удалось записать {}: {}", PORTALS, error);
         }
     }
@@ -5981,6 +5995,9 @@ struct Level {
     /// сервером, у которого типов не было.
     kind: Option<WorldKind>,
 
+    /// У старых миров метки нет. У переходных сохраняем исходный контур отдельно.
+    ridges: Option<terrain_edges::Ridges>,
+
     /// Места, ждущие своего такта.
     waiting: Vec<SavedTick>,
 
@@ -6034,8 +6051,8 @@ fn open_world_write(path: &Path, read: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn write_pending(path: &Path, text: &str) -> io::Result<()> {
-    // Только для level.dat_new, ticks.dat_new и portals.dat_new. Не пишем
+fn write_pending(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // Только для временных файлов мира с окончанием _new. Не пишем
     // в прежний файл даже после проверки числа ссылок. Если за время между
     // удалением незавершённой записи и созданием появилась другая, отказываем.
     let mut file = match File::create_new(path) {
@@ -6047,17 +6064,17 @@ fn write_pending(path: &Path, text: &str) -> io::Result<()> {
         }
         Err(e) => return Err(e),
     };
-    file.write_all(text.as_bytes())?;
+    file.write_all(bytes)?;
     file.sync_all()
 }
 
 /// Записывает файл в папке мира целиком или никак: новое пишется рядом,
 /// сбрасывается на диск и встаёт на место прежнего.
-fn write_atomically(directory: &Path, name: &str, text: &str) -> io::Result<()> {
+fn write_atomically(directory: &Path, name: &str, data: impl AsRef<[u8]>) -> io::Result<()> {
     let target = directory.join(name);
     let fresh = directory.join(format!("{}_new", name));
 
-    write_pending(&fresh, text)?;
+    write_pending(&fresh, data.as_ref())?;
 
     fs::rename(&fresh, &target)?;
     region::sync_directory(directory);
@@ -6076,7 +6093,7 @@ fn write_level(directory: &Path, text: &str) -> io::Result<()> {
     let target = directory.join(LEVEL);
     let fresh = directory.join(LEVEL_NEW);
 
-    write_pending(&fresh, text)?;
+    write_pending(&fresh, text.as_bytes())?;
 
     if target.exists() {
         fs::rename(&target, directory.join(LEVEL_OLD))?;
@@ -6207,6 +6224,7 @@ impl Level {
             time_offset: 0,
             seed: None,
             kind: None,
+            ridges: None,
             waiting: Vec::new(),
             moving: Vec::new(),
             cargo: Vec::new(),
@@ -6243,6 +6261,11 @@ fn read_level(path: &Path) -> Result<Option<Level>, String> {
             "time-offset" => level.time_offset = value.parse().unwrap_or(0),
             "seed" => level.seed = value.parse().ok(),
             "type" => level.kind = Some(WorldKind::from_setting(value)),
+            "ridges-0.2.12" => level.ridges = Some(match value {
+                "current" => terrain_edges::Ridges::Current,
+                "blended" => terrain_edges::Ridges::Blended,
+                _ => return Err("неизвестный вариант горного рельефа".into()),
+            }),
             "spawn" => level.spawn = read_spawn(value),
             "dragon-fight" => level.fight.read_flags(value),
             "weather" => level.weather = crate::weather::Weather::read(value),
@@ -7417,6 +7440,60 @@ mod safety_tests {
 
         drop(world);
         let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn ridge_transition_survives_saves_without_following_the_player() {
+        let catalog = crate::gameplay_catalog::Catalog::new(crate::gameplay_catalog::Profile::Preview26_3);
+        for legacy in [true, false] {
+            let path = directory(if legacy { "ridge_legacy" } else { "ridge_dimensions" });
+            let storage = || if legacy {
+                crate::layout::Storage::legacy(&path)
+            } else {
+                crate::layout::Storage::dimension(&path, crate::dimension::Dimension::Overworld)
+            };
+            let open = || World::open_files(storage(), Some(13), WorldKind::Normal, catalog);
+            let contour = storage().data.join(terrain_edges::FILE);
+            let profile = |world: &World| {
+                let Generator::Normal(t) = world.generator.as_ref() else { unreachable!() };
+                t.generation_profile()
+            };
+            let mut fresh = open().unwrap();
+            let plain = profile(&fresh);
+            fresh.ensure(-1, -1);
+            fresh.save_all();
+            drop(fresh);
+            assert_eq!(profile(&open().unwrap()), plain);
+            assert!(!contour.exists(), "у нового мира не нужен переход");
+
+            // Снимаем только метку версии, как у мира до смены генерации.
+            let level = path.join(LEVEL);
+            let previous = fs::read_to_string(&level).unwrap();
+            assert!(previous.contains("ridges-0.2.12 = current"));
+            fs::write(&level, previous.replace("ridges-0.2.12 = current\n", "")).unwrap();
+            let mut upgraded = open().unwrap();
+            let blended = profile(&upgraded);
+            assert_ne!(blended, plain);
+            assert_eq!(plain & 7, blended & 7);
+            let snapshot = fs::read(&contour).unwrap();
+            let source = upgraded.source();
+            assert!(Arc::ptr_eq(&source.generator, &upgraded.generator));
+            upgraded.ensure(4, -1);
+            upgraded.save_all();
+            drop(upgraded);
+            let reopened = open().unwrap();
+            assert_eq!(profile(&reopened), blended);
+            assert_eq!(fs::read(&contour).unwrap(), snapshot);
+            let Generator::Normal(t) = reopened.generator.as_ref() else { unreachable!() };
+            let edges = t.edges.as_ref().unwrap();
+            assert_eq!(edges.progress(0, -8), 0.0);
+            assert_eq!(edges.progress(56, -8), 0.5);
+            assert_eq!(edges.progress(104, -8), 1.0);
+            drop(reopened);
+            fs::remove_file(&contour).unwrap();
+            assert!(open().is_err(), "потерянный контур нельзя снять заново с других чанков");
+            fs::remove_dir_all(&path).unwrap();
+        }
     }
 
     /// Чанк, приготовленный в стороне до выгрузки своего места, не ложится

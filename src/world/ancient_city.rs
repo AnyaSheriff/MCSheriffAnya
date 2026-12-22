@@ -76,7 +76,7 @@ fn pick(seed: i64, chunk_x: i32, chunk_z: i32) -> (usize, u8) {
 
 /// Стоит ли город в этой области: чанк старта.
 pub fn start_in(terrain: &super::terrain::Terrain, region_x: i32, region_z: i32) -> Option<(i32, i32)> {
-    type Starts = Mutex<HashMap<(i64, u8, i32, i32), Option<(i32, i32)>>>;
+    type Starts = Mutex<HashMap<(i64, u64, i32, i32), Option<(i32, i32)>>>;
     static CACHE: OnceLock<Starts> = OnceLock::new();
     #[cfg(not(seedmap_core))]
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));

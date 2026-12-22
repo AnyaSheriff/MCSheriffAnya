@@ -312,7 +312,7 @@ fn tent_in(terrain: &super::terrain::Terrain, chunk_x: i32, chunk_z: i32) -> Opt
 }
 
 pub fn site_in(terrain: &super::terrain::Terrain, region_x: i32, region_z: i32) -> Option<Arc<Site>> {
-    type Sites = Mutex<HashMap<(i64, i32, i32), Option<Arc<Site>>>>;
+    type Sites = Mutex<HashMap<(i64, u64, i32, i32), Option<Arc<Site>>>>;
     static CACHE: OnceLock<Sites> = OnceLock::new();
 
     if !terrain.preview() {
@@ -320,7 +320,7 @@ pub fn site_in(terrain: &super::terrain::Terrain, region_x: i32, region_z: i32) 
     }
 
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (terrain.seed(), region_x, region_z);
+    let key = (terrain.seed(), terrain.generation_profile(), region_x, region_z);
 
     if let Some(found) = cache.lock().unwrap_or_else(|poison| poison.into_inner()).get(&key) {
         return found.clone();

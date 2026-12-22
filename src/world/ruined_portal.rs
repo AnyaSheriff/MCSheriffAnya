@@ -267,7 +267,7 @@ fn buried_height_263(vertical: Vertical, top: i32, height: i32, random: &mut tem
     }
 }
 
-type Starts = Mutex<HashMap<(i64, i32, i32, bool, u8), Option<Portal>>>;
+type Starts = Mutex<HashMap<(i64, i32, i32, bool, u64), Option<Portal>>>;
 
 fn cache() -> &'static Starts {
     static CACHE: OnceLock<Starts> = OnceLock::new();

@@ -307,7 +307,7 @@ fn ring_candidates(seed: i64) -> Vec<((i32, i32), i64)> {
 /// предпочтительному биому (`land` принимает мировые координаты блоков).
 /// Считаются один раз на семя.
 pub fn starts(seed: i64, land: &dyn Fn(i32, i32) -> bool) -> Arc<Vec<(i32, i32)>> {
-    starts_with_profile(seed, false, land)
+    starts_with_profile(seed, 0, land)
 }
 
 // Отдельная ячейка на ключ: долгий поиск не держит общий замок и не
@@ -315,10 +315,10 @@ pub fn starts(seed: i64, land: &dyn Fn(i32, i32) -> bool) -> Arc<Vec<(i32, i32)>
 #[cfg(not(seedmap_core))]
 type StartCell = Arc<OnceLock<Arc<Vec<(i32, i32)>>>>;
 #[cfg(not(seedmap_core))]
-type StartCache = Mutex<HashMap<(i64, bool), StartCell>>;
+type StartCache = Mutex<HashMap<(i64, u64), StartCell>>;
 
 #[cfg(not(seedmap_core))]
-fn cached_starts(cache: &StartCache, key: (i64, bool), calculate: impl FnOnce() -> Vec<(i32, i32)>) -> Arc<Vec<(i32, i32)>> {
+fn cached_starts(cache: &StartCache, key: (i64, u64), calculate: impl FnOnce() -> Vec<(i32, i32)>) -> Arc<Vec<(i32, i32)>> {
     let cell = {
         let mut cache = cache.lock().unwrap_or_else(|poison| poison.into_inner());
         cache.entry(key).or_default().clone()
@@ -326,12 +326,13 @@ fn cached_starts(cache: &StartCache, key: (i64, bool), calculate: impl FnOnce() 
     cell.get_or_init(|| Arc::new(calculate())).clone()
 }
 
-fn starts_with_profile(seed: i64, preview: bool, land: &dyn Fn(i32, i32) -> bool) -> Arc<Vec<(i32, i32)>> {
+fn starts_with_profile(seed: i64, profile: u64, land: &dyn Fn(i32, i32) -> bool) -> Arc<Vec<(i32, i32)>> {
+    let preview = profile & 2 != 0;
     let calculate = || if preview { biased_points(seed, land) } else { legacy_biased_points(seed, land) };
     #[cfg(not(seedmap_core))]
     {
         static CACHE: OnceLock<StartCache> = OnceLock::new();
-        cached_starts(CACHE.get_or_init(Default::default), (seed, preview), calculate)
+        cached_starts(CACHE.get_or_init(Default::default), (seed, profile), calculate)
     }
     #[cfg(seedmap_core)]
     { Arc::new(calculate()) }
@@ -852,8 +853,9 @@ fn preferred(biome: super::terrain::Biome) -> bool {
 
 /// Чанки стартов крепостей мира с этим рельефом.
 pub fn starts_of(terrain: &super::terrain::Terrain) -> Arc<Vec<(i32, i32)>> {
-    if terrain.generation_profile() & 2 != 0 {
-        starts_with_profile(terrain.seed(), true, &|x, z| land(terrain, x, z))
+    let profile = terrain.generation_profile();
+    if profile & 2 != 0 {
+        starts_with_profile(terrain.seed(), profile, &|x, z| land(terrain, x, z))
     } else { starts(terrain.seed(), &|x, z| land(terrain, x, z)) }
 }
 
@@ -956,7 +958,7 @@ mod tests {
         let values = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
                 barrier.wait();
-                cached_starts(&cache, (-701, true), || {
+                cached_starts(&cache, (-701, 2), || {
                     calls.fetch_add(1, Ordering::SeqCst);
                     vec![(-80, 91)]
                 })
@@ -971,14 +973,14 @@ mod tests {
     #[test]
     fn starts_cache_retries_panics_and_does_not_lock_other_keys() {
         let cache = StartCache::default();
-        assert!(std::panic::catch_unwind(|| cached_starts(&cache, (17, true), || panic!("прерванный поиск"))).is_err());
-        let recovered = cached_starts(&cache, (17, true), || {
+        assert!(std::panic::catch_unwind(|| cached_starts(&cache, (17, 2), || panic!("прерванный поиск"))).is_err());
+        let recovered = cached_starts(&cache, (17, 2), || {
             // Вложенный другой ключ требует свободного общего замка.
-            let other_profile = cached_starts(&cache, (17, false), || vec![(3, 4)]);
+            let other_profile = cached_starts(&cache, (17, 0), || vec![(3, 4)]);
             assert_eq!(&*other_profile, &[(3, 4)]);
             vec![(-5, -6)]
         });
-        let reused = cached_starts(&cache, (17, true), || panic!("повторный поиск"));
+        let reused = cached_starts(&cache, (17, 2), || panic!("повторный поиск"));
         assert!(Arc::ptr_eq(&recovered, &reused));
         assert_eq!(&*recovered, &[(-5, -6)]);
     }

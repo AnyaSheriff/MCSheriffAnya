@@ -244,7 +244,7 @@ impl Start {
 
 /// Стоит ли постройка вида в области.
 pub fn start_in(kind: Kind, terrain: &super::terrain::Terrain, region_x: i32, region_z: i32) -> Option<Start> {
-    type Starts = Mutex<HashMap<(Kind, i64, u8, i32, i32), Option<Start>>>;
+    type Starts = Mutex<HashMap<(Kind, i64, u64, i32, i32), Option<Start>>>;
     static CACHE: OnceLock<Starts> = OnceLock::new();
     #[cfg(not(seedmap_core))]
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));

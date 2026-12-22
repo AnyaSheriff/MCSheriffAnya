@@ -307,6 +307,7 @@ impl Directories {
             file(&storage.level.join("level.dat_new"), true)?;
             file(&storage.data.join("ticks.dat_new"), true)?;
             file(&storage.data.join("portals.dat_new"), true)?;
+            file(&storage.data.join("terrain-edges.dat_new"), true)?;
             if alternate.terrain != storage.terrain {
                 let region = alternate.terrain.join("region");
                 check(&region)?;
@@ -321,6 +322,7 @@ impl Directories {
                 (&storage.level, &alternate.level, "level.dat_old"),
                 (&storage.data, &alternate.data, "ticks.dat"),
                 (&storage.data, &alternate.data, "portals.dat"),
+                (&storage.data, &alternate.data, "terrain-edges.dat"),
                 (&storage.entities, &alternate.entities, "dropped-items.mcri"),
             ] {
                 file(&here.join(name), false)?;
