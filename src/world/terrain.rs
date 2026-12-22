@@ -613,7 +613,13 @@ impl Relief {
         let edge = width + 0.05 - offset;
         if edge <= 0.0 { return; }
 
-        let influence = smooth_step((climate.continent + 0.1) / 0.13)
+        // У каменистого устья склон берега уже задан переходом к морю.
+        // Сохраняем его на суше. В глубоком русле продолжаем подводную
+        // часть ущелья до моря [проверить на других сидах].
+        let channel = smooth_step((-0.21 - erosion) / 0.06)
+            * smooth_step(((SEA - 2) as f64 - self.surface) / 5.0);
+        let coast = smooth_step((-0.06 - erosion) / 0.12) * (1.0 - channel);
+        let influence = smooth_step((climate.continent + 0.1 * (1.0 - coast)) / (0.13 - 0.06 * coast))
             * smooth_step((erosion + 0.48) / 0.21)
             * smooth_step((0.6 - erosion) / 0.06)
             * smooth_step(edge / 0.055);
