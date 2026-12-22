@@ -14,7 +14,9 @@ env:
 jobs:
   build:
     name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    # При нехватке машин с Apple Silicon можно повторить только неудачные
+    # задания. На Intel обе цели собираются с закреплённым Cargo.lock.
+    runs-on: ${{ github.run_attempt != '1' && matrix.retry_os || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -23,9 +25,8 @@ jobs:
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, name: mcsa-linux-arm64, archive: tar.gz }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: mcsa-linux-x64, archive: tar.gz }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: mcsa-windows-x64, archive: zip }
-          - { os: macos-latest, target: aarch64-apple-darwin, name: mcsa-macos-arm64, archive: tar.gz }
-          # Отдельного Intel-раннера нет: собираем кросс-сборкой на arm64.
-          - { os: macos-latest, target: x86_64-apple-darwin, name: mcsa-macos-x64, archive: tar.gz }
+          - { os: macos-latest, retry_os: macos-26-intel, target: aarch64-apple-darwin, name: mcsa-macos-arm64, archive: tar.gz }
+          - { os: macos-26-intel, retry_os: macos-15-intel, target: x86_64-apple-darwin, name: mcsa-macos-x64, archive: tar.gz }
     steps:
       - name: Preserve pinned source bytes on Windows
         if: runner.os == 'Windows'
@@ -61,6 +62,18 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
+
+      - name: Check macOS architecture and run the native executable
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/mcsheriffanya"
+          arch=x86_64
+          if [[ "${{ matrix.target }}" == aarch64-* ]]; then arch=arm64; fi
+          lipo "$bin" -verify_arch "$arch"
+          if [[ "$(uname -m)" == "$arch" ]]; then
+            "$bin" --license | cmp - LICENSE
+          fi
 
       - name: Package
         shell: bash

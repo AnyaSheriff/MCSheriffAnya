@@ -95,7 +95,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os:
+          - windows-latest
+          - ${{ inputs.hosting && 'macos-26-intel' || 'macos-latest' }}
     steps:
       - name: Preserve pinned source bytes on Windows
         if: runner.os == 'Windows'
