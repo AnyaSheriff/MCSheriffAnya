@@ -587,8 +587,8 @@ struct Relief {
     wobble: f64,
     /// Размах второго объёмного шума у подножий и на ветреных холмах.
     rugged: f64,
-    /// У ветреных холмов 26.3 уступы шире, чем у подножий гор.
-    windy: bool,
+    /// Доля широких уступов в шуме ветреных холмов, от 0 до 1.
+    wide: f64,
     /// Выше этой высоты камня нет.
     cap: f64,
 }
@@ -1440,8 +1440,13 @@ impl Terrain {
         let mut density = relief.surface - fy + relief.wobble * shake;
 
         if relief.rugged > 0.0 {
-            let scale = if relief.windy { 32.0 } else { 12.0 };
-            density += relief.rugged * self.relief.octaves3(fx / scale + 900.0, fy / scale, fz / scale, 2) * 1.5;
+            // Смешиваем значения шумов. Смена масштаба самих координат
+            // в переходной полосе рвёт склон вдали от начала мира.
+            let wave = |scale: f64| self.relief.octaves3(fx / scale + 900.0, fy / scale, fz / scale, 2);
+            let mut shift = 0.0;
+            if relief.wide < 1.0 { shift = wave(12.0) * (1.0 - relief.wide); }
+            if relief.wide > 0.0 { shift += wave(32.0) * relief.wide; }
+            density += relief.rugged * shift * 1.5;
         }
 
         density.min(relief.cap - fy)
@@ -1528,6 +1533,10 @@ impl Terrain {
     /// низкая эрозия и гребни, как у оригинала. Раскачка сильная в горах и
     /// почти никакая у воды: поэтому скалы в горах, а берега ровные.
     fn relief_at(&self, climate: &Climate, x: i32, z: i32) -> Relief {
+        self.relief_for(climate, x, z, self.preview && self.style == Style::Vanilla)
+    }
+
+    fn relief_for(&self, climate: &Climate, x: i32, z: i32, shape_ridges: bool) -> Relief {
         let (fx, fz) = (x as f64, z as f64);
         // https://minecraft.wiki/w/World_generation: «Erosion».
         // Масштаб реакции высоты отделён от исходного климата биомов:
@@ -1598,9 +1607,15 @@ impl Terrain {
         let mut lift = if ridges >= 0.0 { 0.15 + 0.85 * ridges } else { 0.15 + 0.15 * ridges };
         // По разрезам сохранённых гор 26.3 подъём начинается задолго до
         // вершины. Поднимаем плечи хребта, а узкий гребень оставляем наверху.
-        // У моря массив ниже. На равнины и дно эта поправка не распространяется.
-        let alpine = if self.preview && self.style == Style::Vanilla {
-            smooth_step((-0.15 - climate.erosion) / 0.27)
+        // Одной эрозии недостаточно: такой же пояс есть у тёплых плато.
+        // В умеренном климате меняем только верхушки высоких гребней.
+        let alpine = if shape_ridges && climate.erosion < -0.15 {
+            let cold = smooth_step((-0.15 - climate.temperature) / 0.25);
+            let peak = smooth_step((0.2 - climate.temperature) / 0.18)
+                * smooth_step((climate.peaks_valleys() - 0.25) / 0.22)
+                * smooth_step((-0.32 - climate.erosion) / 0.09)
+                * smooth_step((climate.continent + 0.07) / 0.1);
+            cold.max(peak) * smooth_step((-0.15 - climate.erosion) / 0.27)
                 * smooth_step((climate.continent + 0.09) / 0.13)
         } else { 0.0 };
         let crest_weight = smooth_step((climate.peaks_valleys() + 0.35) / 1.35).powi(2);
@@ -1630,9 +1645,20 @@ impl Terrain {
         // пар у ветреных холмов против долей процента у равнин).
         let shattered = (1.0 - ((climate.erosion - 0.5) / 0.12).powi(2)).max(0.0) * far_inland;
 
-        // Без скачка высоты на границе знака weirdness.
-        let windy = self.preview && shattered > 0.0;
-        let hill_lift = if windy { 32.0 } else { 16.0 };
+        // Уступы расширяются на поднятой стороне ветреных холмов.
+        // У болот переход начинается дальше от долины, а высота берега
+        // сохраняется. На тёплой суше и у моря остаётся прежняя волна.
+        let upper = smooth_step((0.55 - climate.erosion) / 0.025);
+        let wide = if shape_ridges && shattered > 0.0 {
+            let limit = 0.15 - 0.1 * upper;
+            let flank = smooth_step((climate.weirdness - limit) / 0.1);
+            let cool = smooth_step((0.3 - climate.temperature) / 0.1);
+            let interior = smooth_step((climate.continent + 0.03) / 0.06);
+            let slope = smooth_step((0.615 - climate.erosion) / 0.045);
+            interior * flank * cool * slope
+        } else { 0.0 };
+        let lift = if self.preview && climate.weirdness > 0.0 { 52.0 } else { 16.0 };
+        let hill_lift = lift + (32.0 - lift) * wide * upper;
         ground += hill_lift * shattered * (0.4 + 0.6 * ridges.max(0.0));
 
         // Плато: дальняя от моря суша при невысокой эрозии, не в долине.
@@ -1668,7 +1694,13 @@ impl Terrain {
         // https://minecraft.wiki/w/World_generation: «shattered».
         // В замерах ветреных холмов 26.3 редкие уступы разделены склонами.
         // Прежний размах до 150 блоков превращал их в частокол скал.
-        let broken = if windy { 42.0 } else { 30.0 };
+        let broken = if self.preview {
+            30.0 + (80.0 + 40.0 * climate.continent.clamp(0.0, 1.0)) * smooth_step(climate.weirdness / 0.1)
+                * smooth_step((climate.erosion - 0.43) / 0.02)
+                * (1.0 - smooth_step((climate.erosion - 0.55) / 0.02))
+        } else { 30.0 };
+        let amplitude = 30.0 + 12.0 * upper;
+        let broken = broken + (amplitude - broken) * wide;
         let rugged = (broken * shattered + (MOUNTAIN_FOOT - 8.0 * alpine) * foot) * inland * land;
 
         // Болота и мангры: по таблице биомов это самая ровная суша (эрозия
@@ -1745,7 +1777,7 @@ impl Terrain {
             surface,
             wobble: wobble*(1.0-0.75*island),
             rugged: rugged*(1.0-island),
-            windy,
+            wide,
             cap,
         };
         if self.preview && self.style == Style::Vanilla {
@@ -2278,8 +2310,9 @@ impl Terrain {
             router.chunk_surface_level(&climate, x, z)
         } else { match self.style {
             Style::Vanilla => {
-                let relief = self.relief_at(&climate, x, z);
-
+                // Водоносный слой использует опорный уровень до подгонки
+                // гребней. Иначе изменение склона осушает соседние пещеры.
+                let relief = self.relief_for(&climate, x, z, false);
                 relief.surface.min(relief.cap).floor() as i32
             }
             Style::Smooth => self.smooth_height(&climate, x, z),
@@ -3915,6 +3948,51 @@ fn named(name: &str) -> i32 {
 #[cfg(all(test, not(seedmap_core)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ridge_changes_keep_the_density_of_unrelated_landforms() {
+        // Сравниваем все опорные узлы, включая соседние с нужным блоком.
+        // Один изменённый угол сдвигал потолок шахты на глубине Y=49.
+        let a = 1_792_932_773_345_722_119;
+        let b = 100_554_032_945_340;
+        for (seed, x, z) in [
+            (a, -1749, 99), (a, 260, -344), (a, 976, -150), // река и два навеса
+            (a, -5530, -840), (a, 610, 290), // терракотовые столбы и серные пещеры
+            (b, -168, -1384), (b, -586, -1568), // древний город и луг с лагерем
+        ] {
+            let terrain = Terrain::new(seed, Style::Vanilla).with_preview(true);
+            for dx in [0, CELL_WIDTH] {
+                for dz in [0, CELL_WIDTH] {
+                    let (u, v) = ((x & !3) + dx, (z & !3) + dz);
+                    let c = terrain.climate_at(u, v);
+                    let base = terrain.relief_for(&c, u, v, false);
+                    let shaped = terrain.relief_at(&c, u, v);
+                    for y in (40..=160).step_by(CELL_HEIGHT as usize) {
+                        assert_eq!(terrain.density(&base, u, y, v), terrain.density(&shaped, u, y, v),
+                            "изменился узел {u} {y} {v}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windswept_ridge_preserves_the_aquifer_reference_level() {
+        let terrain = Terrain::new(1_792_932_773_345_722_119, Style::Vanilla).with_preview(true);
+        let mut changed = 0;
+        for cx in 7..20 {
+            for cz in -39..-26 {
+                let (x, z) = (cx * 16 + 8, cz * 16 + 8);
+                let c = terrain.climate_at(x, z);
+                let base = terrain.relief_for(&c, x, z, false);
+                let shaped = terrain.relief_at(&c, x, z);
+                let level = |r: Relief| r.surface.min(r.cap).floor() as i32;
+                assert_eq!(terrain.rough_surface(cx, cz), level(base));
+                changed += usize::from(level(shaped) != level(base));
+            }
+        }
+        assert!(changed > 40, "в выборке не осталось выраженного хребта");
+    }
 
     #[test]
     fn shallow_bay_keeps_connected_sand_without_a_four_block_grid() {

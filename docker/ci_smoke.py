@@ -22,6 +22,7 @@ def main():
     parser.add_argument('--version', required=True, help='Ожидаемая версия образа')
     args = parser.parse_args()
     root = '/data' if args.kind == 'plain' else '/home/container'
+    owner = 10001 if args.kind == 'plain' else 999
     port = 27987 if args.kind == 'plain' else 27988
     name = 'mcsa-ci-' + uuid.uuid4().hex
     marker = 'MCSA_CI_' + uuid.uuid4().hex
@@ -48,15 +49,19 @@ def main():
         with tarfile.open(fileobj=archive, mode='w') as tar:
             directory = tarfile.TarInfo('config')
             directory.type = tarfile.DIRTYPE
-            directory.mode = 0o777
+            # Ядро обновляет настройки через временный файл, сохраняя владельца.
+            # Оба образа запускаются без root и не могут назначить владельцем root.
+            directory.mode = 0o750
+            directory.uid = directory.gid = owner
             tar.addfile(directory)
             for path, content in files.items():
                 payload = content.encode()
                 info = tarfile.TarInfo(path)
-                info.mode = 0o666
+                info.mode = 0o640
+                info.uid = info.gid = owner
                 info.size = len(payload)
                 tar.addfile(info, io.BytesIO(payload))
-        docker('cp', '-', f'{cid}:{root}/', data=archive.getvalue())
+        docker('cp', '--archive', '-', f'{cid}:{root}/', data=archive.getvalue())
         proc = subprocess.Popen(['docker', 'start', '-ai', cid], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
@@ -87,6 +92,9 @@ def main():
 
         wait_for((f'Сервер запущен на *:{port}',))
         wait_for(('Готово (', 'Done ('))
+        # Подключение только внутри сетевого пространства контейнера.
+        docker('exec', cid, 'timeout', '5', 'bash', '-c',
+               f'exec 3<>/dev/tcp/127.0.0.1/{port}', timeout=10)
         send('list')
         wait_for(('players online', 'игроков онлайн', 'игроков в сети'))
         send('say ' + marker)
@@ -110,7 +118,15 @@ def main():
                           'version': args.version, 'world_saved': True}))
         return 0
     except Exception as exc:
-        print(json.dumps({'pass': False, 'error': str(exc)}, ensure_ascii=False))
+        # Печатаем только известные причины сбоя, без содержимого настроек и логов.
+        text = output.decode(errors='replace')
+        causes = ('Operation not permitted', 'Permission denied', 'Read-only file system',
+                  'Address already in use', 'No such file or directory', 'Invalid argument',
+                  'Запуск сервера MCSheriffAnya', 'Загрузка настроек',
+                  'Сервер запущен на *:', 'Готово (', 'Done (')
+        print(json.dumps({'pass': False, 'error': str(exc),
+                          'log_markers': [cause for cause in causes if cause in text],
+                          'attach_exit': proc.poll() if proc else None}, ensure_ascii=False))
         return 1
     finally:
         # Удаляем по идентификатору только свой контейнер и его временный том.
