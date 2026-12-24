@@ -4,6 +4,12 @@ on:
     branches: ['wip/apk-checks-*', 'feat/android-app-updates-20261115']
   workflow_dispatch:
     inputs:
+      test_mode:
+        description: 'Optional isolated file-manager checks only'
+        required: false
+        default: 'full'
+        type: choice
+        options: ['full', 'files']
       core_update_pin:
         description: 'Verified candidate native pin for OTA checks; bundled APK pin stays unchanged'
         required: false
@@ -18,6 +24,7 @@ permissions:
   contents: read
 jobs:
   build:
+    if: inputs.test_mode != 'files'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -79,6 +86,7 @@ jobs:
             apk-build-evidence/
           retention-days: 7
   device:
+    if: inputs.test_mode != 'files'
     needs: build
     strategy:
       fail-fast: false
@@ -114,4 +122,48 @@ jobs:
         with:
           name: apk-device-api${{ matrix.api }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: apk-device-evidence/
+          retention-days: 7
+  files-device:
+    if: inputs.test_mode == 'files'
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [24, 36]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Fetch verified native runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/android/fetch-runtime.py
+      - name: Build app and isolated file tests
+        run: |
+          cd android
+          ./gradlew --no-daemon -PapkAbi=x86_64 :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest :app:lintDebug
+      - name: Allow emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash tools/android/run-file-manager-checks.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-files-api${{ matrix.api }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: android-files-evidence/
           retention-days: 7

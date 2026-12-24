@@ -9,7 +9,7 @@ import java.io.*;
 
 /** Копирование продолжается при закрытом экране; URI даёт сам системный выбор файла. */
 public final class BackupService extends Service {
-    static final String CREATE="mcsa.backup.CREATE",EXPORT="mcsa.backup.EXPORT",IMPORT="mcsa.backup.IMPORT",RESTORE="mcsa.backup.RESTORE";
+    static final String CREATE="mcsa.backup.CREATE",EXPORT="mcsa.backup.EXPORT",IMPORT="mcsa.backup.IMPORT",RESTORE="mcsa.backup.RESTORE",DELETE="mcsa.backup.DELETE";
     private boolean working,finished,destroyed;
     private PowerManager.WakeLock wakeLock;
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -38,8 +38,19 @@ public final class BackupService extends Service {
     private void run(Intent intent) {
         String result;
         try {
-            BackupStore store=new BackupStore(getFilesDir());store.recover();
+            BackupStore store=new BackupStore(getFilesDir());
             String action=intent.getAction();
+            if(DELETE.equals(action)) {
+                String name=intent.getStringExtra("name");
+                if(name==null) throw new IOException("Не выбрана резервная копия.");
+                if(new CoreUpdateStore(this).backupNeededForPendingUpdate(name)) throw new IOException("Эта копия нужна для незавершённого обновления ядра.");
+                for(String key:new String[]{"device","inode","size","modified"})
+                    if(!intent.hasExtra(key)) throw new IOException("Копия не проверена. Выбери её заново.");
+                store.deleteBackup(new BackupStore.BackupIdentity(name,intent.getLongExtra("device",-1),intent.getLongExtra("inode",-1),
+                    intent.getLongExtra("size",-1),intent.getLongExtra("modified",-1)));
+                result="Копия удалена: "+name;
+            } else {
+            store.recover();
             if(CREATE.equals(action)) result="Копия создана: "+store.create().getName();
             else if(EXPORT.equals(action)) {
                 File file=store.file(intent.getStringExtra("name"));Uri uri=uri(intent);
@@ -54,6 +65,7 @@ public final class BackupService extends Service {
                 }
                 result="Копия восстановлена. Сервер можно запускать."+(previous==null?"":"\nПрежние данные: "+previous);
             } else throw new IOException("Неизвестная операция с копией.");
+            }
         } catch(Exception error) { result="Операция не завершена: "+error.getMessage(); }
         String message=result;new Handler(Looper.getMainLooper()).post(()->finish(message));
     }

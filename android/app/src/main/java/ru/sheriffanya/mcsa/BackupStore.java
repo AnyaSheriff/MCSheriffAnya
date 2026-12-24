@@ -58,6 +58,44 @@ final class BackupStore {
         if(!file.isFile()||!file.getCanonicalFile().equals(file.getAbsoluteFile())) throw new IOException("Копия не найдена.");
         return file;
     }
+    static final class BackupIdentity {
+        final String name;final long device,inode,size,modified;
+        BackupIdentity(String name,android.system.StructStat stat) {
+            this(name,stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime);
+        }
+        BackupIdentity(String name,long device,long inode,long size,long modified) {
+            this.name=name;this.device=device;this.inode=inode;this.size=size;this.modified=modified;
+        }
+    }
+    BackupIdentity backupIdentity(String name) throws IOException {
+        File copy=file(name);
+        try {
+            android.system.StructStat stat=android.system.Os.lstat(copy.getPath());
+            if(!android.system.OsConstants.S_ISREG(stat.st_mode)||stat.st_nlink!=1) throw new IOException("Копия недоступна.");
+            return new BackupIdentity(name,stat);
+        } catch(android.system.ErrnoException error) { throw new IOException("Копия недоступна.",error); }
+    }
+    void deleteBackup(BackupIdentity expected) throws IOException {
+        stopped();
+        if(expected==null) throw new IOException("Не выбрана резервная копия.");
+        file(expected.name);
+        java.io.FileDescriptor fd=null;
+        try {
+            fd=android.system.Os.open(backups.getPath(),android.system.OsConstants.O_RDONLY|android.system.OsConstants.O_NOFOLLOW,0);
+            android.system.StructStat parent=android.system.Os.fstat(fd);
+            if(!android.system.OsConstants.S_ISDIR(parent.st_mode)) throw new IOException("Папка копий недоступна.");
+            try(android.os.ParcelFileDescriptor dir=android.os.ParcelFileDescriptor.dup(fd)) {
+                String path="/proc/self/fd/"+dir.getFd()+"/"+expected.name;
+                android.system.StructStat stat=android.system.Os.lstat(path);
+                if(!android.system.OsConstants.S_ISREG(stat.st_mode)||stat.st_nlink!=1||stat.st_dev!=expected.device
+                        ||stat.st_ino!=expected.inode||stat.st_size!=expected.size||stat.st_mtime!=expected.modified)
+                    throw new IOException("Копия изменилась. Выбери её заново.");
+                android.system.Os.remove(path);
+                android.system.Os.fsync(fd);
+            }
+        } catch(android.system.ErrnoException error) { throw new IOException("Не удалось удалить резервную копию.",error); }
+        finally { if(fd!=null) try { android.system.Os.close(fd); } catch(android.system.ErrnoException ignored) { } }
+    }
     private void validateServer(File candidate) throws IOException {
         for(String name:new String[]{"config/server.properties","config/mcsa.properties"})
             if(!new File(candidate,name).isFile()||new File(candidate,name).length()==0) throw new IOException("В копии нет полного сохранённого мира и конфигов. Сохрани настройки или запусти и штатно останови сервер.");

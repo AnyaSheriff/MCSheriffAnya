@@ -134,9 +134,11 @@ public class CoreUpdateTest {
             // prepareLaunch помечает попытку старта. Пользовательская отмена оставляет её повторяемой.
             assertFalse(store.failed(selected,true));assertEquals(manifest.revision,store.revision());
             File copy=backups.list().get(0);
+            assertTrue(store.backupNeededForPendingUpdate(copy.getName()));
             try(ZipFile zip=new ZipFile(copy);InputStream in=zip.getInputStream(zip.getEntry("server/world/apk-persistence-marker"))) { byte[] bytes=new byte[9];assertEquals(9,in.read(bytes));assertEquals("retained\n",new String(bytes,StandardCharsets.UTF_8)); }
             screenshot("ota-ready");start(activity,manifest.buildId);retained(marker);proof.put("updated_status",ping());stop(activity);
             assertFalse(new File(context().getFilesDir(),"core-updates/pending.json").exists());
+            assertFalse(store.backupNeededForPendingUpdate(copy.getName()));
             dynamicSettingsUi(activity,true);retained(marker);
             proof.put("dynamic_settings_visible",true).put("schema_extra_fields",manifest.settings.fields.size()-28).put("dynamic_settings_read_only_visit",true);
             openUpdates(activity);click(activity,R.id.core_rollback);confirm("Вернуть");

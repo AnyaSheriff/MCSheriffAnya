@@ -65,7 +65,8 @@ public final class MainActivity extends AppCompatActivity {
     private final java.util.List<Button> backupButtons=new java.util.ArrayList<>();
     private long shownBackupRevision;
     private String exportName;
-    private static final int EXPORT_BACKUP=21,IMPORT_BACKUP=22;
+    private String filePath="",fileTransferPath;
+    private static final int EXPORT_BACKUP=21,IMPORT_BACKUP=22,IMPORT_SERVER_FILE=23,EXPORT_SERVER_FILE=24;
     private Button start, stop, save, send;
     private ScrollView logScroll;
     private long shownRevision=-1;
@@ -102,6 +103,7 @@ public final class MainActivity extends AppCompatActivity {
         bars.setAppearanceLightStatusBars(light); bars.setAppearanceLightNavigationBars(light);
         if(state!=null) {
             tab=state.getInt("tab"); group=state.getString("group"); exportName=state.getString("export-name");
+            filePath=state.getString("file-path","");fileTransferPath=state.getString("file-transfer-path");
             Bundle draft=state.getBundle("draft");
             if(draft!=null) { restoredDraft=new LinkedHashMap<>(); for(String key:draft.keySet()) restoredDraft.put(key,draft.getString(key)); }
         }
@@ -111,6 +113,7 @@ public final class MainActivity extends AppCompatActivity {
     @Override protected void onStop() { synchronized(HostState.LOCK) { HostState.dashboardVisible=false; } handler.removeCallbacks(refresh); super.onStop(); }
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putInt("tab",tab); state.putString("group",group); state.putString("export-name",exportName);
+        state.putString("file-path",filePath);state.putString("file-transfer-path",fileTransferPath);
         if(settings!=null && !editors.isEmpty()) {
             Bundle draft=new Bundle(); for(Map.Entry<String,String> e:edited().entrySet()) draft.putString(e.getKey(),e.getValue()); state.putBundle("draft",draft);
         }
@@ -225,6 +228,7 @@ public final class MainActivity extends AppCompatActivity {
         page.addView(text("Настройки",23,INK));
         if("Оформление".equals(group)) { appearance(); return; }
         if("Резервные копии".equals(group)) { backups(); return; }
+        if("Файлы сервера".equals(group)) { serverFiles(); return; }
         if("Обновления".equals(group)) { updates(); return; }
         if("Обновления приложения".equals(group)) { appUpdates(); return; }
         if("Обновления ядра".equals(group)) { coreUpdates(); return; }
@@ -234,7 +238,7 @@ public final class MainActivity extends AppCompatActivity {
         if(!settings.schemaDiagnostic().isEmpty()) page.addView(text(settings.schemaDiagnostic(),14,WARNING));
         if(group==null) {
             java.util.List<String> groups=new java.util.ArrayList<>();
-            java.util.Collections.addAll(groups,"Оформление","Резервные копии","Обновления");
+            java.util.Collections.addAll(groups,"Оформление","Резервные копии","Файлы сервера","Обновления");
             groups.addAll(settings.groups());
             for(String name:groups) {
                 LinearLayout card=card(); card.addView(button(name+"  ›",0,()->{ group=name; draw(); }));
@@ -419,6 +423,7 @@ public final class MainActivity extends AppCompatActivity {
                     try { startActivityForResult(pick,EXPORT_BACKUP); } catch(RuntimeException error) { alert("Не удалось выбрать место сохранения: "+error.getMessage()); }
                 }));
                 item.addView(backupButton("Восстановить эту копию",0,()->confirmRestore(()->backupAction(BackupService.RESTORE,copy.getName(),null))));
+                item.addView(backupButton("Удалить копию",0,()->confirmDeleteBackup(copy.getName())));
             }
         } catch(IOException error) { page.addView(text(error.getMessage(),14,ERROR)); }
         page.addView(text("Внутренние копии удалятся вместе с приложением. Кнопка сохранения в память создаёт отдельный ZIP вне приложения. Поддерживаются ZIP-копии MCSheriffAnya для 26.3.",13,MUTED));
@@ -428,12 +433,111 @@ public final class MainActivity extends AppCompatActivity {
             .setMessage("Текущий мир и настройки будут заменены данными из выбранной копии. Перед заменой приложение сохранит прежние данные отдельной копией.")
             .setNegativeButton("Отмена",null).setPositiveButton("Восстановить",(d,w)->restore.run()).show();
     }
+    private void confirmDeleteBackup(String name) {
+        try {
+            BackupStore.BackupIdentity identity=new BackupStore(getFilesDir()).backupIdentity(name);
+            new MaterialAlertDialogBuilder(this).setTitle("Удалить резервную копию?")
+                .setMessage("Будет удалена внутренняя копия «"+name+"». Отменить удаление нельзя. Экспортированные ZIP в памяти телефона не затрагиваются.")
+                .setNegativeButton("Отмена",null).setPositiveButton("Удалить",(dialog,which)->{
+                    if(!HostState.idle()) { alert("Останови сервер и дождись окончания текущей операции.");return; }
+                    Intent intent=new Intent(this,BackupService.class).setAction(BackupService.DELETE).putExtra("name",identity.name)
+                        .putExtra("device",identity.device).putExtra("inode",identity.inode).putExtra("size",identity.size).putExtra("modified",identity.modified);
+                    try { if(Build.VERSION.SDK_INT>=26) startForegroundService(intent);else startService(intent); }
+                    catch(RuntimeException error) { alert("Не удалось удалить копию: "+error.getMessage()); }
+                }).show();
+        } catch(IOException error) { alert(error.getMessage()); }
+    }
+    private interface FileTask<T> { T run(ServerFileStore store) throws Exception; }
+    private <T> void fileTask(FileTask<T> task,java.util.function.Consumer<T> success) {
+        new Thread(()->{
+            try {
+                T result=task.run(new ServerFileStore(getFilesDir()));
+                handler.post(()->{ if(!isFinishing()&&!isDestroyed()) success.accept(result); });
+            } catch(Exception error) {
+                handler.post(()->{ if(!isFinishing()&&!isDestroyed()) alert("Операция с файлом не завершена: "+error.getMessage()); });
+            }
+        },"mcsa-files").start();
+    }
+    private void fileChanged() {
+        if("Файлы сервера".equals(group)) draw();
+        toast("Готово");
+    }
+    private void serverFiles() {
+        page.addView(button("‹ Все разделы",0,()->{group=null;filePath="";draw();}));
+        page.addView(text("Файлы сервера",20,INK));
+        page.addView(text("Доступно только при остановленном сервере. Изменения файлов мира могут повредить его — сначала сделай резервную копию.",14,MUTED));
+        final String path=filePath;
+        page.addView(text(path.isEmpty()?"/":"/"+path,14,MUTED));
+        if(!path.isEmpty()) page.addView(button("‹ На уровень выше",0,()->{
+            int slash=path.lastIndexOf('/');filePath=slash<0?"":path.substring(0,slash);draw();
+        }));
+        page.addView(button("Создать папку",0,()->askFileName("Новая папка",name->{
+            try { String target=ServerFileStore.child(path,name);fileTask(s->{s.createDirectory(target);return null;},ignored->fileChanged()); }
+            catch(IOException error) { alert(error.getMessage()); }
+        })));
+        page.addView(button("Создать файл",0,()->askFileName("Новый файл",name->{
+            try { String target=ServerFileStore.child(path,name);fileTask(s->{s.createFile(target);return null;},ignored->fileChanged()); }
+            catch(IOException error) { alert(error.getMessage()); }
+        })));
+        page.addView(button("Загрузить файл с телефона",0,()->askFileName("Имя файла на сервере",name->{
+            try {
+                fileTransferPath=ServerFileStore.child(path,name);
+                Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+                startActivityForResult(pick,IMPORT_SERVER_FILE);
+            } catch(IOException|RuntimeException error) { alert("Не удалось выбрать файл: "+error.getMessage()); }
+        })));
+        TextView loading=text("Читаем папку…",14,MUTED);page.addView(loading);
+        LinearLayout listing=column();page.addView(listing);
+        fileTask(s->s.list(path),entries->{
+            if(!"Файлы сервера".equals(group)||!path.equals(filePath)) return;
+            loading.setText(entries.isEmpty()?"Папка пуста.":"");
+            for(ServerFileStore.Entry entry:entries) {
+                LinearLayout item=column();item.setPadding(0,dp(8),0,dp(8));listing.addView(item);
+                item.addView(text((entry.directory?"Папка: ":"Файл: ")+entry.name+(entry.directory?"":" · "+bytes(entry.size)),15,INK));
+                if(entry.directory) item.addView(button("Открыть",0,()->{filePath=entry.path;draw();}));
+                else {
+                    item.addView(button("Открыть текст",0,()->fileTask(s->s.readSnapshot(entry.path),this::editServerText)));
+                    item.addView(button("Сохранить на телефон",0,()->{
+                        fileTransferPath=entry.path;
+                        Intent pick=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE,entry.name);
+                        try { startActivityForResult(pick,EXPORT_SERVER_FILE); } catch(RuntimeException error) { alert("Не удалось выбрать место: "+error.getMessage()); }
+                    }));
+                }
+                item.addView(button("Удалить",0,()->new MaterialAlertDialogBuilder(this).setTitle("Удалить?")
+                    .setMessage("Удалить «/"+entry.path+"»? Это нельзя отменить. Папку можно удалить только если она пуста.")
+                    .setNegativeButton("Отмена",null).setPositiveButton("Удалить",(dialog,which)->
+                        fileTask(s->{s.delete(entry);return null;},ignored->fileChanged())).show()));
+            }
+        });
+    }
+    private void askFileName(String title,java.util.function.Consumer<String> action) {
+        EditText input=new AppCompatEditText(this);input.setSingleLine();input.setHint("Имя");
+        new MaterialAlertDialogBuilder(this).setTitle(title).setView(input).setNegativeButton("Отмена",null)
+            .setPositiveButton("Продолжить",(dialog,which)->action.accept(input.getText().toString())).show();
+    }
+    private void editServerText(ServerFileStore.EditSnapshot snapshot) {
+        EditText input=new AppCompatEditText(this);input.setText(snapshot.text);input.setGravity(android.view.Gravity.TOP);input.setMinLines(8);input.setMaxLines(18);
+        new MaterialAlertDialogBuilder(this).setTitle("/"+snapshot.path).setView(input).setNegativeButton("Отмена",null)
+            .setPositiveButton("Сохранить",(dialog,which)->{
+                String changed=input.getText().toString();
+                fileTask(s->{s.saveText(snapshot,changed);return null;},ignored->fileChanged());
+            }).show();
+    }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
         if(result!=RESULT_OK||data==null||data.getData()==null) return;
         android.net.Uri uri=data.getData();
         if(request==EXPORT_BACKUP&&exportName!=null) backupAction(BackupService.EXPORT,exportName,uri);
         else if(request==IMPORT_BACKUP) confirmRestore(()->backupAction(BackupService.IMPORT,null,uri));
+        else if(request==IMPORT_SERVER_FILE&&fileTransferPath!=null) {
+            String target=fileTransferPath;fileTransferPath=null;
+            fileTask(s->{try(java.io.InputStream in=getContentResolver().openInputStream(uri)) {
+                if(in==null) throw new IOException("Выбранный файл недоступен.");s.importFile(target,in);return null;
+            }},ignored->fileChanged());
+        } else if(request==EXPORT_SERVER_FILE&&fileTransferPath!=null) {
+            String target=fileTransferPath;fileTransferPath=null;
+            fileTask(s->{s.exportFile(target,()->getContentResolver().openOutputStream(uri,"wt"));return null;},ignored->fileChanged());
+        }
     }
     private void backupAction(String action,String name,android.net.Uri uri) {
         if(!HostState.idle()) { alert("Останови сервер и дождись окончания текущей операции с копией.");return; }

@@ -138,11 +138,15 @@ final class ServerSettings {
         }
     }
     static String read(File file) throws IOException {
+        synchronized(HostState.LOCK) {
+        if("Работа с файлами сервера…".equals(HostState.operation))
+            throw new IOException("Дождись завершения работы с файлами сервера.");
         if(!file.exists()&&!new File(file.getPath()+".bak").exists()) return "";
         try(FileInputStream in=new AtomicFile(file).openRead(); ByteArrayOutputStream out=new ByteArrayOutputStream()) {
             byte[] bytes=new byte[4096]; int n;
             while((n=in.read(bytes))!=-1) { out.write(bytes,0,n); if(out.size()>1024*1024) throw new IOException("Конфиг слишком большой"); }
             return new String(out.toByteArray(),StandardCharsets.UTF_8);
+        }
         }
     }
     static void write(File file,String text) throws IOException {

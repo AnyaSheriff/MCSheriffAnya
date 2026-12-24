@@ -1,13 +1,13 @@
 {
   "format": 2,
-  "run_id": "44816404508",
-  "head": "9435d7dc7a76ccb9dd5d2902e88e0429ca7efa28",
-  "artifact_name": "android-core-native-44816404508-1",
-  "artifact_sha256": "3e93c55e7725417c36c7dab6818dbde59ed0cb523e8810128017cc71ff52a335",
+  "run_id": "51541959119",
+  "head": "2fc6607f3778c94d3807f747dd0d42467cd6cbc2",
+  "artifact_name": "android-core-native-51541959119-1",
+  "artifact_sha256": "53a6c87fe35db5e7ee75c648d714d43701d875060efcf35a220607491e61beae",
   "api": 24,
   "host_api": 1,
-  "core_revision": 11,
-  "version": "0.2.11-alpha",
+  "core_revision": 13,
+  "version": "0.2.12-alpha",
   "runtimes": {
     "armeabi-v7a": {
       "host": {
@@ -23,8 +23,8 @@
         "interpreter": "/system/bin/linker"
       },
       "core": {
-        "bytes": 21636844,
-        "sha256": "80c529e51cee41b902a6387dd3b85b3a75d232aec8ab16b39d6b0f721b3779b0",
+        "bytes": 21961420,
+        "sha256": "9568b7da477031b342a30200c31568796f6298494250d1d8d59d85d89766a9fa",
         "bits": 32,
         "machine": 40,
         "load_alignments": [
@@ -35,7 +35,7 @@
         "interpreter": null
       },
       "features": "no-default, plugins disabled",
-      "build_id": "9435d7dc7a76ccb9dd5d2902e88e0429ca7efa28-r11"
+      "build_id": "2fc6607f3778c94d3807f747dd0d42467cd6cbc2-r13"
     },
     "arm64-v8a": {
       "host": {
@@ -51,8 +51,8 @@
         "interpreter": "/system/bin/linker64"
       },
       "core": {
-        "bytes": 43307568,
-        "sha256": "5c4cb1a4ea61be0975f2848e5b8fb4fc32c4f04178ae6bafd9cbed87ae4b6a6b",
+        "bytes": 44838232,
+        "sha256": "c40ffd9ffd653285da70dfe5227a9519d2549e5716679f9d01ba9c46e5383649",
         "bits": 64,
         "machine": 183,
         "load_alignments": [
@@ -63,7 +63,7 @@
         "interpreter": null
       },
       "features": "default, plugins enabled",
-      "build_id": "9435d7dc7a76ccb9dd5d2902e88e0429ca7efa28-r11"
+      "build_id": "2fc6607f3778c94d3807f747dd0d42467cd6cbc2-r13"
     },
     "x86_64": {
       "host": {
@@ -79,8 +79,8 @@
         "interpreter": "/system/bin/linker64"
       },
       "core": {
-        "bytes": 32347728,
-        "sha256": "38eb9b67c2d7fc7d061c313c336955de25be3534654b335a1c60b929ada7e0eb",
+        "bytes": 32170440,
+        "sha256": "c6b0318a39eebf74aa2e70099ac997ab409437a0315a1a52fc1b081213eb2bd0",
         "bits": 64,
         "machine": 62,
         "load_alignments": [
@@ -91,16 +91,16 @@
         "interpreter": null
       },
       "features": "no-default, plugins disabled",
-      "build_id": "9435d7dc7a76ccb9dd5d2902e88e0429ca7efa28-r11"
+      "build_id": "2fc6607f3778c94d3807f747dd0d42467cd6cbc2-r13"
     }
   },
   "updates": {
-    "12": {
-      "build_id": "9435d7dc7a76ccb9dd5d2902e88e0429ca7efa28-r12",
+    "14": {
+      "build_id": "2fc6607f3778c94d3807f747dd0d42467cd6cbc2-r14",
       "runtimes": {
         "armeabi-v7a": {
-          "bytes": 21636844,
-          "sha256": "68701f71f718cf45de7435f6b91028de0d237c7fef1f4719c452dd22e40f75fd",
+          "bytes": 21961420,
+          "sha256": "eb949d4c7f4c6fe05a0faf471261e7d7af5b139828e6d8754a91dc7ca819ffe8",
           "bits": 32,
           "machine": 40,
           "load_alignments": [
@@ -111,8 +111,8 @@
           "interpreter": null
         },
         "arm64-v8a": {
-          "bytes": 43307568,
-          "sha256": "2370f4b266358c70c6a528cc70e67880dd258de50fb3c4757f1b73427201a74e",
+          "bytes": 44838232,
+          "sha256": "5fb684ba385e4ce40d7967bf669c4fbad2fe5b3ff30e1ec499d6dedaf649461d",
           "bits": 64,
           "machine": 183,
           "load_alignments": [
@@ -123,8 +123,8 @@
           "interpreter": null
         },
         "x86_64": {
-          "bytes": 32347728,
-          "sha256": "3f7c7051bd43755aab2dbcc333e3fe44661e2eaf0db633224fedcc3e72bc28df",
+          "bytes": 32170440,
+          "sha256": "9bb0f48d46dfad012e3ae0ef646cb08ae20937dd1e68def57fb13209cc14b598",
           "bits": 64,
           "machine": 62,
           "load_alignments": [

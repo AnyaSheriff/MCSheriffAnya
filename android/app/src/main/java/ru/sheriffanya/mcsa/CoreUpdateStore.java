@@ -83,6 +83,31 @@ final class CoreUpdateStore {
         try(InputStream in=new AtomicFile(file).openRead()) { return new JSONObject(new String(read(in,4096),StandardCharsets.UTF_8)); }
     }
     }
+    boolean backupNeededForPendingUpdate(String name) throws Exception {
+        synchronized(STATE_IO) {
+            File state=pendingFile(),backup=new File(state+".bak");
+            try {
+                Os.lstat(backup.getPath());
+                throw new IOException("Состояние обновления требует восстановления; копия не удалена.");
+            } catch(android.system.ErrnoException error) {
+                if(error.errno!=android.system.OsConstants.ENOENT) throw new IOException("Состояние обновления недоступно.",error);
+            }
+            try { Os.lstat(state.getPath()); }
+            catch(android.system.ErrnoException error) {
+                if(error.errno==android.system.OsConstants.ENOENT) return false;
+                throw new IOException("Состояние обновления недоступно.",error);
+            }
+            if(!state.isFile()||!state.getCanonicalFile().equals(state.getAbsoluteFile()))
+                throw new IOException("Состояние обновления недоступно; копия не удалена.");
+            try(InputStream in=new FileInputStream(state)) {
+                JSONObject value=new JSONObject(new String(read(in,4096),StandardCharsets.UTF_8));
+                Object saved=value.opt("backup");
+                if(!(saved instanceof String)||!((String)saved).matches("mcsa-[A-Za-z0-9_.-]+\\.zip"))
+                    throw new IOException("Неизвестная копия обновления; удаление запрещено.");
+                return name.equals(saved);
+            }
+        }
+    }
     private void removePending() { synchronized(STATE_IO) { new AtomicFile(pendingFile()).delete(); } }
     private void writePointer(String pointer,String value) throws IOException { write(new File(directory,pointer),(value+"\n").getBytes(StandardCharsets.UTF_8)); }
     private void writePending(JSONObject value) throws IOException { write(pendingFile(),(value+"\n").getBytes(StandardCharsets.UTF_8)); }

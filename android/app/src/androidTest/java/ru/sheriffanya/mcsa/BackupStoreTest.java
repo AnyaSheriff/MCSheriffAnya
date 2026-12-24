@@ -20,6 +20,30 @@ public final class BackupStoreTest {
     private String zipText(File zip,String name) throws IOException {
         try(ZipFile file=new ZipFile(zip);InputStream in=file.getInputStream(file.getEntry(name));ByteArrayOutputStream out=new ByteArrayOutputStream()) { byte[] bytes=new byte[4096];int n;while((n=in.read(bytes))!=-1) out.write(bytes,0,n);return new String(out.toByteArray(),StandardCharsets.UTF_8); }
     }
+    @Test public void deleteOnlySelectedInternalBackupWhileStopped() throws Exception {
+        File home=home();BackupStore store=new BackupStore(home);
+        File first=store.create(),second=store.create();
+        BackupStore.BackupIdentity firstId=store.backupIdentity(first.getName());
+        synchronized(HostState.LOCK) { HostState.phase=HostState.Phase.RUNNING; }
+        try { store.deleteBackup(firstId);fail("deleted while running"); }
+        catch(IOException expected) { assertTrue(first.exists()); }
+        finally { synchronized(HostState.LOCK) { HostState.phase=HostState.Phase.STOPPED; } }
+        try { store.backupIdentity("../server/world/marker");fail("accepted traversal"); }
+        catch(IOException expected) { assertTrue(first.exists()); }
+        File link=new File(first.getParentFile(),"mcsa-link.zip");
+        android.system.Os.symlink(first.getPath(),link.getPath());
+        try { store.backupIdentity(link.getName());fail("followed symbolic link"); }
+        catch(IOException expected) { assertTrue(first.exists()); }
+        finally { assertTrue(link.delete()); }
+        File swapped=new File(first.getParentFile(),"saved-original");
+        assertTrue(first.renameTo(swapped));
+        try(FileOutputStream replacement=new FileOutputStream(first)) { replacement.write(42); }
+        try { store.deleteBackup(firstId);fail("deleted replacement"); } catch(IOException expected) { assertTrue(first.isFile()); }
+        assertTrue(first.delete());assertTrue(swapped.renameTo(first));
+        store.deleteBackup(store.backupIdentity(first.getName()));
+        assertFalse(first.exists());assertTrue(second.isFile());
+        assertEquals("before\n",ServerSettings.read(new File(home,"server/world/marker")));
+    }
     @Test public void backupRoundTripAutoCopyAndInterruptedRenameRecovery() throws Exception {
         File home=home();BackupStore store=new BackupStore(home);File original=store.create();
         ServerSettings.write(new File(home,"server/world/marker"),"changed\n");
