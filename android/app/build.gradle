@@ -11,6 +11,7 @@ def generatedUpdateAssets = layout.buildDirectory.dir('generated/core-update-tes
 android {
     namespace 'ru.sheriffanya.mcsa'
     compileSdk 35
+    externalNativeBuild { cmake { path file('src/main/cpp/CMakeLists.txt'); version '3.22.1' } }
     defaultConfig {
         applicationId 'ru.sheriffanya.mcsa'
         minSdk 24

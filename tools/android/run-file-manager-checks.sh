@@ -16,7 +16,7 @@ python3 - <<'PY'
 import pathlib,re
 output=pathlib.Path('android-files-evidence/instrumentation.txt').read_text()
 matches=re.findall(r'(?m)^OK \((\d+) tests?\)',output)
-assert len(matches)==1 and int(matches[0])>=11, 'Missing file-manager tests'
+assert len(matches)==1 and int(matches[0])>=12, 'Missing file-manager tests'
 PY
 if grep -Eq '^FAILURES!!!|^INSTRUMENTATION_FAILED|^INSTRUMENTATION_ABORTED' android-files-evidence/instrumentation.txt; then
   exit 1

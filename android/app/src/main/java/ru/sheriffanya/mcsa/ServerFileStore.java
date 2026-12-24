@@ -237,7 +237,7 @@ final class ServerFileStore {
         String temp=path.substring(0,path.lastIndexOf('/')+1)+".mcsa-"+UUID.randomUUID()+".part";
         FileDescriptor fd=Os.open(temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
         StructStat created=null;
-        boolean renamed=false,linked=false;
+        boolean renamed=false;
         try {
             try {
                 created=Os.fstat(fd);
@@ -266,8 +266,11 @@ final class ServerFileStore {
                 if(!regular(target)||!matches(target,original.device,original.inode)) throw changed();
                 Os.rename(temp,path);renamed=true;
             } else {
-                // link публикует готовое содержимое, не заменяя появившийся одноимённый файл.
-                Os.link(temp,path);linked=true;
+                int start=path.lastIndexOf('/')+1;
+                NativeFileOps.publish(parent,temp.substring(start),path.substring(start));
+                renamed=true;
+                StructStat result=lookup(path);
+                if(!regular(result)||!matches(result,created.st_dev,created.st_ino)) throw changed();
             }
         } finally {
             try {
@@ -277,15 +280,9 @@ final class ServerFileStore {
                         if(!matches(leftover,created.st_dev,created.st_ino)) throw changed();
                         Os.remove(temp);
                     }
-                    if(linked) {
-                        StructStat result=lookup(path);
-                        if(!regular(result)||!matches(result,created.st_dev,created.st_ino)) throw changed();
-                    }
                 }
             } catch(ErrnoException|IOException e) {
-                // Не удаляем опубликованное имя: оно уже могло сменить владельца.
-                throw new IOException(linked?"Файл опубликован, но не удалось проверить очистку временной ссылки."
-                        :"Не удалось очистить временный файл.",e);
+                throw new IOException("Не удалось очистить временный файл.",e);
             } finally { syncParent(parent); }
         }
     }

@@ -128,8 +128,15 @@ public final class ServerFileStoreTest {
         Os.symlink(home.getPath(),new File(root,"parent").getPath());
         Os.symlink(outside.getPath(),new File(root,"link").getPath());
         Os.symlink("missing",new File(root,"dangling").getPath());
-        Os.link(outside.getPath(),new File(root,"hard").getPath());
-        for(String path:new String[]{"parent/outside","link","dangling","hard"}) {
+        List<String> denied=new ArrayList<>(Arrays.asList("parent/outside","link","dangling"));
+        try {
+            Os.link(outside.getPath(),new File(root,"hard").getPath());
+            denied.add("hard");
+        } catch(android.system.ErrnoException error) {
+            if(error.errno!=android.system.OsConstants.EACCES&&error.errno!=android.system.OsConstants.EPERM
+                    &&error.errno!=android.system.OsConstants.EOPNOTSUPP) throw error;
+        }
+        for(String path:denied) {
             rejected(()->store.readText(path));rejected(()->store.delete(path));
             rejected(()->store.saveText(path,"","bad"));
             rejected(()->store.importFile(path,new ByteArrayInputStream(new byte[]{1})));
@@ -208,5 +215,20 @@ public final class ServerFileStoreTest {
         });
         assertFalse(new File(home,"file").exists());
         assertEquals("*",store.readText("moved/file"));
+    }
+    @Test public void importNeverReplacesFileCreatedDuringTransfer() throws Exception {
+        File target=new File(root,"conflict");
+        rejected(()->store.importFile("conflict",new ByteArrayInputStream(new byte[]{1,2}) {
+            boolean created;
+            @Override public synchronized int read(byte[] b,int off,int len) {
+                if(!created) {
+                    created=true;
+                    try(FileOutputStream file=new FileOutputStream(target)) { file.write(42); }
+                    catch(IOException error) { throw new AssertionError(error); }
+                }
+                return super.read(b,off,len);
+            }
+        }));
+        assertEquals("*",store.readText("conflict"));
     }
 }
