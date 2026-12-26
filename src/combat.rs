@@ -109,8 +109,8 @@ pub struct PlayerStrike {
     /// Стрела «пробивания» минует щит (вики, Piercing: «ignores shields»)
     /// и не застревает в теле.
     pub ignores_shield: bool,
-    /// Слоты брони, чьи шипы сработали при этом ударе (бросок делает нападающий).
-    pub thorns_slots: Vec<i32>,
+    /// Слот и снимок детали при срабатывании шипов, до обработки удара жертвой.
+    pub thorns_slots: Vec<(i32, Stack)>,
     pub armor_wear_plan: Option<ArmorWearPlan>,
     /// Эффекты наконечника — только после успешного попадания.
     pub effects: Vec<crate::survival::Effect>,

@@ -506,9 +506,9 @@ fn struck(shared: &Shared, p: &mut PlayerState, strike: &PlayerStrike, now: u64,
         pvp::wear_armor(shared, p, strike.damage);
     }
 
-    for slot in &strike.thorns_slots {
-        if let Some(stack) = p.inventory.slot(*slot) {
-            pvp::replace_worn(shared, p, *slot, stack, 2);
+    for &(slot, original) in &strike.thorns_slots {
+        if let Some(stack) = p.inventory.slot(slot).filter(|s| pvp::same_thorns_piece(original, *s)) {
+            pvp::replace_worn(shared, p, slot, stack, 2);
         }
     }
 

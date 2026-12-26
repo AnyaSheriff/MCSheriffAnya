@@ -261,6 +261,7 @@ pub(super) fn strike_player(shared: &Shared, player: &mut PlayerState, target: i
             None => thorns_after_armor_wear(shared.catalog().profile(), &gear, strike.damage, source),
         };
         thorns_hits(shared, player, &view, (victim.position.x, victim.position.y, victim.position.z), target)
+            .into_iter().filter_map(|slot| thorns_snapshot(&gear, slot)).collect()
     } else { Vec::new() };
 
     // Рывок: звук отдачи звучит до удара и сверх обычного (чёрный ящик,
@@ -559,11 +560,7 @@ pub(super) async fn take_strike(stream: &mut Outgoing<'_>, shared: &Shared, play
 
             // Шипы (вики, Thorns): сработавшие детали теряют по 2 прочности;
             // сам урон ударившему он выдаёт себе в такт удара (`strike_player`).
-            for slot in &strike.thorns_slots {
-                if let Some(stack) = player.inventory.slot(*slot) {
-                    wear_slot(shared, player, *slot, stack, 2, true);
-                }
-            }
+            wear_thorns(shared, player, &strike.thorns_slots);
 
             // Отдача: обычная 0,4 от нападающего, сверх неё — по взгляду.
             let away = (at.0 - from.0, at.2 - from.2);
@@ -844,6 +841,31 @@ fn receives_armor_damage(stack: Stack) -> bool {
     combat::item_name(stack.item) != Some("elytra")
 }
 
+fn thorns_snapshot(gear: &crate::players::Gear, slot: i32) -> Option<(i32, Stack)> {
+    let index = combat::ARMOR_SLOTS.iter().position(|&(number, _)| number == slot)?;
+    gear.worn[index + 1].map(|stack| (slot, stack))
+}
+
+// Входящий удар и предыдущие удары в очереди могли увеличить износ.
+// У стопок нет уникального номера: одинаковые по свойствам вещи неразличимы.
+pub(super) fn same_thorns_piece(original: Stack, current: Stack) -> bool {
+    if original == current { return true; }
+    if (Stack { data: current.data, ..original }) != current { return false; }
+    let mut before = original.extras();
+    let after = current.extras();
+    if after.damage < before.damage { return false; }
+    before.damage = after.damage;
+    before == after
+}
+
+pub(super) fn wear_thorns(shared: &Shared, player: &mut PlayerState, pieces: &[(i32, Stack)]) {
+    for &(slot, original) in pieces {
+        if let Some(current) = player.inventory.slot(slot).filter(|s| same_thorns_piece(original, *s)) {
+            wear_slot(shared, player, slot, current, 2, true);
+        }
+    }
+}
+
 fn planned_armor_wear(plan: Option<&combat::ArmorWearPlan>, slot: i32, stack: Stack) -> Option<i32> {
     plan?.slots.iter().find(|(number, original, _)| *number == slot && *original == stack).map(|(_, _, wear)| *wear)
 }
@@ -885,6 +907,43 @@ mod thorns_wear_plan_tests {
         if unbreaking > 0 { data.set_enchant(crate::stackdata::enchantment_number("unbreaking").unwrap(), unbreaking); }
         let stack = Stack::new(crate::blocks::item_named("diamond_chestplate").unwrap(), 1).with_extras(data);
         let mut gear = crate::players::Gear::default();gear.worn[2] = Some(stack);gear.view.thorns[1] = 7;gear
+    }
+
+    #[test]
+    fn thorns_snapshot_follows_the_triggering_slot() {
+        let armor = gear(12, 3);
+        assert_eq!(thorns_snapshot(&armor, 6), Some((6, armor.worn[2].unwrap())));
+        for slot in [4, 5, 7, 8, 9] { assert_eq!(thorns_snapshot(&armor, slot), None); }
+    }
+
+    #[test]
+    fn queued_thorns_accepts_wear_but_not_replacement() {
+        let original = gear(12, 3).worn[2].unwrap();
+        for loss in [0, 1, 4] {
+            assert!(same_thorns_piece(original, gear(12 + loss, 3).worn[2].unwrap()));
+        }
+        assert!(!same_thorns_piece(original, gear(1, 3).worn[2].unwrap()));
+        assert!(!same_thorns_piece(original, gear(13, 0).worn[2].unwrap()));
+        assert!(!same_thorns_piece(original, Stack::new(original.item, 1)));
+        assert!(!same_thorns_piece(original, Stack { item: crate::blocks::item_named("iron_chestplate").unwrap(), ..original }));
+    }
+
+    #[test]
+    fn queued_thorns_charges_twice_then_spares_the_new_chestplate() {
+        let shared = Shared::new(World::in_memory(), World::in_memory(), Default::default(), Default::default(), Default::default(),
+            crate::ops::Ops::open(std::path::Path::new("tmp/queued-thorns/ops.json")), crate::skins::Settings::default());
+        let mut player = PlayerState::new([8; 16], "ThornsSwap".into(), None, None, 0x7f, 8, (0.0, 64.0, 0.0));
+        let snapshot = [thorns_snapshot(&gear(12, 0), 6).unwrap()];
+        player.inventory.set(6, gear(13, 0).worn[2]);
+        for expected in [15, 17] {
+            wear_thorns(&shared, &mut player, &snapshot);
+            assert_eq!(player.inventory.slot(6).unwrap().extras().damage, expected);
+        }
+        for replacement in [None, Some(Stack::new(snapshot[0].1.item, 1)), gear(14, 3).worn[2]] {
+            player.inventory.set(6, replacement);
+            wear_thorns(&shared, &mut player, &snapshot);
+            assert_eq!(player.inventory.slot(6), replacement);
+        }
     }
 
     #[test]

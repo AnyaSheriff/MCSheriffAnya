@@ -29,14 +29,18 @@ async fn count(out: &Outgoing<'_>,wanted: i32) -> usize {
     let mut bytes=out.queued();let mut n=0;
     while !bytes.is_empty() {if read_packet(&mut bytes).await.unwrap().id==wanted {n+=1;}}n
 }
-async fn real_attack(breaking: bool,version: JavaVersion) {
+async fn real_attack(breaking: bool,swap: bool,version: JavaVersion) {
     let (shared,mut victim,mut attacker)=setup();victim.inventory.set(6,Some(chest(if breaking {527} else {0},0,false)));
     vitals::update_equipment(&mut victim,0);publish_player(&shared,&victim);publish_player(&shared,&attacker);
     shared.ticks.send_replace(40);let from=shared.world_in(victim.dimension).lock().unwrap().watch_events(81);
     assert!(pvp::strike_player(&shared,&mut attacker,81,40));
     let (events,_)=shared.world_in(victim.dimension).lock().unwrap().events_since(from,81);
     let incoming=events.iter().find_map(|e|match e {WorldEvent::PlayerStrike(strike) if strike.victim==81=>Some(strike.clone()),_=>None}).unwrap();
-    assert_eq!(incoming.thorns_slots,if breaking {Vec::new()} else {vec![6]});
+    assert_eq!(incoming.thorns_slots,if breaking {Vec::new()} else {vec![(6,chest(0,0,false))]});
+    if swap {
+        victim.inventory.set(6,Some(Stack::new(blocks::item_named("diamond_chestplate").unwrap(),1)));
+        vitals::update_equipment(&mut victim,0);
+    }
     let mut target=Outgoing::capture_content(version,shared.catalog().content_codec());
     send_login_with_options(&mut target, Dimension::Overworld, GAME_MODE_SURVIVAL, 81, (2, 2, false), Dimension::ALL.to_vec()).await.unwrap();
     pvp::take_strike(&mut target,&shared,&mut victim,&incoming).await.unwrap();
@@ -49,7 +53,7 @@ async fn real_attack(breaking: bool,version: JavaVersion) {
         assert!(!events.iter().any(|e|matches!(e,WorldEvent::PlayerDamaged {entity_id:82,..})));
     } else {
         assert_eq!(victim.vit.health,f32::from_bits(0x419a6e98));
-        assert_eq!(victim.inventory.slot(6).unwrap().extras().damage,3);
+        assert_eq!(victim.inventory.slot(6).unwrap().extras().damage,if swap {1} else {3});
         assert!((15.0..=19.0).contains(&attacker.vit.health));
         assert_eq!(count(&actor,packet_id(version,0x19)).await,1);
     }
@@ -57,11 +61,15 @@ async fn real_attack(breaking: bool,version: JavaVersion) {
 
 #[tokio::test]
 async fn broken_thorns_piece_never_reflects_in_real_melee_both_wires() {
-    for version in [wire::INTERNAL,JavaVersion::V26_3] {real_attack(true,version).await;}
+    for version in [wire::INTERNAL,JavaVersion::V26_3] {real_attack(true,false,version).await;}
 }
 #[tokio::test]
 async fn intact_thorns_control_reflects_and_wears_three_in_both_wires() {
-    for version in [wire::INTERNAL,JavaVersion::V26_3] {real_attack(false,version).await;}
+    for version in [wire::INTERNAL,JavaVersion::V26_3] {real_attack(false,false,version).await;}
+}
+#[tokio::test]
+async fn swapped_chestplate_takes_only_normal_wear_in_both_wires() {
+    for version in [wire::INTERNAL,JavaVersion::V26_3] {real_attack(false,true,version).await;}
 }
 #[test]
 fn unbreaking_and_unbreakable_fates_are_not_treated_as_guaranteed_breaks() {
