@@ -253,9 +253,9 @@ final class ServerFileStore {
                 String path=base(dir)+"/"+parts[parts.length-1];
                 StructStat target=lookup(path);
                 if(regular(target)&&matches(target,device,inode)&&(target.st_mode&0777)==0) {
-                    Os.unlink(path);syncParent(dir.getFileDescriptor());
+                    Os.remove(path);syncParent(dir.getFileDescriptor());
                 }
-                Os.unlink(journal.getPath());syncParent(baseDir.getFileDescriptor());
+                Os.remove(journal.getPath());syncParent(baseDir.getFileDescriptor());
             } finally { dir.close(); }
         } catch(ErrnoException e) { throw new IOException("Не удалось завершить прерванный импорт.",e); }
     }
@@ -288,10 +288,10 @@ final class ServerFileStore {
                     if(total!=staged.st_size||!matches(lookup(path),target.st_dev,target.st_ino)) throw changed();
                     Os.fsync(output);Os.fchmod(output,0600);committed=true;
                     Os.fsync(output);syncParent(parent);
-                    Os.unlink(journal.getPath());syncParent(baseDir.getFileDescriptor());
+                    Os.remove(journal.getPath());syncParent(baseDir.getFileDescriptor());
                 } finally {
                     try {
-                        if(!committed&&target!=null&&matches(lookup(path),target.st_dev,target.st_ino)) Os.unlink(path);
+                        if(!committed&&target!=null&&matches(lookup(path),target.st_dev,target.st_ino)) Os.remove(path);
                     } finally { Os.close(output); }
                 }
             } finally { Os.close(input); }
