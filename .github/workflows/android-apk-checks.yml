@@ -24,7 +24,7 @@ permissions:
   contents: read
 jobs:
   stage-cores:
-    if: inputs.test_mode == 'stage-cores' && github.ref == 'refs/heads/feature/android-files-20261224'
+    if: inputs.test_mode == 'stage-cores' && github.ref == 'refs/heads/feature/android-stage-20261227'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Stage immutable verified r13 and r14 binaries
+      - name: Stage verified Android storage upgrade builds
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -42,15 +42,16 @@ jobs:
           import json,hashlib,subprocess as sp,pathlib
           p=pathlib.Path
           pin=json.loads(p('android/runtime-pin.json').read_text())
-          assert pin['head']=='2fc6607f3778c94d3807f747dd0d42467cd6cbc2' and pin['run_id']=='51541959119'
+          assert pin['head']=='41244ee29d15bae2599bc21cd6745ecfa3c11967' and pin['run_id']=='52007968211'
+          assert pin['artifact_sha256']=='7b28b9c26e5edae832e8e3b96a391bc4d0a5698d35b96f20e9fc09352dec6a01'
           tag='v0.2.12-alpha'
-          assert sp.check_output(['gh','api','repos/AnyaSheriff/MCSheriffAnya/commits/'+tag,'--jq','.sha'],text=True).strip()==pin['head']
+          assert sp.check_output(['gh','api','repos/AnyaSheriff/MCSheriffAnya/commits/'+tag,'--jq','.sha'],text=True).strip()=='2fc6607f3778c94d3807f747dd0d42467cd6cbc2'
           sp.run(['gh','run','download',pin['run_id'],'-n',pin['artifact_name'],'-D','native-stage'],check=True)
           for abi,short in [('arm64-v8a','arm64'),('armeabi-v7a','armv7'),('x86_64','x64')]:
-              for revision in (13,14):
-                  root=p('native-stage') if revision==13 else p('native-stage/updates/14')
+              for revision in (15,16):
+                  root=p('native-stage') if revision==15 else p('native-stage/updates/16')
                   data=(root/abi/'libmcsa_core.so').read_bytes()
-                  info=pin['runtimes'][abi]['core'] if revision==13 else pin['updates']['14']['runtimes'][abi]
+                  info=pin['runtimes'][abi]['core'] if revision==15 else pin['updates']['16']['runtimes'][abi]
                   assert len(data)==info['bytes'] and hashlib.sha256(data).hexdigest()==info['sha256']
                   name=f'core{revision}-{short}.so'
                   p(name).write_bytes(data)
