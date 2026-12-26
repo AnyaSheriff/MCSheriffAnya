@@ -39,6 +39,49 @@ public final class ServerFileStoreTest {
         catch(IOException expected) { /* отказ */ }
     }
 
+    private static List<String> names(List<ServerFileStore.Entry> entries) {
+        List<String> names=new ArrayList<>();
+        for(ServerFileStore.Entry entry:entries) names.add(entry.name);
+        return names;
+    }
+
+    @Test public void explorerRussianNamesNumbersAndSearch() throws Exception {
+        store.createDirectory("Я10");store.createDirectory("Я2");
+        for(String name:new String[]{"ёж10","Ёж2","жук","еда"}) store.createFile(name);
+        List<ServerFileStore.Entry> source=store.list("");
+        List<String> original=names(source);
+        assertEquals(Arrays.asList("Я2","Я10","еда","Ёж2","ёж10","жук"),names(ExplorerOrder.apply(source,"",0)));
+        assertEquals(Arrays.asList("Я10","Я2","жук","ёж10","Ёж2","еда"),names(ExplorerOrder.apply(source,"",1)));
+        assertEquals(Arrays.asList("Ёж2","ёж10"),names(ExplorerOrder.apply(source,"ЁЖ",0)));
+        assertEquals(Collections.singletonList("ёж10"),names(ExplorerOrder.apply(source,"Ж1",0)));
+        assertEquals(Collections.singletonList("Я2"),names(ExplorerOrder.apply(source,"я2",0)));
+        assertTrue(ExplorerOrder.apply(source,"нет",0).isEmpty());
+        assertEquals(original,names(source));
+    }
+
+    @Test public void explorerNewestAndLargestKeepFoldersFirst() throws Exception {
+        store.createDirectory("папка");
+        store.createFile("а");store.saveText("а","","123");
+        store.createFile("б");store.saveText("б","","1");
+        assertTrue(new File(root,"папка").setLastModified(1600000000000L));
+        assertTrue(new File(root,"а").setLastModified(1600000001000L));
+        assertTrue(new File(root,"б").setLastModified(1600000002000L));
+        List<ServerFileStore.Entry> source=store.list("");
+        List<ServerFileStore.Entry> newest=ExplorerOrder.apply(source,"",2);
+        assertEquals(Arrays.asList("папка","б","а"),names(newest));
+        assertEquals(1600000000L,newest.get(0).modified);
+        assertEquals(1600000002L,newest.get(1).modified);
+        assertEquals(Arrays.asList("папка","а","б"),names(ExplorerOrder.apply(source,"",3)));
+    }
+
+    @Test public void explorerPreservesOrderOfEquivalentNames() throws Exception {
+        store.createFile("мир");
+        android.system.StructStat stat=Os.stat(new File(root,"мир").getPath());
+        List<ServerFileStore.Entry> source=Arrays.asList(new ServerFileStore.Entry("","мир",stat),
+                new ServerFileStore.Entry("","Мир",stat));
+        for(int sort=0;sort<=3;sort++) assertEquals(source,ExplorerOrder.apply(source,"",sort));
+    }
+
     @Test public void interruptedImportOnlyRemovesIncompleteOriginal() throws Exception {
         File target=new File(root,"note");
         for(boolean complete:new boolean[]{false,true}) {

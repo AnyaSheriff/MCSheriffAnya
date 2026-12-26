@@ -17,19 +17,10 @@ adb shell am instrument -w -r \
   -e class ru.sheriffanya.mcsa.ServerFileStoreTest,ru.sheriffanya.mcsa.BackupStoreTest,ru.sheriffanya.mcsa.ServerFileUiTest \
   ru.sheriffanya.mcsa.test/androidx.test.runner.AndroidJUnitRunner \
   | tee android-files-evidence/instrumentation.txt
-python3 - <<'PY'
-import pathlib,re
-output=pathlib.Path('android-files-evidence/instrumentation.txt').read_text()
-matches=re.findall(r'(?m)^OK \((\d+) tests?\)',output)
-assert len(matches)==1 and int(matches[0])>=12, 'Missing file-manager tests'
-PY
-if grep -Eq '^FAILURES!!!|^INSTRUMENTATION_FAILED|^INSTRUMENTATION_ABORTED' android-files-evidence/instrumentation.txt; then
-  exit 1
-fi
 if (( ${#shots[@]} )); then
   out="${GITHUB_WORKSPACE:?}/ui-shots"
   mkdir -p "$out"
-  for name in home settings backups files editor; do
+  for name in home settings files grid actions editor backups; do
     adb exec-out run-as ru.sheriffanya.mcsa cat "cache/mcsa-$name.png" > "$out/$name.part"
     python3 - "$out/$name.part" <<'PY'
 import pathlib,sys
@@ -41,3 +32,10 @@ PY
     adb shell run-as ru.sheriffanya.mcsa rm "cache/mcsa-$name.png"
   done
 fi
+python3 - <<'PY'
+import pathlib,re
+output=pathlib.Path('android-files-evidence/instrumentation.txt').read_text()
+matches=re.findall(r'(?m)^OK \((\d+) tests?\)',output)
+assert len(matches)==1 and int(matches[0])>=16, 'Missing file-manager tests'
+assert not re.search(r'(?m)^FAILURES!!!|^INSTRUMENTATION_FAILED|^INSTRUMENTATION_ABORTED',output)
+PY

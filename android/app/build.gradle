@@ -17,8 +17,8 @@ android {
         minSdk 24
         targetSdk 35
         // Переопределение используется только для собственного APK code+1 в CI.
-        versionCode providers.gradleProperty('appVersionCode').getOrElse('8').toInteger()
-        versionName '0.2.6-preview'
+        versionCode providers.gradleProperty('appVersionCode').getOrElse('9').toInteger()
+        versionName '0.2.7-preview'
         manifestPlaceholders = [runtimeAbi: selectedAbi]
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         ndk { abiFilters selectedAbi }
@@ -75,6 +75,7 @@ tasks.matching { it.name == 'preDebugAndroidTestBuild' }.configureEach { depends
 dependencies {
     implementation 'com.google.android.material:material:1.12.0'
     implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.recyclerview:recyclerview:1.3.2'
     testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.test:runner:1.6.2'
     androidTestImplementation 'androidx.test:core:1.6.1'

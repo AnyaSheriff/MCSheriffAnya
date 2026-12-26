@@ -66,6 +66,7 @@ public final class MainActivity extends AppCompatActivity {
     private long shownBackupRevision;
     private String exportName;
     private String filePath="";
+    private ServerExplorer explorer;
     // Снимок и черновик могут вместе превысить лимит Bundle. При повороте
     // сохраняем исходный снимок: нельзя подменять его новой версией файла.
     public static final class FileState extends androidx.lifecycle.ViewModel {
@@ -156,17 +157,6 @@ public final class MainActivity extends AppCompatActivity {
         button.setGravity(android.view.Gravity.CENTER_VERTICAL|android.view.Gravity.START);
         button.setPadding(dp(8),dp(8),dp(8),dp(8));return button;
     }
-    private void pair(LinearLayout parent,Button first,Button second) {
-        if(getResources().getConfiguration().screenWidthDp<320||getResources().getConfiguration().fontScale>1.15f) {
-            parent.addView(first);parent.addView(second);return;
-        }
-        LinearLayout row=new LinearLayout(this);parent.addView(row);
-        for(Button b:new Button[]{first,second}) {
-            b.setPadding(dp(4),dp(8),dp(4),dp(8));b.setGravity(android.view.Gravity.CENTER);
-            LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-2,1);
-            if(b==second) p.setMarginStart(dp(8));row.addView(b,p);
-        }
-    }
     private void tint(Button button,int background,int foreground) {
         int[][] states=new int[][]{new int[]{-android.R.attr.state_enabled},new int[]{}};
         button.setBackgroundTintList(new ColorStateList(states,new int[]{MaterialColors.layer(SURFACE,INK,0.12f),background}));
@@ -189,12 +179,18 @@ public final class MainActivity extends AppCompatActivity {
         synchronized(HostState.LOCK) { HostState.dashboardVisible=tab==0&&getLifecycle().getCurrentState().isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED); }
         backupStatus=null; backupButtons.clear(); status=null; log=null; start=null; stop=null; save=null; send=null; editors.clear(); settings=null; shownRevision=-1;
         appStatus=null;appCheck=null;appDownload=null;appInstall=null;appCancel=null;coreStatus=null;coreSelected=null;coreDetails=null;coreCheck=null;coreApply=null;coreRollback=null;coreProgress=null;coreViewStore=null;
-        container=column(); container.setBackgroundColor(BG); container.setPadding(dp(18),dp(12),dp(18),dp(8));
+        explorer=null;
+        boolean browsing=tab==2&&"Файлы сервера".equals(group);
+        int side=browsing?0:dp(18),top=browsing?0:dp(12),bottom=browsing?0:dp(8);
+        container=column(); container.setBackgroundColor(BG); container.setPadding(side,top,side,bottom);
         container.setOnApplyWindowInsetsListener((view,insets)->{
             // В Android15+ target35 рисуется до краёв экрана; элементы остаются за пределами системных панелей.
-            view.setPadding(dp(18)+insets.getSystemWindowInsetLeft(),dp(12)+insets.getSystemWindowInsetTop(),dp(18)+insets.getSystemWindowInsetRight(),dp(8)+insets.getSystemWindowInsetBottom());
+            view.setPadding(side+insets.getSystemWindowInsetLeft(),top+insets.getSystemWindowInsetTop(),side+insets.getSystemWindowInsetRight(),bottom+insets.getSystemWindowInsetBottom());
             return insets;
         });
+        if(browsing) {
+            page=container;serverFiles();setContentView(container);update();return;
+        }
         TextView title=text("MCSheriffAnya",21,INK); title.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL)); container.addView(title);
         if(tab==0) container.addView(text("Minecraft Java 26.3 · Сервер на телефоне",14,MUTED));
         ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true); page=column(); scroll.addView(page); container.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -265,7 +261,6 @@ public final class MainActivity extends AppCompatActivity {
         if(group==null) page.addView(text("Настройки",23,INK));
         if("Оформление".equals(group)) { appearance(); return; }
         if("Резервные копии".equals(group)) { backups(); return; }
-        if("Файлы сервера".equals(group)) { serverFiles(); return; }
         if("Обновления".equals(group)) { updates(); return; }
         if("Обновления приложения".equals(group)) { appUpdates(); return; }
         if("Обновления ядра".equals(group)) { coreUpdates(); return; }
@@ -498,7 +493,11 @@ public final class MainActivity extends AppCompatActivity {
                 T result=task.run(new ServerFileStore(getFilesDir()));
                 handler.post(()->{ if(!isFinishing()&&!isDestroyed()&&page==origin) success.accept(result); });
             } catch(Exception error) {
-                handler.post(()->{ if(!isFinishing()&&!isDestroyed()&&page==origin) alert("Операция с файлом не завершена: "+error.getMessage()); });
+                handler.post(()->{
+                    if(isFinishing()||isDestroyed()||page!=origin) return;
+                    if(explorer!=null&&!explorer.loaded()) explorer.status(error.getMessage(),true);
+                    else alert("Операция с файлом не завершена: "+error.getMessage());
+                });
             }
         },"mcsa-files").start();
     }
@@ -506,52 +505,64 @@ public final class MainActivity extends AppCompatActivity {
         if("Файлы сервера".equals(group)) draw();
         else toast("Готово");
     }
+    private void folder(String path) { filePath=path;draw(); }
+    private void explorerBack() {
+        if(explorer.closeSearch()) return;
+        if(filePath.isEmpty()) { group=null;draw();return; }
+        int split=filePath.lastIndexOf('/');folder(split<0?"":filePath.substring(0,split));
+    }
     private void serverFiles() {
-        page.addView(quiet(button("‹ Все разделы",0,()->{group=null;filePath="";draw();}),GREEN));
-        page.addView(text("Файлы сервера",22,INK));
-        page.addView(text("Останови сервер. Перед изменением файлов мира сделай резервную копию.",14,MUTED));
-        final String path=filePath;
-        TextView location=text("/"+path,16,INK);location.setTypeface(Typeface.MONOSPACE);page.addView(location);
-        if(files.request!=0||files.saving!=null) return;
-        if(!path.isEmpty()) page.addView(quiet(button("‹ На уровень выше",0,()->{
-            int slash=path.lastIndexOf('/');filePath=slash<0?"":path.substring(0,slash);draw();
-        }),GREEN));
-        pair(page,button("Создать папку",0,()->askFileName("Новая папка",name->{
-            try { String target=ServerFileStore.child(path,name);fileTask(s->{s.createDirectory(target);return null;},ignored->fileChanged()); }
-            catch(IOException error) { alert(error.getMessage()); }
-        })),button("Создать файл",0,()->askFileName("Новый файл",name->{
-            try { String target=ServerFileStore.child(path,name);fileTask(s->{s.createFile(target);return null;},ignored->fileChanged()); }
-            catch(IOException error) { alert(error.getMessage()); }
-        })));
-        page.addView(button("Загрузить файл с телефона",0,()->askFileName("Имя файла на сервере",name->{
+        String path=filePath;
+        explorer=new ServerExplorer(this,path,INK,MUTED,GREEN,ON_GREEN,BG,this::explorerBack,this::folder,
+            this::openEntry,this::entryMenu,this::addMenu,()->createEntry(2),this::draw);
+        page.addView(explorer,new LinearLayout.LayoutParams(-1,-1));
+        if(files.request!=0||files.saving!=null) { explorer.status("Работа с файлом…",false);return; }
+        fileTask(s->s.list(path),explorer::show);
+    }
+    private void addMenu() {
+        new MaterialAlertDialogBuilder(this).setTitle("Добавить")
+            .setItems(new String[]{"Создать папку","Создать файл","Загрузить файл с телефона"},(d,i)->createEntry(i))
+            .setNegativeButton("Отмена",null).show();
+    }
+    private void createEntry(int kind) {
+        String path=filePath;
+        askFileName(kind==0?"Новая папка":kind==1?"Новый файл":"Имя файла на сервере",name->{
             try {
-                Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
-                pickFile(pick,IMPORT_SERVER_FILE,ServerFileStore.child(path,name));
-            } catch(IOException|RuntimeException error) { alert("Не удалось выбрать файл: "+error.getMessage()); }
-        })));
-        TextView loading=text("Читаем папку…",14,MUTED);page.addView(loading);
-        LinearLayout listing=column();page.addView(listing);
-        fileTask(s->s.list(path),entries->{
-            if(!"Файлы сервера".equals(group)||!path.equals(filePath)) return;
-            loading.setText(entries.isEmpty()?"Папка пуста.":"Объектов: "+entries.size());
-            for(ServerFileStore.Entry entry:entries) {
-                LinearLayout item=column();item.setPadding(0,dp(8),0,dp(8));listing.addView(item);
-                item.addView(text((entry.directory?"Папка: ":"Файл: ")+entry.name+(entry.directory?"":" · "+bytes(entry.size)),15,INK));
-                Button open=entry.directory?button("Открыть",0,()->{filePath=entry.path;draw();}):
-                    button("Открыть текст",0,()->fileTask(s->s.readSnapshot(entry.path),this::editServerText));
-                Button remove=quiet(button("Удалить",0,()->new MaterialAlertDialogBuilder(this).setTitle("Удалить?")
-                    .setMessage("Удалить «/"+entry.path+"»? Это нельзя отменить. Папку можно удалить только если она пуста.")
-                    .setNegativeButton("Отмена",null).setPositiveButton("Удалить",(dialog,which)->
-                        fileTask(s->{s.delete(entry);return null;},ignored->fileChanged())).show()),ERROR);
-                pair(item,open,remove);
-                if(!entry.directory) {
-                    item.addView(quiet(button("Сохранить на телефон",0,()->{
-                        Intent pick=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE,entry.name);
-                        pickFile(pick,EXPORT_SERVER_FILE,entry.path);
-                    }),GREEN));
-                }
-            }
+                String target=ServerFileStore.child(path,name);
+                if(kind==2) {
+                    Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+                    pickFile(pick,IMPORT_SERVER_FILE,target);
+                } else fileTask(s->{ if(kind==0) s.createDirectory(target);else s.createFile(target);return null; },v->fileChanged());
+            } catch(IOException error) { alert(error.getMessage()); }
         });
+    }
+    private void openEntry(ServerFileStore.Entry entry) {
+        if(entry.directory) folder(entry.path);
+        else fileTask(s->s.readSnapshot(entry.path),this::editServerText);
+    }
+    private void entryMenu(ServerFileStore.Entry entry) {
+        String[] options=entry.directory?new String[]{"Открыть","Свойства","Удалить"}:
+            new String[]{"Открыть текст","Сохранить на телефон","Свойства","Удалить"};
+        new MaterialAlertDialogBuilder(this).setTitle(entry.name).setItems(options,(dialog,i)->{
+            if(i==0) openEntry(entry);
+            else if(i==options.length-1) confirmDelete(entry);
+            else if(i==options.length-2) {
+                String date=java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(entry.modified*1000L));
+                new MaterialAlertDialogBuilder(this).setTitle("Свойства").setMessage("/"+entry.path+"\n\n"+
+                    (entry.directory?"Папка":"Размер: "+bytes(entry.size))+"\nИзменено: "+date)
+                    .setPositiveButton("Закрыть",null).show();
+            } else {
+                Intent pick=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE,entry.name);
+                pickFile(pick,EXPORT_SERVER_FILE,entry.path);
+            }
+        }).setNegativeButton("Отмена",null).show();
+    }
+    private void confirmDelete(ServerFileStore.Entry entry) {
+        new MaterialAlertDialogBuilder(this).setTitle("Удалить?")
+            .setMessage("Удалить «/"+entry.path+"»? Это нельзя отменить."+(entry.directory?" Папку можно удалить только если она пуста.":""))
+            .setNegativeButton("Отмена",null).setPositiveButton("Удалить",(dialog,which)->
+                fileTask(s->{s.delete(entry);return null;},ignored->fileChanged())).show();
     }
     private void askFileName(String title,java.util.function.Consumer<String> action) {
         EditText input=new AppCompatEditText(this);input.setSingleLine();input.setHint("Имя");
@@ -690,7 +701,7 @@ public final class MainActivity extends AppCompatActivity {
         } else next.run();
     }
     private void navigate(int next) { leave(()->{ tab=next; group=null; restoredDraft=null; draw(); }); }
-    @Override public void onBackPressed() { if(tab==2 && group!=null) leave(()->{group=null;draw();}); else leave(super::onBackPressed); }
+    @Override public void onBackPressed() { if(explorer!=null) explorerBack();else if(tab==2 && group!=null) leave(()->{group=null;draw();}); else leave(super::onBackPressed); }
     private void askStart() {
         if(!HostState.idle()) return;
         if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
@@ -743,6 +754,11 @@ public final class MainActivity extends AppCompatActivity {
         } catch(Exception ignored) { }
         return null;
     }
-    private void toast(String text) { Snackbar.make(container,text,Snackbar.LENGTH_LONG).setAnchorView(container.getChildAt(container.getChildCount()-1)).show(); }
+    private void toast(String text) {
+        Snackbar bar=Snackbar.make(container,text,Snackbar.LENGTH_SHORT);
+        if(explorer==null) bar.setAnchorView(container.getChildAt(container.getChildCount()-1));
+        else bar.setAnchorView(explorer.actionBar());
+        bar.show();
+    }
     private void alert(String text) { new MaterialAlertDialogBuilder(this).setMessage(text).setPositiveButton("Понятно",null).show(); }
 }

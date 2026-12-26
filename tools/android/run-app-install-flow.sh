@@ -60,8 +60,8 @@ assert interrupted['actual_retained_or_system_removed'] in {'session_retained_an
 assert interrupted['session_id']==interrupted_before['session_id'] and interrupted['pid']!=interrupted_before['pid']
 base=before['installed']['code'];target=before['target']
 assert type(base) is int and target==base+1 and target==after['installed']['code']
-assert base in (7,8) and before['installed']['version']=={7:'0.2.5-preview',8:'0.2.6-preview'}[base]
-assert after['installed']['version']=='0.2.6-preview'
+assert base in (8,9) and before['installed']['version']=={8:'0.2.6-preview',9:'0.2.7-preview'}[base]
+assert after['installed']['version']=='0.2.7-preview'
 assert before['session_present'] and before['pending_code']==target and confirm['system_package']
 assert before['candidate_sha256']==after['installed_apk_sha256']
 assert before['installer_foreground_before_finish']==confirm['package']

@@ -47,6 +47,16 @@ public class ServerFileUiTest {
 
     // У MainActivity фиксированные пути: тест разрешён только в новом пустом приложении.
     private static final class Fixture implements AutoCloseable {
+        private static final String[] DIRS={"config","logs","plugins","world"};
+        private static final String[][] FILES={
+            {"about.txt","Зелёная долина\nСервер для друзей\nРежим: выживание\nСложность: обычная\n"},
+            {"banned-players.json","[]\n"},
+            {"motd.txt","Добро пожаловать в Зелёную долину!\n"},
+            {"ops.json","[]\n"},
+            {"rules.txt","Береги постройки других игроков.\nПомогай новичкам.\n"},
+            {"server.properties","motd=Зелёная долина\nmax-players=12\ndifficulty=normal\ngamemode=survival\n"},
+            {"whitelist.json","[]\n"}
+        };
         final File root;
 
         Fixture(File home,String name) throws Exception {
@@ -61,11 +71,23 @@ public class ServerFileUiTest {
             Os.mkdir(root.getPath(),0700);
         }
 
+        void populateServer() throws Exception {
+            assertEquals("server",root.getName());
+            for(String name:DIRS) Os.mkdir(new File(root,name).getPath(),0700);
+            for(String[] item:FILES) {
+                File file=new File(root,item[0]);
+                assertTrue(file.createNewFile());
+                try(FileOutputStream out=new FileOutputStream(file)) {
+                    out.write(item[1].getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+        }
+
         @Override public void close() throws Exception {
             // После закрытия Activity дождаться уже запущенной записи даже при сбое теста.
             if(root.getName().equals("server")) {
                 for(Thread thread:Thread.getAllStackTraces().keySet())
-                    if("mcsa-files".equals(thread.getName())) thread.join();
+                    if("mcsa-files".equals(thread.getName())||"mcsa-write".equals(thread.getName())) thread.join();
             }
             File used=new File(root.getParentFile(),"ui-used-"+UUID.randomUUID());
             Os.rename(root.getPath(),used.getPath());
@@ -73,6 +95,8 @@ public class ServerFileUiTest {
             if(root.getName().equals("server")) {
                 new File(used,"notes/test.txt").delete();
                 new File(used,"notes").delete();
+                for(String[] item:FILES) new File(used,item[0]).delete();
+                for(String name:DIRS) new File(used,name).delete();
             } else new File(used,"mcsa-ui.zip").delete();
             assertTrue("Остались тестовые файлы: "+used,used.delete());
         }
@@ -130,6 +154,67 @@ public class ServerFileUiTest {
         answer(true);
     }
 
+    private void tool(String name) { dialog(By.desc(name)).click(); }
+    private void open(String name) { dialog(By.text(name)).click(); }
+
+    private void add(String action) {
+        tool("Добавить");
+        dialog(By.text("Загрузить файл с телефона"));
+        open(action);
+    }
+
+    private void delete(String name) {
+        tool("Действия: "+name);
+        open("Удалить");
+    }
+
+    private void sort(String mode,String first,String second) {
+        tool("Сортировка");
+        dialog(By.text("Сначала новые"));
+        dialog(By.text("Сначала большие"));
+        open(mode);
+        assertTrue(device.wait(Until.gone(By.text("Сначала большие")),TIMEOUT));
+        device.waitForIdle();
+        assertTrue(dialog(By.text(first)).getVisibleCenter().y < dialog(By.text(second)).getVisibleCenter().y);
+    }
+
+    private void explore(ActivityScenario<MainActivity> activity,Fixture server) throws Exception {
+        tool("Назад");
+        page(activity,"Файлы сервера  ›",false);
+        server.populateServer();
+        page(activity,"Файлы сервера  ›",true);
+        sort("По имени · Я–А","world","plugins");
+        sort("По имени","config","logs");
+        shot("files");
+        tool("Сетка");
+        dialog(By.desc("Список"));
+        assertEquals(dialog(By.text("config")).getVisibleCenter().y,dialog(By.text("logs")).getVisibleCenter().y);
+        shot("grid");
+        tool("Действия: about.txt");
+        dialog(By.text("Удалить"));
+        shot("actions");
+        device.pressBack();
+        assertTrue(device.wait(Until.gone(By.text("Удалить")),TIMEOUT));
+        open("about.txt");
+        dialog(By.text("/about.txt"));
+        dialog(By.clazz("android.widget.EditText"));
+        shot("editor");
+        answer(false);
+        tool("Список");
+        dialog(By.desc("Сетка"));
+        tool("Поиск");
+        dialog(By.clazz("android.widget.EditText")).setText("orld");
+        assertTrue(device.wait(Until.gone(By.text("config")),TIMEOUT));
+        dialog(By.text("world"));
+        tool("Закрыть поиск");
+        open("config");
+        page(activity,"Папка пуста.",false);
+        open("Сервер");
+        dialog(By.text("logs"));
+        tool("Назад");
+        page(activity,"Файлы сервера  ›",false);
+    }
+
     @Test public void manageFilesWhileStoppedAndConfirmDeletion() throws Exception {
         File home=InstrumentationRegistry.getInstrumentation().getTargetContext().getFilesDir();
         boolean visible;
@@ -150,39 +235,38 @@ public class ServerFileUiTest {
             shot("settings");
             page(activity,"Файлы сервера  ›",true);
             page(activity,"Папка пуста.",false);
-            page(activity,"Создать папку",true);
+            add("Создать папку");
             enter("Новая папка",folder.getName());
-            page(activity,"Папка: notes",false);
+            dialog(By.desc("Действия: notes"));
             assertTrue(folder.isDirectory());
-            page(activity,"Открыть",true);
-            page(activity,"/notes",false);
+            open("notes");
             page(activity,"Папка пуста.",false);
-            page(activity,"Создать файл",true);
+            dialog(By.text("notes"));
+            add("Создать файл");
             enter("Новый файл",file.getName());
-            View beforeSave=page(activity,"Открыть текст",true);
+            View beforeSave=page(activity,file.getName(),false);
+            open(file.getName());
             assertTrue(file.isFile());
             enter(path,content);
             // Старый список ещё может быть виден до завершения записи.
-            page(activity,"Открыть текст",false,beforeSave);
+            page(activity,file.getName(),false,beforeSave);
             assertEquals(content,ServerSettings.read(file));
-            shot("files");
-            page(activity,"‹ На уровень выше",true);
-            page(activity,"Папка: notes",false);
-            page(activity,"Открыть",true);
-            page(activity,"Открыть текст",true);
+            tool("Назад");
+            dialog(By.desc("Действия: notes"));
+            open("notes");
+            open(file.getName());
             dialog(By.text(path));
             assertEquals(content,dialog(By.clazz("android.widget.EditText")).getText());
-            shot("editor");
             answer(false);
 
-            page(activity,"Удалить",true);
+            delete(file.getName());
             dialog(By.textContains("«"+path+"»"));
             assertTrue(file.exists());
             answer(false);
             assertEquals(content,ServerSettings.read(file));
 
             // Сервер мог запуститься, пока подтверждение было открыто.
-            page(activity,"Удалить",true);
+            delete(file.getName());
             dialog(By.textContains("«"+path+"»"));
             synchronized(HostState.LOCK) {
                 assertTrue(HostState.idle());
@@ -197,24 +281,23 @@ public class ServerFileUiTest {
             } finally {
                 synchronized(HostState.LOCK) { HostState.phase=HostState.Phase.STOPPED; }
             }
-            page(activity,"Удалить",true);
+            delete(file.getName());
             dialog(By.textContains("«"+path+"»"));
             answer(true);
             page(activity,"Папка пуста.",false);
             assertFalse(file.exists());
-            page(activity,"‹ На уровень выше",true);
-            page(activity,"Папка: notes",false);
-            page(activity,"Удалить",true);
+            tool("Назад");
+            delete(folder.getName());
             dialog(By.textContains("«/notes»"));
             answer(true);
             page(activity,"Папка пуста.",false);
             assertFalse(folder.exists());
+            explore(activity,server);
 
             File copy=new File(backups.root,"mcsa-ui.zip");
             try(ZipOutputStream zip=new ZipOutputStream(new FileOutputStream(copy))) {
                 zip.putNextEntry(new java.util.zip.ZipEntry("test.txt"));zip.write(42);zip.closeEntry();
             }
-            page(activity,"‹ Все разделы",true);
             page(activity,"Резервные копии  ›",true);
             page(activity,copy.getName(),false);
             shot("backups");

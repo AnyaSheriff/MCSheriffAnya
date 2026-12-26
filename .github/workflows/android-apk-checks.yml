@@ -56,7 +56,7 @@ jobs:
           (cd android && ./gradlew --no-daemon -PapkAbi=x86_64 "${extra[@]}" :app:assembleDebug) 2>&1 | tee apk-build-evidence/emulator-base-build.log
           cp android/app/build/outputs/apk/debug/app-debug.apk apk-test/app-x86_64-debug.apk
           base_code=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging apk-test/app-x86_64-debug.apk | awk -F"'" '/^package:/{print $4}')
-          [[ "$base_code" == 8 ]]
+          [[ "$base_code" == 9 ]]
           (cd android && ./gradlew --no-daemon -PapkAbi=x86_64 -PappVersionCode="$((base_code + 1))" "${extra[@]}" :app:assembleDebug) 2>&1 | tee apk-build-evidence/upgrade-fixture-build.log
           cp android/app/build/outputs/apk/debug/app-debug.apk apk-test/app-upgrade-x86_64.apk
           (cd android && ./gradlew --no-daemon -PapkAbi=x86_64 "${extra[@]}" :app:assembleDebug :app:testDebugUnitTest :app:assembleDebugAndroidTest :app:lintDebug) 2>&1 | tee apk-build-evidence/checks.log
@@ -161,8 +161,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download android-0.2.5-preview -p mcsa-android-x64.apk -O old.apk
-          gh release download android-0.2.6-preview -p mcsa-android-x64.apk -O new.apk
+          gh release download android-0.2.6-preview -p mcsa-android-x64.apk -O old.apk
+          gh release download android-0.2.7-preview -p mcsa-android-x64.apk -O new.apk
       - name: Allow emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

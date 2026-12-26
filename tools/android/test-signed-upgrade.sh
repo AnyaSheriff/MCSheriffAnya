@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Только для нового эмулятора GitHub Actions. Запуск из корня проекта.
-set -euo pipefail
+set -Eeuo pipefail
 die() { echo "$*" >&2; exit 1; }
 [[ $# == 2 ]] || die "Usage: bash $0 old-x64.apk new-x64.apk"
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || die 'GitHub-hosted CI only'
@@ -11,7 +11,7 @@ mkdir -p android-files-evidence
 mkdir "$out"
 trap 'echo "Failed at line $LINENO" >&2' ERR
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?}}
-bt=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+bt="$sdk/build-tools/35.0.0"
 check_apk() {
     local apk code=$2 signers
     apk=$(realpath -e -- "$1")
@@ -24,8 +24,8 @@ check_apk() {
     grep -Ex "native-code: 'x86_64'[[:space:]]*" "$out/$code-badging.txt"
     sha256sum < "$apk" > "$out/$code.sha256"
 }
-check_apk "$1" 7
-check_apk "$2" 8
+check_apk "$1" 8
+check_apk "$2" 9
 
 serial=$(adb get-serialno)
 [[ $serial =~ ^emulator-[0-9]+$ ]] || die 'Expected a local emulator'
@@ -78,7 +78,7 @@ verify_data() {
     done
 }
 
-install_apk 7 "$1"
+install_apk 8 "$1"
 shell run-as "$pkg" mkdir -p files/server/world files/server/config files/backups
 printf 'world-%s\n' "${GITHUB_RUN_ID:?}" > "$out/expected-0.bin"
 printf 'config-%s\n' "$GITHUB_RUN_ID" > "$out/expected-1.bin"
@@ -94,13 +94,13 @@ PY
 for i in "${!markers[@]}"; do
     dev shell -T "run-as $pkg sh -c 'cat > ${markers[i]}'" < "$out/expected-$i.bin"
 done
-launch 7
+launch 8
 shell am force-stop "$pkg"
 [[ -z $(shell pidof "$pkg" || true) ]]
 verify_data before
-install_apk 8 "$2" -r
-cmp "$out/7-time.txt" "$out/8-time.txt"
+install_apk 9 "$2" -r
+cmp "$out/8-time.txt" "$out/9-time.txt"
 verify_data installed
-launch 8
+launch 9
 verify_data launched
-echo 'PASS: signed 7 -> 8, firstInstallTime, world, config, backup ZIP, resumed MainActivity' | tee "$out/result.txt"
+echo 'PASS: signed 8 -> 9, firstInstallTime, world, config, backup ZIP, resumed MainActivity' | tee "$out/result.txt"

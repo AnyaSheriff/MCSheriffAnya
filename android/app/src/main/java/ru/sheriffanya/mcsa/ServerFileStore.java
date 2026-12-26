@@ -22,11 +22,12 @@ final class ServerFileStore {
     static final class Entry {
         final String name,path;
         final boolean directory;
-        final long size;
+        final long size,modified;
         private final long device,inode;
         Entry(String parent,String name,StructStat stat) {
             this.name=name;path=parent.isEmpty()?name:parent+"/"+name;
             directory=S_ISDIR(stat.st_mode);size=directory?0:stat.st_size;
+            modified=stat.st_mtime;
             device=stat.st_dev;inode=stat.st_ino;
         }
     }
