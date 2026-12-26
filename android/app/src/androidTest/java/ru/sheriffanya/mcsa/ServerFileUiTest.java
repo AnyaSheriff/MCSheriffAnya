@@ -211,7 +211,9 @@ public class ServerFileUiTest {
             assertFalse(folder.exists());
 
             File copy=new File(backups.root,"mcsa-ui.zip");
-            try(ZipOutputStream zip=new ZipOutputStream(new FileOutputStream(copy))) { zip.finish(); }
+            try(ZipOutputStream zip=new ZipOutputStream(new FileOutputStream(copy))) {
+                zip.putNextEntry(new java.util.zip.ZipEntry("test.txt"));zip.write(42);zip.closeEntry();
+            }
             page(activity,"‹ Все разделы",true);
             page(activity,"Резервные копии  ›",true);
             page(activity,copy.getName(),false);

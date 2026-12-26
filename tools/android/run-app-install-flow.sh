@@ -31,24 +31,24 @@ fi
 # Сначала реальная гибель процесса с подготовленной, но НЕ подтверждённой сессией.
 adb shell am instrument -w -e class ru.sheriffanya.mcsa.AppInstallFlowTest#prepareInterruptedSession -e appUpgradeApk /data/local/tmp/mcsa-upgrade.apk ru.sheriffanya.mcsa.test/androidx.test.runner.AndroidJUnitRunner | tee "$out/interruption-prepare-instrumentation.txt"
 grep -q 'OK (1 test)' "$out/interruption-prepare-instrumentation.txt"
-! grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$out/interruption-prepare-instrumentation.txt"
+if grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$out/interruption-prepare-instrumentation.txt"; then exit 1; fi
 adb shell run-as ru.sheriffanya.mcsa cat files/install-interruption-before.json > "$out/install-interruption-before.json"
 printf '%s\n' 'adb shell am force-stop ru.sheriffanya.mcsa' 'adb shell am start -W -n ru.sheriffanya.mcsa/.MainActivity' > "$out/interruption-commands.txt"
 adb shell am force-stop ru.sheriffanya.mcsa
 adb shell am start -W -n ru.sheriffanya.mcsa/.MainActivity > "$out/interruption-relaunch.txt"
 adb shell am instrument -w -e class ru.sheriffanya.mcsa.AppInstallFlowTest#verifyInterruptedSessionAndCancel ru.sheriffanya.mcsa.test/androidx.test.runner.AndroidJUnitRunner | tee "$out/interruption-post-instrumentation.txt"
 grep -q 'OK (1 test)' "$out/interruption-post-instrumentation.txt"
-! grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$out/interruption-post-instrumentation.txt"
+if grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$out/interruption-post-instrumentation.txt"; then exit 1; fi
 adb shell run-as ru.sheriffanya.mcsa cat files/install-interruption-after.json > "$out/install-interruption-after.json"
 adb shell am instrument -w -e class ru.sheriffanya.mcsa.AppInstallFlowTest#prepareSystemInstall -e appUpgradeApk /data/local/tmp/mcsa-upgrade.apk ru.sheriffanya.mcsa.test/androidx.test.runner.AndroidJUnitRunner | tee "$out/prepare-instrumentation.txt"
 grep -q 'OK (1 test)' "$out/prepare-instrumentation.txt"
-! grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$out/prepare-instrumentation.txt"
+if grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$out/prepare-instrumentation.txt"; then exit 1; fi
 adb shell run-as ru.sheriffanya.mcsa cat files/install-flow-before.json > "$out/install-flow-before.json"
 python3 tools/android/app-install-ui.py "$out"
 adb shell am start -W -n ru.sheriffanya.mcsa/.MainActivity > "$out/start-updated.txt"
 adb shell am instrument -w -e class ru.sheriffanya.mcsa.AppInstallFlowTest#postInstallRetainsDataAndReleasesReservation ru.sheriffanya.mcsa.test/androidx.test.runner.AndroidJUnitRunner | tee "$out/post-instrumentation.txt"
 grep -q 'OK (1 test)' "$out/post-instrumentation.txt"
-! grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$out/post-instrumentation.txt"
+if grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$out/post-instrumentation.txt"; then exit 1; fi
 adb shell run-as ru.sheriffanya.mcsa cat files/install-flow-after.json > "$out/install-flow-after.json"
 python3 - "$out" <<'PY'
 import hashlib,json,sys
@@ -60,6 +60,8 @@ assert interrupted['actual_retained_or_system_removed'] in {'session_retained_an
 assert interrupted['session_id']==interrupted_before['session_id'] and interrupted['pid']!=interrupted_before['pid']
 base=before['installed']['code'];target=before['target']
 assert type(base) is int and target==base+1 and target==after['installed']['code']
+assert base in (7,8) and before['installed']['version']=={7:'0.2.5-preview',8:'0.2.6-preview'}[base]
+assert after['installed']['version']=='0.2.6-preview'
 assert before['session_present'] and before['pending_code']==target and confirm['system_package']
 assert before['candidate_sha256']==after['installed_apk_sha256']
 assert before['installer_foreground_before_finish']==confirm['package']

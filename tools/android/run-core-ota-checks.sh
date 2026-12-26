@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Существующая установка после обычных9проверок. Здесь НЕТ adb install/clear.
+# Используем прежнюю установку после основных проверок, без adb install/clear.
 mkdir -p apk-device-evidence/ota
 tls_directory="$(mktemp -d "${RUNNER_TEMP:-/tmp}/mcsa-ota-tls-XXXXXX")"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=mcsa-ci-untrusted -addext subjectAltName=IP:10.0.2.2 -keyout "$tls_directory/test-key.pem" -out "$tls_directory/cert.pem" > /dev/null 2>&1
@@ -31,7 +31,7 @@ else:raise RuntimeError('TLS fixture did not listen')
 PY
 adb shell am instrument -w -e class ru.sheriffanya.mcsa.CoreUpdateTest ru.sheriffanya.mcsa.test/androidx.test.runner.AndroidJUnitRunner | tee apk-device-evidence/ota/instrumentation.txt
 grep -q 'OK (2 tests)' apk-device-evidence/ota/instrumentation.txt
-! grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' apk-device-evidence/ota/instrumentation.txt
+if grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' apk-device-evidence/ota/instrumentation.txt; then exit 1; fi
 cleanup
 trap - EXIT
 python3 - <<'PY'
@@ -43,6 +43,9 @@ assert all(proof[k] for k in ['no_apk_reinstall','world_retained','settings_reta
 assert proof['dynamic_settings_visible'] and proof['dynamic_settings_read_only_visit'] and proof['schema_extra_fields']==4
 assert proof['rollback_dynamic_settings_absent'] and proof['rollback_schema_fields']==28
 pin=json.loads(Path('android/runtime-pin.json').read_text());update_pin=json.loads(Path(os.environ.get('CORE_UPDATE_PIN','android/runtime-pin.json')).read_text());revision=max(map(int,update_pin['updates']))
+assert pin['core_revision']==13 and revision==14 and update_pin['updates']['14']==pin['updates']['14']
+assert proof['manifest_https']==os.environ['TEST_MANIFEST_URL']
+assert proof['module_bytes']==pin['updates']['14']['runtimes']['x86_64']['bytes']
 assert proof['bundled_build']==pin['runtimes']['x86_64']['build_id'] and proof['updated_build']==update_pin['updates'][str(revision)]['build_id']
 assert proof['updated_status']['version']['protocol']==777 and proof['updated_status']['players']['max']==7
 assert proof['updated_sha256']==update_pin['updates'][str(revision)]['runtimes']['x86_64']['sha256']

@@ -114,10 +114,7 @@ public final class ServerService extends Service {
             synchronized(HostState.LOCK) { HostState.message="Ошибка сервера: "+error.getMessage(); }
             HostState.append(HostState.message+"\n");
             // При ошибке чтения просим сохранить мир, не объявляя процесс остановленным раньше выхода.
-            if(process!=null) {
-                try { writeLine("stop"); process.waitFor(); }
-                catch(Exception ignored) { Thread.currentThread().interrupt(); }
-            }
+            if(process!=null) stopAndWait(process,()->writeLine("stop"),error instanceof InterruptedException);
         } finally {
             if(coreStore!=null&&selectedCore!=null&&!coreReady&&coreStore.failed(selectedCore,stopRequested)) {
                 synchronized(HostState.LOCK) { HostState.message="Новое ядро не запустилось. Прежняя версия возвращена."; }
@@ -132,6 +129,17 @@ public final class ServerService extends Service {
                 else { stopForeground(true); stopSelf(); }
             });
         }
+    }
+    interface StopCommand { void send() throws IOException; }
+    static void stopAndWait(Process process,StopCommand command,boolean interrupted) {
+        // Закрытый stdin не означает, что ядро уже закончило запись мира.
+        try { command.send(); }
+        catch(IOException | RuntimeException error) { HostState.append("Не удалось передать stop. Ждём выхода сервера.\n"); }
+        for(;;) {
+            try { process.waitFor();break; }
+            catch(InterruptedException retry) { interrupted=true; }
+        }
+        if(interrupted) Thread.currentThread().interrupt();
     }
     private void received(String line) {
         HostState.append(line+"\n");

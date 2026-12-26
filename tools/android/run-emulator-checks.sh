@@ -24,8 +24,8 @@ if [ "$TEST_API" -ge 33 ]; then
 fi
 # Только собственная свежая тестовая установка в отдельном эмуляторе.
 adb shell am instrument -w -e class ru.sheriffanya.mcsa.ServerAppTest,ru.sheriffanya.mcsa.BackupStoreTest ru.sheriffanya.mcsa.test/androidx.test.runner.AndroidJUnitRunner | tee apk-device-evidence/instrumentation.txt
-grep -q 'OK (9 tests)' apk-device-evidence/instrumentation.txt
-! grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' apk-device-evidence/instrumentation.txt
+grep -q 'OK (10 tests)' apk-device-evidence/instrumentation.txt
+if grep -qE 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' apk-device-evidence/instrumentation.txt; then exit 1; fi
 adb shell run-as ru.sheriffanya.mcsa cat files/server/config/server.properties > apk-device-evidence/server.properties
 adb shell run-as ru.sheriffanya.mcsa cat files/server/config/mcsa.properties > apk-device-evidence/mcsa.properties
 adb shell run-as ru.sheriffanya.mcsa cat files/server/world/apk-persistence-marker > apk-device-evidence/world-marker.txt
@@ -67,6 +67,6 @@ assert device['backup_saf_roundtrip']
 assert device['api_does_not_wake_idle'] and device['api_restart_max']==7 and device['launcher_logo_verified']
 core=device['core_api'];assert core['online']==0 and core['max']==10 and core['rss_bytes']>0 and core['logical_cpus']>=1 and 0<=core['cpu_percent']<=100
 assert core['total_ram']>=core['available_ram']>0 and core['available_disk']>0
-result={'status':'passed','api':device['api'],'page_size':device['page_size'],'abi':'x86_64','instrumentation_tests':9,'scope':'actual installed native x86_64 core without plugins; UI/config/native lifecycle and background activity; not ARM device execution','files':{f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(p.iterdir()) if f.is_file()}}
+result={'status':'passed','api':device['api'],'page_size':device['page_size'],'abi':'x86_64','instrumentation_tests':10,'scope':'actual installed native x86_64 core without plugins; UI/config/native lifecycle and background activity; not ARM device execution','files':{f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(p.iterdir()) if f.is_file()}}
 (p/'receipt.json').write_text(json.dumps(result,indent=2)+'\n')
 PY

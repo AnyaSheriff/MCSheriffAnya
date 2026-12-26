@@ -65,7 +65,19 @@ public final class MainActivity extends AppCompatActivity {
     private final java.util.List<Button> backupButtons=new java.util.ArrayList<>();
     private long shownBackupRevision;
     private String exportName;
-    private String filePath="",fileTransferPath;
+    private String filePath="";
+    // Снимок и черновик могут вместе превысить лимит Bundle. При повороте
+    // сохраняем исходный снимок: нельзя подменять его новой версией файла.
+    public static final class FileState extends androidx.lifecycle.ViewModel {
+        ServerFileStore.EditSnapshot snapshot;
+        String draft,transferPath;
+        int request;
+        long revision;
+        androidx.lifecycle.MutableLiveData<String> saving;
+    }
+    private FileState files;
+    private EditText fileInput;
+    private androidx.appcompat.app.AlertDialog fileDialog;
     private static final int EXPORT_BACKUP=21,IMPORT_BACKUP=22,IMPORT_SERVER_FILE=23,EXPORT_SERVER_FILE=24;
     private Button start, stop, save, send;
     private ScrollView logScroll;
@@ -78,6 +90,7 @@ public final class MainActivity extends AppCompatActivity {
     };
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        files=new androidx.lifecycle.ViewModelProvider(this).get(FileState.class);
         // После AppCompat: он уже выбрал светлую/тёмную тему и больше не затрёт палитру.
         // Android DynamicColors docs: later overlays may override the dynamic colors.
         DynamicColors.applyToActivityIfAvailable(this,new DynamicColorsOptions.Builder()
@@ -103,17 +116,24 @@ public final class MainActivity extends AppCompatActivity {
         bars.setAppearanceLightStatusBars(light); bars.setAppearanceLightNavigationBars(light);
         if(state!=null) {
             tab=state.getInt("tab"); group=state.getString("group"); exportName=state.getString("export-name");
-            filePath=state.getString("file-path","");fileTransferPath=state.getString("file-transfer-path");
+            filePath=state.getString("file-path","");
             Bundle draft=state.getBundle("draft");
             if(draft!=null) { restoredDraft=new LinkedHashMap<>(); for(String key:draft.keySet()) restoredDraft.put(key,draft.getString(key)); }
         }
         draw();
+        if(files.snapshot!=null) editServerText(files.snapshot);
+        if(files.saving!=null) observeWrite(files.saving);
+    }
+    @Override protected void onDestroy() {
+        if(fileDialog!=null) fileDialog.dismiss();
+        super.onDestroy();
     }
     @Override protected void onStart() { super.onStart(); synchronized(HostState.LOCK) { HostState.dashboardVisible=tab==0; } handler.post(refresh); }
     @Override protected void onStop() { synchronized(HostState.LOCK) { HostState.dashboardVisible=false; } handler.removeCallbacks(refresh); super.onStop(); }
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putInt("tab",tab); state.putString("group",group); state.putString("export-name",exportName);
-        state.putString("file-path",filePath);state.putString("file-transfer-path",fileTransferPath);
+        state.putString("file-path",filePath);
+        if(fileInput!=null) files.draft=fileInput.getText().toString();
         if(settings!=null && !editors.isEmpty()) {
             Bundle draft=new Bundle(); for(Map.Entry<String,String> e:edited().entrySet()) draft.putString(e.getKey(),e.getValue()); state.putBundle("draft",draft);
         }
@@ -122,13 +142,30 @@ public final class MainActivity extends AppCompatActivity {
     private int color(int attr) { return MaterialColors.getColor(this,attr,"MCSheriffAnya"); }
     private int dp(int n) { return (int)(n*getResources().getDisplayMetrics().density+0.5f); }
     private TextView text(String value,int size,int color) {
-        TextView view=new TextView(this); view.setText(value); view.setTextSize(size); view.setTextColor(color); view.setPadding(0,dp(5),0,dp(5)); return view;
+        TextView view=new TextView(this); view.setText(value); view.setTextSize(size); view.setTextColor(color); view.setPadding(0,dp(4),0,dp(4)); return view;
     }
     private Button button(String label,int id,Runnable action) {
-        Button button=new MaterialButton(this); button.setText(label); if(id!=0) button.setId(id); button.setAllCaps(false);
+        MaterialButton button=new MaterialButton(this); button.setText(label); if(id!=0) button.setId(id); button.setAllCaps(false);
+        button.setCornerRadius(dp(12));button.setMinHeight(dp(48));
         button.setStateListAnimator(null);
         tint(button,CONTAINER,ON_CONTAINER);
         button.setOnClickListener(v->action.run()); return button;
+    }
+    private Button quiet(Button button,int foreground) {
+        tint(button,android.graphics.Color.TRANSPARENT,foreground);
+        button.setGravity(android.view.Gravity.CENTER_VERTICAL|android.view.Gravity.START);
+        button.setPadding(dp(8),dp(8),dp(8),dp(8));return button;
+    }
+    private void pair(LinearLayout parent,Button first,Button second) {
+        if(getResources().getConfiguration().screenWidthDp<350||getResources().getConfiguration().fontScale>1.15f) {
+            parent.addView(first);parent.addView(second);return;
+        }
+        LinearLayout row=new LinearLayout(this);parent.addView(row);
+        for(Button b:new Button[]{first,second}) {
+            b.setPadding(dp(4),dp(8),dp(4),dp(8));b.setGravity(android.view.Gravity.CENTER);
+            LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-2,1);
+            if(b==second) p.setMarginStart(dp(8));row.addView(b,p);
+        }
     }
     private void tint(Button button,int background,int foreground) {
         int[][] states=new int[][]{new int[]{-android.R.attr.state_enabled},new int[]{}};
@@ -143,7 +180,7 @@ public final class MainActivity extends AppCompatActivity {
     private LinearLayout column() { LinearLayout view=new LinearLayout(this); view.setOrientation(LinearLayout.VERTICAL); return view; }
     private LinearLayout card() {
         LinearLayout view=column(); view.setPadding(dp(16),dp(12),dp(16),dp(12));
-        MaterialCardView shell=new MaterialCardView(this); shell.setRadius(dp(20)); shell.setCardBackgroundColor(SURFACE);
+        MaterialCardView shell=new MaterialCardView(this); shell.setRadius(dp(16)); shell.setCardBackgroundColor(MaterialColors.layer(SURFACE,INK,0.045f));
         shell.setCardElevation(0); shell.setStrokeWidth(0); shell.addView(view);
         LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-1,-2); params.setMargins(0,dp(8),0,dp(8)); page.addView(shell,params); return view;
     }
@@ -158,8 +195,8 @@ public final class MainActivity extends AppCompatActivity {
             view.setPadding(dp(18)+insets.getSystemWindowInsetLeft(),dp(12)+insets.getSystemWindowInsetTop(),dp(18)+insets.getSystemWindowInsetRight(),dp(8)+insets.getSystemWindowInsetBottom());
             return insets;
         });
-        TextView title=text("MCSheriffAnya",26,INK); title.setTypeface(null,Typeface.BOLD); container.addView(title);
-        container.addView(text("Твой сервер Minecraft · Java 26.3",14,MUTED));
+        TextView title=text("MCSheriffAnya",21,INK); title.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL)); container.addView(title);
+        if(tab==0) container.addView(text("Minecraft Java 26.3 · Сервер на телефоне",14,MUTED));
         ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true); page=column(); scroll.addView(page); container.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         if(tab==0) home(); else if(tab==1) console(); else preferences();
         LinearLayout nav=new LinearLayout(this);
@@ -169,8 +206,8 @@ public final class MainActivity extends AppCompatActivity {
         container.addView(nav); setContentView(container); update();
     }
     private void home() {
-        LinearLayout info=card(); info.addView(text("СЕРВЕР НА ТЕЛЕФОНЕ",12,GREEN)); status=text("",23,INK); info.addView(status);
-        info.addView(text("Ядро работает прямо здесь. Termux и Java устанавливать не нужно.",15,MUTED));
+        LinearLayout info=card(); status=text("",22,INK); info.addView(status);
+        info.addView(text("Termux и Java устанавливать не нужно.",14,MUTED));
         start=button("Запустить сервер",R.id.start_server,this::askStart); tint(start,GREEN,ON_GREEN); info.addView(start);
         stop=button("Сохранить и остановить",R.id.stop_server,()->action(ServerService.STOP,null)); info.addView(stop);
         dashboard();
@@ -225,7 +262,7 @@ public final class MainActivity extends AppCompatActivity {
         send=button("Отправить",R.id.console_send,submit); page.addView(send); input.setOnEditorActionListener((v,id,event)->{ if(id==EditorInfo.IME_ACTION_SEND) { submit.run(); return true; } return false; });
     }
     private void preferences() {
-        page.addView(text("Настройки",23,INK));
+        if(group==null) page.addView(text("Настройки",23,INK));
         if("Оформление".equals(group)) { appearance(); return; }
         if("Резервные копии".equals(group)) { backups(); return; }
         if("Файлы сервера".equals(group)) { serverFiles(); return; }
@@ -240,8 +277,11 @@ public final class MainActivity extends AppCompatActivity {
             java.util.List<String> groups=new java.util.ArrayList<>();
             java.util.Collections.addAll(groups,"Оформление","Резервные копии","Файлы сервера","Обновления");
             groups.addAll(settings.groups());
+            LinearLayout section=card();int index=0;
             for(String name:groups) {
-                LinearLayout card=card(); card.addView(button(name+"  ›",0,()->{ group=name; draw(); }));
+                if(index++==4) { page.addView(text("Параметры сервера",18,INK));section=card(); }
+                Button row=quiet(button(name+"  ›",0,()->{ group=name; draw(); }),INK);
+                row.setTextSize(16);section.addView(row);
             }
             page.addView(text("Версия игры: 26.3. Комментарии и остальные параметры в конфиге сохраняются.",14,MUTED)); return;
         }
@@ -399,15 +439,18 @@ public final class MainActivity extends AppCompatActivity {
         if(total>0) coreProgress.setProgressCompat((int)Math.min(100,downloaded*100/total),true);
     }
     private Button backupButton(String text,int id,Runnable action) {
-        Button button=button(text,id,action);backupButtons.add(button);return button;
+        Button button=button(text,id,action);backupButtons.add(button);
+        if(id==R.id.backup_create) tint(button,GREEN,ON_GREEN);
+        if(text.equals("Удалить копию")) quiet(button,ERROR);
+        return button;
     }
     private void backups() {
-        page.addView(button("‹ Все разделы",0,()->{group=null;draw();}));page.addView(text("Резервные копии",20,INK));
-        page.addView(text("Мир, настройки, плагины и учётные записи сервера. Создание, экспорт и восстановление доступны при остановленном сервере.",14,MUTED));
+        page.addView(quiet(button("‹ Все разделы",0,()->{group=null;draw();}),GREEN));page.addView(text("Резервные копии",22,INK));
+        page.addView(text("Останови сервер для работы с копиями. В ZIP входят мир, настройки, плагины и учётные записи.",14,MUTED));
         synchronized(HostState.LOCK) { shownBackupRevision=HostState.backupRevision;backupStatus=text(HostState.backupMessage,14,GREEN); }
         backupStatus.setId(R.id.backup_status);page.addView(backupStatus);
         page.addView(backupButton("Создать копию",R.id.backup_create,()->backupAction(BackupService.CREATE,null,null)));
-        page.addView(text("Если старый Android открывает ZIP как папку: удерживай файл, затем выбери «Открыть» в верхнем меню.",13,MUTED));
+        if(Build.VERSION.SDK_INT<28) page.addView(text("Если ZIP открывается как папка, удерживай файл и выбери «Открыть» в верхнем меню.",13,MUTED));
         page.addView(backupButton("Импортировать из памяти",R.id.backup_import,()->{
             Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE);
             pick.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"application/zip","application/x-zip-compressed","application/octet-stream"});
@@ -449,64 +492,64 @@ public final class MainActivity extends AppCompatActivity {
     }
     private interface FileTask<T> { T run(ServerFileStore store) throws Exception; }
     private <T> void fileTask(FileTask<T> task,java.util.function.Consumer<T> success) {
+        LinearLayout origin=page;
         new Thread(()->{
             try {
                 T result=task.run(new ServerFileStore(getFilesDir()));
-                handler.post(()->{ if(!isFinishing()&&!isDestroyed()) success.accept(result); });
+                handler.post(()->{ if(!isFinishing()&&!isDestroyed()&&page==origin) success.accept(result); });
             } catch(Exception error) {
-                handler.post(()->{ if(!isFinishing()&&!isDestroyed()) alert("Операция с файлом не завершена: "+error.getMessage()); });
+                handler.post(()->{ if(!isFinishing()&&!isDestroyed()&&page==origin) alert("Операция с файлом не завершена: "+error.getMessage()); });
             }
         },"mcsa-files").start();
     }
     private void fileChanged() {
         if("Файлы сервера".equals(group)) draw();
-        toast("Готово");
+        else toast("Готово");
     }
     private void serverFiles() {
-        page.addView(button("‹ Все разделы",0,()->{group=null;filePath="";draw();}));
-        page.addView(text("Файлы сервера",20,INK));
-        page.addView(text("Доступно только при остановленном сервере. Изменения файлов мира могут повредить его — сначала сделай резервную копию.",14,MUTED));
+        page.addView(quiet(button("‹ Все разделы",0,()->{group=null;filePath="";draw();}),GREEN));
+        page.addView(text("Файлы сервера",22,INK));
+        page.addView(text("Останови сервер. Перед изменением файлов мира сделай резервную копию.",14,MUTED));
         final String path=filePath;
-        page.addView(text(path.isEmpty()?"/":"/"+path,14,MUTED));
-        if(!path.isEmpty()) page.addView(button("‹ На уровень выше",0,()->{
+        TextView location=text("/"+path,16,INK);location.setTypeface(Typeface.MONOSPACE);page.addView(location);
+        if(files.request!=0||files.saving!=null) return;
+        if(!path.isEmpty()) page.addView(quiet(button("‹ На уровень выше",0,()->{
             int slash=path.lastIndexOf('/');filePath=slash<0?"":path.substring(0,slash);draw();
-        }));
-        page.addView(button("Создать папку",0,()->askFileName("Новая папка",name->{
+        }),GREEN));
+        pair(page,button("Создать папку",0,()->askFileName("Новая папка",name->{
             try { String target=ServerFileStore.child(path,name);fileTask(s->{s.createDirectory(target);return null;},ignored->fileChanged()); }
             catch(IOException error) { alert(error.getMessage()); }
-        })));
-        page.addView(button("Создать файл",0,()->askFileName("Новый файл",name->{
+        })),button("Создать файл",0,()->askFileName("Новый файл",name->{
             try { String target=ServerFileStore.child(path,name);fileTask(s->{s.createFile(target);return null;},ignored->fileChanged()); }
             catch(IOException error) { alert(error.getMessage()); }
         })));
         page.addView(button("Загрузить файл с телефона",0,()->askFileName("Имя файла на сервере",name->{
             try {
-                fileTransferPath=ServerFileStore.child(path,name);
                 Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
-                startActivityForResult(pick,IMPORT_SERVER_FILE);
+                pickFile(pick,IMPORT_SERVER_FILE,ServerFileStore.child(path,name));
             } catch(IOException|RuntimeException error) { alert("Не удалось выбрать файл: "+error.getMessage()); }
         })));
         TextView loading=text("Читаем папку…",14,MUTED);page.addView(loading);
         LinearLayout listing=column();page.addView(listing);
         fileTask(s->s.list(path),entries->{
             if(!"Файлы сервера".equals(group)||!path.equals(filePath)) return;
-            loading.setText(entries.isEmpty()?"Папка пуста.":"");
+            loading.setText(entries.isEmpty()?"Папка пуста.":"Объектов: "+entries.size());
             for(ServerFileStore.Entry entry:entries) {
                 LinearLayout item=column();item.setPadding(0,dp(8),0,dp(8));listing.addView(item);
                 item.addView(text((entry.directory?"Папка: ":"Файл: ")+entry.name+(entry.directory?"":" · "+bytes(entry.size)),15,INK));
-                if(entry.directory) item.addView(button("Открыть",0,()->{filePath=entry.path;draw();}));
-                else {
-                    item.addView(button("Открыть текст",0,()->fileTask(s->s.readSnapshot(entry.path),this::editServerText)));
-                    item.addView(button("Сохранить на телефон",0,()->{
-                        fileTransferPath=entry.path;
-                        Intent pick=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE,entry.name);
-                        try { startActivityForResult(pick,EXPORT_SERVER_FILE); } catch(RuntimeException error) { alert("Не удалось выбрать место: "+error.getMessage()); }
-                    }));
-                }
-                item.addView(button("Удалить",0,()->new MaterialAlertDialogBuilder(this).setTitle("Удалить?")
+                Button open=entry.directory?button("Открыть",0,()->{filePath=entry.path;draw();}):
+                    button("Открыть текст",0,()->fileTask(s->s.readSnapshot(entry.path),this::editServerText));
+                Button remove=quiet(button("Удалить",0,()->new MaterialAlertDialogBuilder(this).setTitle("Удалить?")
                     .setMessage("Удалить «/"+entry.path+"»? Это нельзя отменить. Папку можно удалить только если она пуста.")
                     .setNegativeButton("Отмена",null).setPositiveButton("Удалить",(dialog,which)->
-                        fileTask(s->{s.delete(entry);return null;},ignored->fileChanged())).show()));
+                        fileTask(s->{s.delete(entry);return null;},ignored->fileChanged())).show()),ERROR);
+                pair(item,open,remove);
+                if(!entry.directory) {
+                    item.addView(quiet(button("Сохранить на телефон",0,()->{
+                        Intent pick=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE,entry.name);
+                        pickFile(pick,EXPORT_SERVER_FILE,entry.path);
+                    }),GREEN));
+                }
             }
         });
     }
@@ -516,28 +559,111 @@ public final class MainActivity extends AppCompatActivity {
             .setPositiveButton("Продолжить",(dialog,which)->action.accept(input.getText().toString())).show();
     }
     private void editServerText(ServerFileStore.EditSnapshot snapshot) {
-        EditText input=new AppCompatEditText(this);input.setText(snapshot.text);input.setGravity(android.view.Gravity.TOP);input.setMinLines(8);input.setMaxLines(18);
-        new MaterialAlertDialogBuilder(this).setTitle("/"+snapshot.path).setView(input).setNegativeButton("Отмена",null)
-            .setPositiveButton("Сохранить",(dialog,which)->{
-                String changed=input.getText().toString();
-                fileTask(s->{s.saveText(snapshot,changed);return null;},ignored->fileChanged());
-            }).show();
+        if(fileDialog!=null||files.request!=0||(files.saving!=null&&files.snapshot==null)) return;
+        files.snapshot=snapshot;
+        fileInput=new AppCompatEditText(this);fileInput.setText(files.draft==null?snapshot.text:files.draft);
+        fileInput.setGravity(android.view.Gravity.TOP);fileInput.setMinLines(8);fileInput.setMaxLines(18);
+        fileInput.setTypeface(Typeface.MONOSPACE);fileInput.setTextSize(15);
+        fileInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        LinearLayout inset=column();inset.setPadding(dp(24),dp(8),dp(24),0);inset.addView(fileInput);
+        fileDialog=new MaterialAlertDialogBuilder(this).setTitle("/"+snapshot.path).setView(inset).setCancelable(false)
+            .setNegativeButton("Отмена",null).setPositiveButton("Сохранить",null).show();
+        fileDialog.getButton(-2).setOnClickListener(v->{
+            if(snapshot.text.contentEquals(fileInput.getText())) closeEditor();
+            else new MaterialAlertDialogBuilder(this).setTitle("Отменить изменения?").setNegativeButton("Остаться",null)
+                .setPositiveButton("Не сохранять",(d,w)->closeEditor()).show();
+        });
+        fileDialog.getButton(-1).setOnClickListener(v->{
+            String changed=fileInput.getText().toString();
+            files.draft=changed;
+            writeFile(s->{s.saveText(snapshot,changed);return null;});
+        });
+        enableEditor(files.saving==null);
+    }
+    private void enableEditor(boolean enabled) {
+        fileInput.setEnabled(enabled);
+        fileDialog.getButton(-1).setEnabled(enabled);fileDialog.getButton(-2).setEnabled(enabled);
+    }
+    private void closeEditor() {
+        fileDialog.dismiss();fileDialog=null;fileInput=null;files.snapshot=null;files.draft=null;
+    }
+    private void writeFile(FileTask<Void> task) {
+        if(files.saving!=null) return;
+        if(fileDialog!=null) enableEditor(false);
+        androidx.lifecycle.MutableLiveData<String> result=new androidx.lifecycle.MutableLiveData<>();
+        files.saving=result;observeWrite(result);
+        if(fileDialog==null) draw();
+        new Thread(()->{
+            try { task.run(new ServerFileStore(getFilesDir()));result.postValue(""); }
+            catch(Exception error) { result.postValue("Операция с файлом не завершена: "+error.getMessage()); }
+        },"mcsa-write").start();
+    }
+    private void observeWrite(androidx.lifecycle.MutableLiveData<String> result) {
+        result.observe(this,error->{
+            if(files.saving!=result) return;
+            files.saving=null;result.removeObservers(this);
+            if(fileDialog!=null) {
+                if(error.isEmpty()) closeEditor();else enableEditor(true);
+            }
+            if("Файлы сервера".equals(group)) draw();
+            if(error.isEmpty()) toast("Готово");else alert(error);
+        });
+    }
+    private void pickFile(Intent pick,int request,String target) {
+        if(files.request!=0||files.saving!=null) return;
+        synchronized(HostState.LOCK) {
+            if(!HostState.idle()) { alert("Дождись завершения текущей операции.");return; }
+            files.revision=HostState.revision;
+        }
+        files.request=request;files.transferPath=target;
+        try { startActivityForResult(pick,request); }
+        catch(RuntimeException error) { files.request=0;files.transferPath=null;alert("Не удалось выбрать файл: "+error.getMessage()); }
+    }
+    private java.io.OutputStream emptyDocument(android.net.Uri uri) throws IOException {
+        // «wt» обнуляет документ ещё до проверки источника. Разрешаем только пустой документ.
+        android.os.ParcelFileDescriptor fd=getContentResolver().openFileDescriptor(uri,"rw");
+        if(fd==null) throw new IOException("Выбранный файл недоступен.");
+        if(fd.getStatSize()!=0) { fd.close();throw new IOException("Выбери новый пустой файл на телефоне."); }
+        return new android.os.ParcelFileDescriptor.AutoCloseOutputStream(fd);
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
+        if(request==IMPORT_SERVER_FILE||request==EXPORT_SERVER_FILE) {
+            if(request!=files.request) return;
+            String target=files.transferPath;files.transferPath=null;files.request=0;
+            android.net.Uri document=data==null?null:data.getData();
+            if(result!=RESULT_OK) { draw();return; }
+            boolean current;
+            synchronized(HostState.LOCK) { current=HostState.idle()&&files.revision==HostState.revision; }
+            if(!current||!"Файлы сервера".equals(group)||document==null||!"content".equals(document.getScheme())
+                    ||document.getAuthority()==null||document.getAuthority().isEmpty()) {
+                draw();alert("Операция отменена. Выбери файл заново.");return;
+            }
+            long revision=files.revision;
+            writeFile(s->{
+                if(request==IMPORT_SERVER_FILE) {
+                    try(java.io.InputStream in=getContentResolver().openInputStream(document)) {
+                        if(in==null) throw new IOException("Выбранный файл недоступен.");
+                        synchronized(HostState.LOCK) {
+                            if(HostState.revision!=revision) throw new IOException("Выбери папку заново.");
+                        }
+                        s.importFile(target,in);
+                    }
+                } else s.exportFile(target,()->{
+                    // ServerFileStore.access уже занял сервер и увеличил счётчик на один.
+                    synchronized(HostState.LOCK) {
+                        if(HostState.revision!=revision+1) throw new IOException("Выбери файл заново.");
+                    }
+                    return emptyDocument(document);
+                });
+                return null;
+            });
+            return;
+        }
         if(result!=RESULT_OK||data==null||data.getData()==null) return;
         android.net.Uri uri=data.getData();
         if(request==EXPORT_BACKUP&&exportName!=null) backupAction(BackupService.EXPORT,exportName,uri);
         else if(request==IMPORT_BACKUP) confirmRestore(()->backupAction(BackupService.IMPORT,null,uri));
-        else if(request==IMPORT_SERVER_FILE&&fileTransferPath!=null) {
-            String target=fileTransferPath;fileTransferPath=null;
-            fileTask(s->{try(java.io.InputStream in=getContentResolver().openInputStream(uri)) {
-                if(in==null) throw new IOException("Выбранный файл недоступен.");s.importFile(target,in);return null;
-            }},ignored->fileChanged());
-        } else if(request==EXPORT_SERVER_FILE&&fileTransferPath!=null) {
-            String target=fileTransferPath;fileTransferPath=null;
-            fileTask(s->{s.exportFile(target,()->getContentResolver().openOutputStream(uri,"wt"));return null;},ignored->fileChanged());
-        }
     }
     private void backupAction(String action,String name,android.net.Uri uri) {
         if(!HostState.idle()) { alert("Останови сервер и дождись окончания текущей операции с копией.");return; }

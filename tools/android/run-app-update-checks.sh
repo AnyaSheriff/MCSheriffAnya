@@ -33,7 +33,7 @@ for line in text.splitlines():
         record={}
 expected={'AppUpdateManifestTest','AppUpdatePackageTest','AppUpdateArchiveTest','SettingsSchemaTest','AppInstallReservationTest'}
 assert expected=={p['class'].rsplit('.',1)[-1] for p in passed},passed
-assert len(passed)>=8,passed
+assert len(passed)==len({(p['class'],p['test']) for p in passed})==10,passed
 apk=Path('apk-test/app-upgrade-x86_64.apk')
 (root/'receipt.json').write_text(json.dumps({'api':int(os.environ['TEST_API']),'passed':passed,'fixture_sha256':hashlib.sha256(apk.read_bytes()).hexdigest(),'scope':'Real Android PackageManager archive and installed-signer checks, selected-core form schema, install reservation. Actual system installation checked separately.'},indent=2)+'\n')
 PY
