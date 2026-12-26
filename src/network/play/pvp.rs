@@ -630,6 +630,11 @@ pub(super) fn wear_armor(shared: &Shared, player: &mut PlayerState, damage: f32)
     let _ = wear_armor_except(shared, player, damage, None, None);
 }
 
+/// Бросок «Прочности» уже мог определить, сработают ли «Шипы» до передачи удара.
+pub(super) fn wear_strike_armor(shared: &Shared, player: &mut PlayerState, strike: &PlayerStrike) {
+    let _ = wear_armor_except(shared, player, strike.damage, None, strike.armor_wear_plan.as_ref());
+}
+
 fn wear_armor_except(shared: &Shared, player: &mut PlayerState, damage: f32, except: Option<i32>, plan: Option<&combat::ArmorWearPlan>) -> Vec<u8> {
     let wear = combat::armor_wear(damage);
     let mut broken = Vec::new();

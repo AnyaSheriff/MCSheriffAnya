@@ -503,7 +503,7 @@ fn struck(shared: &Shared, p: &mut PlayerState, strike: &PlayerStrike, now: u64,
     done.landed = true;
 
     if !combat::bypasses_armor(strike.source) {
-        pvp::wear_armor(shared, p, strike.damage);
+        pvp::wear_strike_armor(shared, p, strike);
     }
 
     for &(slot, original) in &strike.thorns_slots {
@@ -786,6 +786,35 @@ mod combat_tests {
             let hits: Vec<_> = events.iter().filter_map(|e| match e { WorldEvent::PlayerStrike(s) => Some(s.damage), _ => None }).collect();
             if accepted { assert_eq!(hits.len(), 2); assert!(hits[0] > hits[1] * 3.0, "{hits:?}"); }
             else { assert!(hits.is_empty()); }
+        }
+    }
+
+    #[test]
+    fn bedrock_reuses_incoming_armor_roll_only_for_the_original_piece() {
+        let shared = shared();
+        let item = blocks::item_named("diamond_chestplate").unwrap();
+        let mut data = crate::stackdata::Data { damage: 527, ..Default::default() };
+        data.set_enchant(crate::stackdata::enchantment_number("unbreaking").unwrap(), 3);
+        data.set_enchant(crate::stackdata::enchantment_number("thorns").unwrap(), 1);
+        let original = Stack::new(item, 1).with_extras(data);
+        let spare = Stack::new(item, 1);
+        let strike = |wear| PlayerStrike { kinetic: None, projectile: None, victim: 1, attacker: 2,
+            attacker_uuid: [2;16], attacker_name: "Java".into(), from: (0.0,64.0,2.0), yaw: 180.0,
+            damage: 4.0, source: Source::PlayerAttack, extra_knockback: 0.0, weapon: None,
+            disables_shield_ticks: 0, breach_scale: 1.0, fire_ticks: 0, ignores_shield: false,
+            thorns_slots: Vec::new(), effects: Vec::new(),
+            armor_wear_plan: Some(combat::ArmorWearPlan { slots: vec![(6, original, wear)] }) };
+        for (stack, wear, expected) in [(original, 0, Some(original)), (original, 1, None),
+                (spare, 0, combat::add_damage(spare, 1))] {
+            let mut body = Body::new([1;16], "Bedrock".into(), 1);
+            let mut inventory = Inventory::new();
+            inventory.set(6, Some(stack));
+            let mut vit = Vitals::new();
+            let mut last = 0;
+            let done = body.act(&shared, &stance(), &mut inventory, &mut vit, &mut last, Act::Struck(&strike(wear)));
+            assert!(done.landed);
+            assert_eq!(inventory.slot(6), expected);
+            assert_eq!(done.slots.contains(&6), expected != Some(stack));
         }
     }
 
