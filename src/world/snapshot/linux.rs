@@ -28,8 +28,10 @@ fn component(bytes: &[u8]) -> io::Result<CString> {
 }
 
 // Linux syscall ABI из системного linux/openat2.h, без заимствования кода игры.
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct OpenHow { flags: u64, mode: u64, resolve: u64 }
+#[cfg(target_os = "linux")]
 fn open_at(parent: &File, path: &[u8], flags: i32, mode: u32) -> io::Result<File> {
     let path = CString::new(path).map_err(|_| invalid("NUL в пути"))?;
     let how = OpenHow {
@@ -49,11 +51,59 @@ fn open_at(parent: &File, path: &[u8], flags: i32, mode: u32) -> io::Result<File
     // SAFETY: syscall вернул новый принадлежащий нам descriptor.
     Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
+#[cfg(target_os = "android")]
+fn open_at(parent: &File, path: &[u8], flags: i32, mode: u32) -> io::Result<File> {
+    // В приватной папке приложения нет права монтировать bind mounts.
+    // Проверяем устройство каждого открытого узла до следующего шага.
+    if path.len() > MAX_PATH { return Err(invalid("слишком длинный путь")); }
+    let device = parent.metadata()?.dev();
+    let mut held: Option<File> = None;
+    let mut parts = path.split(|b| *b == b'/').peekable();
+    while let Some(part) = parts.next() {
+        // Только внутренний повторный open каталога для независимого readdir.
+        let name = if path == b"." && flags == (libc::O_DIRECTORY | libc::O_RDONLY) {
+            c".".to_owned()
+        } else {
+            component(part)?
+        };
+        let (access, permissions) = if parts.peek().is_some() {
+            (libc::O_PATH | libc::O_DIRECTORY, 0)
+        } else {
+            (flags, mode)
+        };
+        // Чтение при сверке не должно само менять atime в инвентаризации.
+        // O_NOATIME из Linux UAPI для arm, arm64 и x86_64 (владелец — UID приложения).
+        const NO_ATIME: i32 = 0o1000000;
+        let options = access | libc::O_CLOEXEC | libc::O_NOFOLLOW
+            | if access & libc::O_PATH == 0 { libc::O_NONBLOCK | NO_ATIME } else { 0 };
+        let base = held.as_ref().unwrap_or(parent);
+        // SAFETY: base удерживается до возврата openat, name завершено NUL.
+        let fd = unsafe { libc::openat(base.as_raw_fd(), name.as_ptr(), options, permissions) };
+        if fd < 0 { return Err(io::Error::last_os_error()); }
+        // SAFETY: новый fd принадлежит этому File.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let metadata = file.metadata()?;
+        // O_PATH | O_NOFOLLOW может открыть саму ссылку.
+        if metadata.is_symlink() { return Err(io::Error::from_raw_os_error(libc::ELOOP)); }
+        if metadata.dev() != device { return Err(io::Error::from_raw_os_error(libc::EXDEV)); }
+        held = Some(file);
+    }
+    held.ok_or_else(|| invalid("пустой путь"))
+}
 fn open_directory(path: &Path) -> io::Result<File> {
     // Даже путь родителя раскрывается компонентами, без следования ссылкам.
     if !path.is_absolute() { return Err(invalid("нужен абсолютный путь")); }
+    #[cfg(target_os = "android")]
+    if path.as_os_str().as_bytes().split(|b| *b == b'/').any(|p| p == b"." || p == b"..") {
+        return Err(invalid("путь содержит . или .."));
+    }
+    // Android разрешает проход через /data без чтения списка файлов.
+    #[cfg(target_os = "android")]
+    let access = libc::O_PATH;
+    #[cfg(target_os = "linux")]
+    let access = libc::O_RDONLY;
     let mut current = OpenOptions::new().read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open("/")?;
+        .custom_flags(access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open("/")?;
     for part in path.components() {
         match part {
             std::path::Component::RootDir => {},
@@ -62,7 +112,7 @@ fn open_directory(path: &Path) -> io::Result<File> {
                 // По пути К миру допускается смена filesystem; ВНУТРИ него — нет.
                 // SAFETY: current и name живы; новый descriptor проверяется ниже.
                 let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+                    access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
                 if fd < 0 { return Err(io::Error::last_os_error()); }
                 // SAFETY: новый fd принадлежит этому File.
                 current = unsafe { File::from_raw_fd(fd) };
@@ -70,6 +120,8 @@ fn open_directory(path: &Path) -> io::Result<File> {
             _ => return Err(invalid("путь содержит . или ..")),
         }
     }
+    #[cfg(target_os = "android")]
+    let current = directory(&current, b".")?;
     Ok(current)
 }
 fn checked_node(parent: &File, path: &[u8], file_only: bool) -> io::Result<File> {
@@ -134,6 +186,11 @@ impl Budget {
         Ok(())
     }
 }
+#[cfg(target_os = "android")]
+fn app_cache_group(uid: u32, gid: u32) -> bool {
+    // Android: appId 10000..19999 → cache GID 20000..29999 того же пользователя.
+    (10_000..20_000).contains(&(uid % 100_000)) && uid.checked_add(10_000) == Some(gid)
+}
 fn metadata_supported(file: &File, path: &[u8]) -> io::Result<Metadata> {
     let m = file.metadata()?;
     if !m.is_file() && !m.is_dir() { return Err(name_error(path, "ссылка или необычный файл не поддерживается")); }
@@ -141,11 +198,32 @@ fn metadata_supported(file: &File, path: &[u8]) -> io::Result<Metadata> {
     // ACL/xattrs/setid/чужое владение не копируются молча: этот узкий primitive
     // сохраняет bytes, mode0777, atime/mtime и совпадающие uid/gid.
     // SAFETY: geteuid/getegid не принимают указателей.
-    if m.mode() & 0o7000 != 0 || m.uid() != unsafe { libc::geteuid() } || m.gid() != unsafe { libc::getegid() } {
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    #[cfg(target_os = "linux")]
+    let ordinary = m.gid() == gid && m.mode() & 0o7000 == 0;
+    #[cfg(target_os = "android")]
+    let ordinary = {
+        let cache = app_cache_group(uid, m.gid());
+        // В cache каталог может наследовать setgid; для файлов он всегда запрещён.
+        (m.gid() == gid || cache) && (m.mode() & 0o7000 == 0
+            || (cache && m.is_dir() && m.mode() & 0o7000 == 0o2000))
+    };
+    if m.uid() != uid || !ordinary {
         return Err(name_error(path, "особые permissions или другое владение пока не поддержаны"));
     }
+    #[cfg(target_os = "linux")]
     // SAFETY: запрос только размера списка xattrs, буфер отсутствует, size=0.
     let count = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
+    #[cfg(target_os = "android")]
+    let count = {
+        // Метку назначает SELinux. Не читаем её значение и не переносим вручную.
+        // Любой дополнительный атрибут либо не поместится, либо не совпадёт.
+        const LABEL: &[u8] = b"security.selinux\0";
+        let mut names = [0u8; LABEL.len()];
+        // SAFETY: буфер доступен для записи на всю переданную длину.
+        let n = unsafe { libc::flistxattr(file.as_raw_fd(), names.as_mut_ptr().cast(), names.len()) };
+        if n == LABEL.len() as isize && names.as_slice() == LABEL { 0 } else { n }
+    };
     if count < 0 { return Err(io::Error::last_os_error()); }
     if count != 0 { return Err(name_error(path, "xattrs/ACL пока не поддержаны")); }
     Ok(m)
@@ -174,7 +252,10 @@ fn names(parent: &File, budget: &mut Budget) -> io::Result<Vec<Vec<u8>>> {
     let mut result = Vec::new();
     loop {
         // SAFETY: errno принадлежит текущему потоку; DIR действителен.
+        #[cfg(target_os = "linux")]
         unsafe { *libc::__errno_location() = 0; }
+        #[cfg(target_os = "android")]
+        unsafe { *libc::__errno() = 0; }
         let item = unsafe { libc::readdir(dir.0) };
         if item.is_null() {
             let error = io::Error::last_os_error();
@@ -407,15 +488,34 @@ fn destination_parent(root: &File, path: &[u8]) -> io::Result<(File, Vec<u8>)> {
         Ok((directory(root, &path[..at])?, path[at+1..].to_vec()))
     } else { Ok((directory(root, b".")?, path.to_vec())) }
 }
+fn snapshot_time(seconds: i64, nanos: i64) -> io::Result<libc::timespec> {
+    if !(0..1_000_000_000).contains(&nanos) { return Err(invalid("неверные наносекунды")); }
+    #[cfg(all(target_os = "android", target_pointer_width = "32"))]
+    let seconds = i32::try_from(seconds).map_err(|_| invalid("время вне диапазона Android time_t"))?;
+    Ok(libc::timespec { tv_sec: seconds, tv_nsec: nanos as _ })
+}
 fn restore_metadata(file: &File, entry: &Entry) -> io::Result<()> {
     let metadata = file.metadata()?;
     if metadata.uid() != entry.stamp.uid || metadata.gid() != entry.stamp.gid {
         return Err(invalid("назначение имеет другое владение; без chown не обещаем сохранить его"));
     }
-    // SAFETY: fd жив, mode содержит только обычные permission bits.
-    if unsafe { libc::fchmod(file.as_raw_fd(), entry.stamp.mode & 0o777) } != 0 { return Err(io::Error::last_os_error()); }
-    let times = [libc::timespec { tv_sec:entry.atime, tv_nsec:entry.atime_ns },
-        libc::timespec { tv_sec:entry.stamp.mtime, tv_nsec:entry.stamp.mtime_ns }];
+    let times = [snapshot_time(entry.atime, entry.atime_ns)?,
+        snapshot_time(entry.stamp.mtime, entry.stamp.mtime_ns)?];
+    let mode = entry.stamp.mode & 0o777;
+    #[cfg(target_os = "android")]
+    let mode = {
+        // Только уже унаследованный setgid каталога cache, без chown и повышения прав.
+        let inherited = metadata.mode() & 0o2000;
+        if inherited != entry.stamp.mode & 0o2000 || (inherited != 0 &&
+            (!metadata.is_dir() || !app_cache_group(metadata.uid(), metadata.gid()))) {
+            return Err(invalid("назначение не сохраняет группу каталога cache"));
+        }
+        mode | inherited
+    };
+    // SAFETY: fd жив, проверенные биты помещаются и в 16-битный mode_t.
+    if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 { return Err(io::Error::last_os_error()); }
+    #[cfg(target_os = "android")]
+    if file.metadata()?.mode() & 0o7777 != mode { return Err(invalid("не удалось сохранить права файла")); }
     // SAFETY: передан массив из двух timespec, file жив.
     if unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) } != 0 { return Err(io::Error::last_os_error()); }
     file.sync_all()
@@ -443,9 +543,11 @@ fn available_space(parent: &File, files: &Inventory) -> io::Result<()> {
     // SAFETY: fd жив, syscall заполняет valid statvfs при успехе.
     if unsafe { libc::fstatvfs(parent.as_raw_fd(), v.as_mut_ptr()) } != 0 { return Err(io::Error::last_os_error()); }
     let v = unsafe { v.assume_init() };
-    let available = u128::from(v.f_bavail) * u128::from(v.f_frsize);
+    let block = u128::from(v.f_frsize);
+    if block == 0 || v.f_bavail > v.f_blocks { return Err(invalid("неверная статистика свободного места")); }
+    let available = u128::from(v.f_bavail) * block;
     // Logical bytes, округление каждого файла/каталога до блока + JSON reserve.
-    let needed=space_required(u128::from(files.bytes),files.entries.len() as u128,u128::from(v.f_frsize))?;
+    let needed=space_required(u128::from(files.bytes),files.entries.len() as u128,block)?;
     if available < needed { return Err(io::Error::new(io::ErrorKind::StorageFull, "недостаточно свободного места для полной копии с резервом")); }
     Ok(())
 }
@@ -637,7 +739,7 @@ fn create_with_completion(
             files:files.files,total_bytes:files.bytes,metadata_policy:POLICY.into() };
         let mut marker_file=new_file(&partial,b"snapshot.json.tmp")?;
         marker_file.write_all(&serde_json::to_vec(&marker).map_err(io::Error::other)?)?;marker_file.sync_all()?;
-        rename_no_replace(&partial,b"snapshot.json.tmp",&partial,b"snapshot.json")?;
+        rename_no_replace(&partial,b"snapshot.json.tmp",&partial,b"snapshot.json",&marker_file,&mut false)?;
         partial.sync_all()?;hook(Point::MarkerSynced)?;
         let mut verified=verify_open(&partial,&id,base.join(&id),files.memory)?;
         hook(Point::BeforeRename)?;
@@ -646,8 +748,8 @@ fn create_with_completion(
         if !same_inode(&directory(&source.parent,b"backups")?.metadata()?,&backups.metadata()?)
             || !same_inode(&directory(&backups,&source.name)?.metadata()?,&collection.metadata()?) { return Err(changed()); }
         check_directory_name(&collection,partial_name.as_bytes(),&partial)?;
-        rename_no_replace(&collection,partial_name.as_bytes(),&collection,id.as_bytes())?;
-        published=true;retained=Some(base.join(&id));
+        rename_no_replace(&collection,partial_name.as_bytes(),&collection,id.as_bytes(),&partial,&mut published)?;
+        retained=Some(base.join(&id));
         hook(Point::Published)?;
         check_directory_path(&base.join(&id),&partial)?;
         collection.sync_all()?;backups.sync_all()?;source.parent.sync_all()?;
@@ -660,13 +762,39 @@ fn create_with_completion(
     })();
     attempt.map_err(|cause| BackupError { retained, publication_uncertain:manifest_uncertain || (published && !parent_synced), cause })
 }
-fn rename_no_replace(from:&File, old:&[u8], to:&File, new:&[u8]) -> io::Result<()> {
+fn rename_no_replace(from:&File, old:&[u8], to:&File, new:&[u8], _held:&File, visible:&mut bool) -> io::Result<()> {
     let old=component(old)?;let new=component(new)?;
     // SAFETY: dirs/имена живы; RENAME_NOREPLACE никогда не заменяет существующий backup.
-    if unsafe { libc::syscall(libc::SYS_renameat2,from.as_raw_fd(),old.as_ptr(),to.as_raw_fd(),new.as_ptr(),1u32) } != 0 {
-        return Err(io::Error::last_os_error());
+    if unsafe { libc::syscall(libc::SYS_renameat2,from.as_raw_fd(),old.as_ptr(),to.as_raw_fd(),new.as_ptr(),1u32) } == 0 {
+        *visible = true;
+        return Ok(());
     }
-    Ok(())
+    let error = io::Error::last_os_error();
+    #[cfg(target_os = "android")]
+    if error.raw_os_error() == Some(libc::ENOSYS) {
+        // Старые ядра Android: только в приватной папке приложения под блокировками.
+        // Резервируем имя исключительно для себя. При сбое пустой резерв остаётся,
+        // проверка снимка/receipt его отвергнет. Чужие имена не удаляем.
+        let source = _held.metadata()?;
+        let is_dir = source.is_dir();
+        if !is_dir && !source.is_file() { return Err(changed()); }
+        let open = if is_dir { directory } else { regular };
+        let reserved = if is_dir { mkdir(to, new.to_bytes())? } else { new_file(to, new.to_bytes())? };
+        *visible = true;
+        let slot = reserved.metadata()?;
+        if !same_inode(&open(from, old.to_bytes())?.metadata()?, &source) { return Err(changed()); }
+        let current = open(to, new.to_bytes())?.metadata()?;
+        if !same_inode(&current, &slot) || (!is_dir && (current.len() != 0 || current.nlink() != 1)) {
+            return Err(changed());
+        }
+        // SAFETY: fd и имена живы; заменяем только проверенный пустой резерв.
+        // renameat также откажет, если каталог уже не пуст.
+        if unsafe { libc::renameat(from.as_raw_fd(),old.as_ptr(),to.as_raw_fd(),new.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(());
+    }
+    Err(error)
 }
 pub(super) fn verify(path:&Path) -> Result<VerifiedBackup,BackupError> {
     verify_with(path,&mut |_|Ok(()))
@@ -728,7 +856,7 @@ fn publish_storage_manifest(source: &LockedWorld<'_>, expected: &super::super::p
     let mut temporary = new_file(&source.parent, temp_name.as_bytes())?;
     temporary.write_all(&bytes)?;
     // SAFETY: действующий наш fd; сохраняем обычные права исходного файла.
-    if unsafe { libc::fchmod(temporary.as_raw_fd(), stamp.mode & 0o777) } != 0 { return Err(io::Error::last_os_error()); }
+    if unsafe { libc::fchmod(temporary.as_raw_fd(), (stamp.mode & 0o777) as _) } != 0 { return Err(io::Error::last_os_error()); }
     temporary.sync_all()?;
     let mut readback = Vec::new();
     regular(&source.parent, temp_name.as_bytes())?.take((profile::MAX_MANIFEST_BYTES + 1) as u64).read_to_end(&mut readback)?;
@@ -791,8 +919,7 @@ fn publish_storage_receipt(source: &LockedWorld<'_>, backup: &VerifiedBackup, un
     require_unidentified_without_receipt(source)?;
     if !same_inode(&regular(&source.parent, temp_name.as_bytes())?.metadata()?, &temporary.metadata()?) { return Err(changed()); }
     // Никогда не заменяем даже подставленный за время копии receipt.
-    rename_no_replace(&source.parent, temp_name.as_bytes(), &source.root, storage_receipt::NAME.as_bytes())?;
-    *uncertain = true;
+    rename_no_replace(&source.parent, temp_name.as_bytes(), &source.root, storage_receipt::NAME.as_bytes(), &temporary, uncertain)?;
     source.root.sync_all()?; source.parent.sync_all()?;
     source.check_anchor()?;
     require_absent(&source.root, super::super::profile::MANIFEST_NAME.as_bytes())?;
@@ -806,6 +933,7 @@ fn publish_storage_receipt(source: &LockedWorld<'_>, backup: &VerifiedBackup, un
 }
 
 // Все session.lock живут до конца activate, включая переименования мира.
+#[cfg(target_os = "linux")]
 pub(super) fn create_profile_upgrade(guard: &StartupGuard) -> Result<VerifiedBackup, BackupError> {
     create_with_completion(guard, Options::default(), &mut |_| Ok(()), None, false,
         &mut |source, backup, uncertain| {
@@ -815,6 +943,7 @@ pub(super) fn create_profile_upgrade(guard: &StartupGuard) -> Result<VerifiedBac
 }
 
 // Тот же защищённый снимок; различается только проверяемая конверсия playerdata.
+#[cfg(target_os = "linux")]
 pub(super) fn create_main_profile_upgrade(guard: &StartupGuard) -> Result<VerifiedBackup, BackupError> {
     create_with_completion(guard, Options::default(), &mut |_| Ok(()), None, false,
         &mut |source, backup, uncertain| {
@@ -852,7 +981,7 @@ pub(super) fn upgrade_unidentified_storage_receipt(guard: &StartupGuard,
             let mut temporary = new_file(&source.parent, temp_name.as_bytes())?;
             temporary.write_all(&bytes)?;
             // SAFETY: действующий наш fd; сохраняем права проверенного receipt.
-            if unsafe { libc::fchmod(temporary.as_raw_fd(), stamp.mode & 0o777) } != 0 { return Err(io::Error::last_os_error()); }
+            if unsafe { libc::fchmod(temporary.as_raw_fd(), (stamp.mode & 0o777) as _) } != 0 { return Err(io::Error::last_os_error()); }
             temporary.sync_all()?;
             let mut readback = Vec::new();
             regular(&source.parent, temp_name.as_bytes())?.take(16 * 1024 + 1).read_to_end(&mut readback)?;

@@ -16,20 +16,20 @@ pub(super) mod storage_receipt;
 pub(crate) struct StartupGuard {
     pub(crate) directories: crate::layout::Directories,
     lock: Option<File>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     world: PathBuf,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     identity: Option<(u64, u64)>,
     pub(crate) check: StartupCheck,
 }
 
 impl StartupGuard {
     pub(crate) fn has_exclusive_lock(&self) -> bool { self.lock.is_some() }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn world_path(&self) -> &Path { &self.world }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn world_identity(&self) -> Option<(u64, u64)> { self.identity }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn snapshot_lock(&self) -> Option<&File> { self.lock.as_ref() }
 }
 
@@ -232,14 +232,15 @@ pub(crate) fn prepare_with_directories(requested: &Path, version: mcsa_protocol:
             manifest
         }
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let identity = {
         use std::os::unix::fs::MetadataExt;
         let metadata = fs::metadata(&world)?;
         Some((metadata.dev(), metadata.ino()))
     };
-    let mut guard = StartupGuard { lock, directories: manifest.directories, #[cfg(target_os = "linux")] world: world.clone(),
-        #[cfg(target_os = "linux")] identity,
+    let mut guard = StartupGuard { lock, directories: manifest.directories,
+        #[cfg(any(target_os = "linux", target_os = "android"))] world: world.clone(),
+        #[cfg(any(target_os = "linux", target_os = "android"))] identity,
         check: if pending {
             StartupCheck::StorageUpgradePending { snapshot_id: manifest.snapshot_id.clone() }
         } else { StartupCheck::ManifestMatches { snapshot_id: manifest.snapshot_id.clone() } } };
@@ -284,7 +285,7 @@ fn prepare_with_upgrade(requested: &Path,
     let check = if pending {
         StartupCheck::StorageUpgradePending { snapshot_id: manifest.as_ref().expect("известный исходный профиль").snapshot_id.clone() }
     } else { profile::check_current_world(&world).map_err(profile_error)? };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let identity = {
         use std::os::unix::fs::MetadataExt;
         match fs::symlink_metadata(&world) {
@@ -294,7 +295,10 @@ fn prepare_with_upgrade(requested: &Path,
             Err(error) => return Err(error),
         }
     };
-    let mut guard = StartupGuard { lock, directories: Default::default(), #[cfg(target_os = "linux")] world: world.clone(), #[cfg(target_os = "linux")] identity, check };
+    let mut guard = StartupGuard { lock, directories: Default::default(),
+        #[cfg(any(target_os = "linux", target_os = "android"))] world: world.clone(),
+        #[cfg(any(target_os = "linux", target_os = "android"))] identity,
+        check };
     if pending {
         upgrade(&guard, manifest.as_ref().expect("известный исходный профиль"))?;
         guard.check = profile::check_current_world(&world).map_err(profile_error)?;

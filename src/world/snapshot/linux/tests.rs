@@ -452,3 +452,9 @@ fn nested_player_snapshot_rechecks_independent_directory_cursors_and_cloned_fds(
     }
     assert_eq!(unchanged_bytes(&fixture.world()),original);
 }
+#[test]
+fn snapshot_timestamps_reject_invalid_nanoseconds() {
+    assert!(super::snapshot_time(1, -1).is_err());
+    assert!(super::snapshot_time(1, 1_000_000_000).is_err());
+    assert_eq!(super::snapshot_time(1, 999_999_999).unwrap().tv_nsec, 999_999_999);
+}

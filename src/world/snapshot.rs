@@ -47,48 +47,48 @@ impl VerifiedBackup {
     pub(crate) fn entries_sha256(&self) -> &str { &self.entries_sha256 }
 }
 
-/// Пока только Linux: openat2 запрещает также bind-mount переходы. Нет fallback
-/// к path-based open или копии без исключительных замков.
+/// Linux использует openat2; Android в приватной папке приложения проходит
+/// по одному компоненту пути. В обоих случаях замки удерживаются до публикации.
 pub(crate) fn create_verified_backup(guard: &StartupGuard) -> Result<VerifiedBackup, BackupError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     { linux::create(guard) }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     { let _ = guard; Err(unsupported()) }
 }
 
 /// Повторная полная проверка final backup после перезапуска. Partial никогда
 /// не принимается. Восстановление файлов/смена текущего мира здесь отсутствуют.
 pub(crate) fn verify_backup(path: &Path) -> Result<VerifiedBackup, BackupError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     { linux::verify(path) }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     { let _ = path; Err(unsupported()) }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn unsupported() -> BackupError {
     BackupError { retained: None, publication_uncertain: false,
-        cause: io::Error::new(io::ErrorKind::Unsupported, "безопасный снимок пока поддержан только на Linux с openat2") }
+        cause: io::Error::new(io::ErrorKind::Unsupported, "безопасный снимок поддержан на Linux с openat2 и Android") }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 
 /// Только известный переход storage10/11→12. Манифест меняется после полной
 /// проверки копии, пока session.lock всех измерений ещё удерживаются.
 pub(crate) fn create_storage_upgrade(guard: &StartupGuard, expected: &super::profile::Manifest) -> Result<VerifiedBackup, BackupError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     { linux::create_storage_upgrade(guard, expected) }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     { let _ = (guard, expected); Err(unsupported()) }
 }
 
 /// Не определяет игровой профиль: копия неизвестного мира и отдельный receipt
 /// новых раскладок публикуются при непрерывном удержании session.lock.
 pub(crate) fn create_unidentified_storage_receipt(guard: &StartupGuard) -> Result<VerifiedBackup, BackupError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     { linux::create_unidentified_storage_receipt(guard) }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     { let _ = guard; Err(unsupported()) }
 }
 
@@ -96,9 +96,9 @@ pub(crate) fn create_unidentified_storage_receipt(guard: &StartupGuard) -> Resul
 pub(crate) fn upgrade_unidentified_storage_receipt(guard: &StartupGuard,
     expected: &super::startup::storage_receipt::Receipt,
 ) -> Result<VerifiedBackup, BackupError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     { linux::upgrade_unidentified_storage_receipt(guard, expected) }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     { let _ = (guard, expected); Err(unsupported()) }
 }
 
