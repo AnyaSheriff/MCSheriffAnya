@@ -9,7 +9,7 @@ on:
         required: false
         default: 'full'
         type: choice
-        options: ['full', 'files', 'previous']
+        options: ['full', 'files', 'previous', 'signed']
       core_update_pin:
         description: 'Verified candidate native pin for OTA checks; bundled APK pin stays unchanged'
         required: false
@@ -24,11 +24,11 @@ permissions:
   contents: read
 jobs:
   build:
-    if: inputs.test_mode != 'files' && inputs.test_mode != 'previous'
+    if: inputs.test_mode == 'full' || github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      TEST_MANIFEST_URL: ${{ inputs.test_manifest_url || 'https://raw.githubusercontent.com/AnyaSheriff/MCSheriffAnya/android-updates/candidate-r14.json' }}
+      TEST_MANIFEST_URL: ${{ inputs.test_manifest_url || 'https://raw.githubusercontent.com/AnyaSheriff/MCSheriffAnya/android-updates/candidate-r16.json' }}
       CORE_UPDATE_PIN: ${{ inputs.core_update_pin || 'android/runtime-pin.json' }}
     steps:
       - uses: actions/checkout@v4
@@ -96,7 +96,7 @@ jobs:
     timeout-minutes: 30
     env:
       TEST_API: ${{ matrix.api }}
-      TEST_MANIFEST_URL: ${{ inputs.test_manifest_url || 'https://raw.githubusercontent.com/AnyaSheriff/MCSheriffAnya/android-updates/candidate-r14.json' }}
+      TEST_MANIFEST_URL: ${{ inputs.test_manifest_url || 'https://raw.githubusercontent.com/AnyaSheriff/MCSheriffAnya/android-updates/candidate-r16.json' }}
       CORE_UPDATE_PIN: ${{ inputs.core_update_pin || 'android/runtime-pin.json' }}
     steps:
       - uses: actions/checkout@v4
@@ -125,7 +125,7 @@ jobs:
           path: apk-device-evidence/
           retention-days: 7
   files-device:
-    if: inputs.test_mode == 'files' || inputs.test_mode == 'previous'
+    if: inputs.test_mode == 'files' || inputs.test_mode == 'previous' || inputs.test_mode == 'signed'
     env:
       TEST_API: ${{ matrix.api }}
     strategy:
@@ -144,6 +144,7 @@ jobs:
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
       - name: Fetch verified native runtime
+        if: inputs.test_mode != 'signed'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/android/fetch-runtime.py
@@ -154,7 +155,14 @@ jobs:
           ./gradlew --no-daemon -PapkAbi=x86_64 :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest :app:lintDebug
       - name: Build previous Android app with r12
         if: inputs.test_mode == 'previous'
-        run: bash tools/android/test-r13-upgrade.sh build
+        run: bash tools/android/test-previous-upgrade.sh build
+      - name: Fetch signed installer pair
+        if: inputs.test_mode == 'signed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download android-0.2.5-preview -p mcsa-android-x64.apk -O old.apk
+          gh release download android-0.2.6-preview -p mcsa-android-x64.apk -O new.apk
       - name: Allow emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -167,7 +175,7 @@ jobs:
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: ${{ inputs.test_mode == 'previous' && 'bash tools/android/test-r13-upgrade.sh device' || 'bash tools/android/run-file-manager-checks.sh' }}
+          script: ${{ inputs.test_mode == 'previous' && 'bash tools/android/test-previous-upgrade.sh device' || inputs.test_mode == 'signed' && 'bash tools/android/test-signed-upgrade.sh old.apk new.apk' || 'bash tools/android/run-file-manager-checks.sh' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

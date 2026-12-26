@@ -266,7 +266,9 @@ final class ServerFileStore {
             FileDescriptor input=Os.open(temp,O_RDONLY|O_NOFOLLOW|O_NONBLOCK,0);
             try {
                 if(!matches(Os.fstat(input),staged.st_dev,staged.st_ino)) throw changed();
-                FileDescriptor output=Os.open(path,O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW,0);
+                // Пока журнал не записан, остаётся только доступный пустой файл.
+                // Снимать права и писать данные можно лишь после синхронизации журнала.
+                FileDescriptor output=Os.open(path,O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW,0600);
                 StructStat target=null;
                 boolean committed=false;
                 try {
@@ -276,6 +278,7 @@ final class ServerFileStore {
                         data.flush();file.getFD().sync();
                     }
                     Os.rename(draft.getPath(),journal.getPath());syncParent(baseDir.getFileDescriptor());
+                    Os.fchmod(output,0);Os.fsync(output);syncParent(parent);
                     byte[] buffer=new byte[65536];int n;long total=0;
                     while((n=Os.read(input,buffer,0,buffer.length))>0) {
                         for(int offset=0;offset<n;) {

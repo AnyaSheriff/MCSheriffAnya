@@ -416,7 +416,7 @@ public final class MainActivity extends AppCompatActivity {
                 .setNegativeButton("Отмена",null).setPositiveButton("Обновить",(d,w)->coreAction(CoreUpdateService.INSTALL)).show();
         });tint(coreApply,GREEN,ON_GREEN);available.addView(coreApply);
         coreRollback=button("Вернуть предыдущее ядро",R.id.core_rollback,()->new MaterialAlertDialogBuilder(this).setTitle("Вернуть предыдущее ядро?")
-            .setMessage("Сохраним копию текущего мира и выберем прежнюю версию ядра. Затем можно снова запустить сервер.").setNegativeButton("Отмена",null)
+            .setMessage("Сохраним текущий мир и вернём прежнее ядро. Мир останется в новом формате. Если возвращаешься на r12 или старше, перед запуском восстанови ZIP, созданный до обновления. Изменения после этой копии в неё не войдут.").setNegativeButton("Отмена",null)
             .setPositiveButton("Вернуть",(d,w)->coreAction(CoreUpdateService.ROLLBACK)).show());page.addView(coreRollback);
         page.addView(text(getString(R.string.core_app_version_format,BuildConfig.VERSION_NAME),12,MUTED));
         if(BuildConfig.CORE_HOST_API!=1) page.addView(text("В этой сборке загрузчик ещё не включён.",14,MUTED));

@@ -43,9 +43,9 @@ assert all(proof[k] for k in ['no_apk_reinstall','world_retained','settings_reta
 assert proof['dynamic_settings_visible'] and proof['dynamic_settings_read_only_visit'] and proof['schema_extra_fields']==4
 assert proof['rollback_dynamic_settings_absent'] and proof['rollback_schema_fields']==28
 pin=json.loads(Path('android/runtime-pin.json').read_text());update_pin=json.loads(Path(os.environ.get('CORE_UPDATE_PIN','android/runtime-pin.json')).read_text());revision=max(map(int,update_pin['updates']))
-assert pin['core_revision']==13 and revision==14 and update_pin['updates']['14']==pin['updates']['14']
+assert pin['core_revision']==15 and revision==16 and update_pin['updates']['16']==pin['updates']['16']
 assert proof['manifest_https']==os.environ['TEST_MANIFEST_URL']
-assert proof['module_bytes']==pin['updates']['14']['runtimes']['x86_64']['bytes']
+assert proof['module_bytes']==pin['updates']['16']['runtimes']['x86_64']['bytes']
 assert proof['bundled_build']==pin['runtimes']['x86_64']['build_id'] and proof['updated_build']==update_pin['updates'][str(revision)]['build_id']
 assert proof['updated_status']['version']['protocol']==777 and proof['updated_status']['players']['max']==7
 assert proof['updated_sha256']==update_pin['updates'][str(revision)]['runtimes']['x86_64']['sha256']
