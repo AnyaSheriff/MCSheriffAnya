@@ -1,23 +1,23 @@
 {
   "format": 1,
   "package": "ru.sheriffanya.mcsa",
-  "version_code": 7,
-  "version_name": "0.2.5-preview",
+  "version_code": 8,
+  "version_name": "0.2.6-preview",
   "apks": {
     "arm64-v8a": {
-      "bytes": 22661627,
-      "sha256": "47955e2099e83d528a0c1e1effb9097bee405546e2f70986fe409e1c075f9f02",
-      "url": "https://github.com/AnyaSheriff/MCSheriffAnya/releases/download/android-0.2.5-preview/mcsa-android-arm64.apk"
+      "bytes": 23554631,
+      "sha256": "347e6b0b9b28d2552781f867439aa213074b7140fb945ac88a5338d8244ccc93",
+      "url": "https://github.com/AnyaSheriff/MCSheriffAnya/releases/download/android-0.2.6-preview/mcsa-android-arm64.apk"
     },
     "armeabi-v7a": {
-      "bytes": 15858175,
-      "sha256": "2f2e9249d0d1e302a2f87887e8319d1d0c5ef6ac75902b226e9a5164bb21b686",
-      "url": "https://github.com/AnyaSheriff/MCSheriffAnya/releases/download/android-0.2.5-preview/mcsa-android-armv7.apk"
+      "bytes": 16095821,
+      "sha256": "2e95af8838aecbc9542d30afbaacbb8ba4cb8d988c5d01312443f1e1de891374",
+      "url": "https://github.com/AnyaSheriff/MCSheriffAnya/releases/download/android-0.2.6-preview/mcsa-android-armv7.apk"
     },
     "x86_64": {
-      "bytes": 18377205,
-      "sha256": "e703ddb7fef3fc342b99b7f7de02ba85964c527c62322fe62b82ea5008885716",
-      "url": "https://github.com/AnyaSheriff/MCSheriffAnya/releases/download/android-0.2.5-preview/mcsa-android-x64.apk"
+      "bytes": 18463294,
+      "sha256": "db555c4e26d03da1255fdab62bacb3b49a6e9a27fd8023c38d309a15b4166d87",
+      "url": "https://github.com/AnyaSheriff/MCSheriffAnya/releases/download/android-0.2.6-preview/mcsa-android-x64.apk"
     }
   }
 }
