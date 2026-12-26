@@ -188,7 +188,6 @@ final class ExplorerAdapter extends RecyclerView.Adapter<ExplorerAdapter.Holder>
             super(context);
             setGravity(Gravity.CENTER_HORIZONTAL);
             setMaxLines(2);
-            setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
         }
 
         void bind(String text) {
