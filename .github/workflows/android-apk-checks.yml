@@ -51,7 +51,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: e912077e4da4457082cf4a5420c2b5e43ca19717
       - uses: actions/download-artifact@v4
         with:
           name: signed-install
