@@ -157,7 +157,7 @@ public final class MainActivity extends AppCompatActivity {
         button.setPadding(dp(8),dp(8),dp(8),dp(8));return button;
     }
     private void pair(LinearLayout parent,Button first,Button second) {
-        if(getResources().getConfiguration().screenWidthDp<350||getResources().getConfiguration().fontScale>1.15f) {
+        if(getResources().getConfiguration().screenWidthDp<320||getResources().getConfiguration().fontScale>1.15f) {
             parent.addView(first);parent.addView(second);return;
         }
         LinearLayout row=new LinearLayout(this);parent.addView(row);
