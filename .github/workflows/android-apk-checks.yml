@@ -9,7 +9,7 @@ on:
         required: false
         default: 'full'
         type: choice
-        options: ['full', 'files']
+        options: ['full', 'files', 'stage-cores']
       core_update_pin:
         description: 'Verified candidate native pin for OTA checks; bundled APK pin stays unchanged'
         required: false
@@ -23,8 +23,41 @@ on:
 permissions:
   contents: read
 jobs:
+  stage-cores:
+    if: inputs.test_mode == 'stage-cores' && github.ref == 'refs/heads/feature/android-files-20261224'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stage immutable verified r13 and r14 binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/android/fetch-runtime.py
+          python3 - <<'PY'
+          import json,hashlib,subprocess as sp,pathlib
+          p=pathlib.Path
+          pin=json.loads(p('android/runtime-pin.json').read_text())
+          assert pin['head']=='2fc6607f3778c94d3807f747dd0d42467cd6cbc2' and pin['run_id']=='51541959119'
+          tag='v0.2.12-alpha'
+          assert sp.check_output(['gh','api','repos/AnyaSheriff/MCSheriffAnya/commits/'+tag,'--jq','.sha'],text=True).strip()==pin['head']
+          sp.run(['gh','run','download',pin['run_id'],'-n',pin['artifact_name'],'-D','native-stage'],check=True)
+          for abi,short in [('arm64-v8a','arm64'),('armeabi-v7a','armv7'),('x86_64','x64')]:
+              for revision in (13,14):
+                  root=p('native-stage') if revision==13 else p('native-stage/updates/14')
+                  data=(root/abi/'libmcsa_core.so').read_bytes()
+                  info=pin['runtimes'][abi]['core'] if revision==13 else pin['updates']['14']['runtimes'][abi]
+                  assert len(data)==info['bytes'] and hashlib.sha256(data).hexdigest()==info['sha256']
+                  name=f'core{revision}-{short}.so'
+                  p(name).write_bytes(data)
+                  sp.run(['gh','release','upload',tag,name],check=True)
+          PY
   build:
-    if: inputs.test_mode != 'files'
+    if: inputs.test_mode != 'files' && inputs.test_mode != 'stage-cores'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
