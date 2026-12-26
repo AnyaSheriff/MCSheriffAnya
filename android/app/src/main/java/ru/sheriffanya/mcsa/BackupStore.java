@@ -28,6 +28,7 @@ final class BackupStore {
     void recover() throws IOException { stopped();recoverRoot();cleanupRecovery(); }
     void recoverForLaunch() throws IOException { stopped();recoverRoot(); }
     private void recoverRoot() throws IOException {
+        ServerFileStore.recoverImport(home);
         if(transaction.exists()&&previous.exists()&&root.exists()) {
             // Завершение импорта ещё не отмечено: сохраняем новую папку отдельно и возвращаем прежнюю.
             File abandoned=new File(home,"server.abandoned-"+UUID.randomUUID());

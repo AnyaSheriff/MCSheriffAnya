@@ -1,5 +1,6 @@
 package ru.sheriffanya.mcsa;
 
+import android.graphics.Bitmap;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -27,6 +28,22 @@ import static org.junit.Assume.assumeTrue;
 public class ServerFileUiTest {
     private static final long TIMEOUT=15000;
     private final UiDevice device=UiDevice.getInstance(InstrumentationRegistry.getInstrumentation());
+
+    // Только новый эмулятор CI, до запуска ядра и только с тестовыми данными.
+    private void shot(String name) throws Exception {
+        if(android.os.Build.VERSION.SDK_INT!=36 || !"true".equals(
+                InstrumentationRegistry.getArguments().getString("mcsaUiShots"))) return;
+        android.app.Instrumentation runner=InstrumentationRegistry.getInstrumentation();
+        android.content.Context app=runner.getTargetContext();
+        runner.waitForIdleSync();
+        device.waitForIdle();
+        assertEquals(app.getPackageName(),device.getCurrentPackageName());
+        Bitmap image=runner.getUiAutomation().takeScreenshot();
+        assertNotNull(image);
+        try(FileOutputStream stream=new FileOutputStream(new File(app.getCacheDir(),"mcsa-"+name+".png"))) {
+            assertTrue(image.compress(Bitmap.CompressFormat.PNG,100,stream));
+        } finally { image.recycle(); }
+    }
 
     // У MainActivity фиксированные пути: тест разрешён только в новом пустом приложении.
     private static final class Fixture implements AutoCloseable {
@@ -127,7 +144,10 @@ public class ServerFileUiTest {
                 ActivityScenario<MainActivity> activity=ActivityScenario.launch(MainActivity.class)) {
             File folder=new File(server.root,"notes"),file=new File(folder,"test.txt");
             String path="/notes/test.txt",content="Проверка 26.3";
+            shot("home");
             activity.onActivity(a->assertTrue(a.findViewById(R.id.tab_settings).performClick()));
+            page(activity,"Файлы сервера  ›",false);
+            shot("settings");
             page(activity,"Файлы сервера  ›",true);
             page(activity,"Папка пуста.",false);
             page(activity,"Создать папку",true);
@@ -145,12 +165,14 @@ public class ServerFileUiTest {
             // Старый список ещё может быть виден до завершения записи.
             page(activity,"Открыть текст",false,beforeSave);
             assertEquals(content,ServerSettings.read(file));
+            shot("files");
             page(activity,"‹ На уровень выше",true);
             page(activity,"Папка: notes",false);
             page(activity,"Открыть",true);
             page(activity,"Открыть текст",true);
             dialog(By.text(path));
             assertEquals(content,dialog(By.clazz("android.widget.EditText")).getText());
+            shot("editor");
             answer(false);
 
             page(activity,"Удалить",true);
@@ -193,6 +215,7 @@ public class ServerFileUiTest {
             page(activity,"‹ Все разделы",true);
             page(activity,"Резервные копии  ›",true);
             page(activity,copy.getName(),false);
+            shot("backups");
             page(activity,"Удалить копию",true);
             dialog(By.textContains("«"+copy.getName()+"»"));
             dialog(By.res("android","button1"));

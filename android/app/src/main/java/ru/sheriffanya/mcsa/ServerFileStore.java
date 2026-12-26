@@ -104,6 +104,7 @@ final class ServerFileStore {
         try {
             if(lookup(new File(home,"import.transaction").getPath())!=null)
                 throw new IOException("Сначала заверши восстановление сервера.");
+            recoverImport(home);
             String root=new File(home,"server").getPath();
             if(lookup(root)==null) throw new IOException("Папка сервера ещё не создана.");
             ParcelFileDescriptor dir=directory(root);
@@ -207,7 +208,7 @@ final class ServerFileStore {
     void importFile(String path,InputStream in) throws IOException {
         access(path,false,(p,parent)->{
             if(lookup(p)!=null) throw new IOException("Такое имя уже занято.");
-            publish(p,parent,in,null);return null;
+            publish(p,parent,in,null,path);return null;
         });
     }
 
@@ -224,7 +225,7 @@ final class ServerFileStore {
             checkText(text);
             byte[] bytes=text.getBytes(StandardCharsets.UTF_8);
             if(bytes.length>MAX_TEXT_BYTES) throw new IOException("Текст больше 256 КиБ.");
-            publish(p,parent,new ByteArrayInputStream(bytes),snapshot);return null;
+            publish(p,parent,new ByteArrayInputStream(bytes),snapshot,snapshot.path);return null;
         });
     }
 
@@ -233,7 +234,71 @@ final class ServerFileStore {
         catch(ErrnoException e) { throw new IOException("Изменения внесены, но синхронизация папки не удалась. Обнови список.",e); }
     }
 
-    private static void publish(String path,FileDescriptor parent,InputStream in,EditSnapshot original) throws IOException,ErrnoException {
+    // Старые ядра Android 7 не имеют renameat2. Создаём файл строго через O_EXCL.
+    // До окончания записи журнал в приватной папке блокирует запуск сервера.
+    private static final String JOURNAL="file-import.pending";
+    static void recoverImport(File home) throws IOException {
+        File journal=new File(home,JOURNAL);
+        if(!journal.exists()) return;
+        try(DataInputStream data=new DataInputStream(new FileInputStream(journal));
+            ParcelFileDescriptor baseDir=directory(home.getPath())) {
+            String[] parts=components(data.readUTF(),false);
+            long device=data.readLong(),inode=data.readLong();
+            ParcelFileDescriptor dir=directory(new File(home,"server").getPath());
+            try {
+                for(int i=0;i<parts.length-1;i++) {
+                    ParcelFileDescriptor previous=dir;
+                    dir=directory(base(previous)+"/"+parts[i]);previous.close();
+                }
+                String path=base(dir)+"/"+parts[parts.length-1];
+                StructStat target=lookup(path);
+                if(regular(target)&&matches(target,device,inode)&&(target.st_mode&0777)==0) {
+                    Os.unlink(path);syncParent(dir.getFileDescriptor());
+                }
+                Os.unlink(journal.getPath());syncParent(baseDir.getFileDescriptor());
+            } finally { dir.close(); }
+        } catch(ErrnoException e) { throw new IOException("Не удалось завершить прерванный импорт.",e); }
+    }
+
+    private void legacyCopy(String temp,String path,String relative,FileDescriptor parent,StructStat staged) throws IOException,ErrnoException {
+        File journal=new File(home,JOURNAL),draft=new File(home,JOURNAL+".tmp");
+        try(ParcelFileDescriptor baseDir=directory(home.getPath())) {
+            FileDescriptor input=Os.open(temp,O_RDONLY|O_NOFOLLOW|O_NONBLOCK,0);
+            try {
+                if(!matches(Os.fstat(input),staged.st_dev,staged.st_ino)) throw changed();
+                FileDescriptor output=Os.open(path,O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW,0);
+                StructStat target=null;
+                boolean committed=false;
+                try {
+                    target=Os.fstat(output);
+                    try(FileOutputStream file=new FileOutputStream(draft);DataOutputStream data=new DataOutputStream(file)) {
+                        data.writeUTF(relative);data.writeLong(target.st_dev);data.writeLong(target.st_ino);
+                        data.flush();file.getFD().sync();
+                    }
+                    Os.rename(draft.getPath(),journal.getPath());syncParent(baseDir.getFileDescriptor());
+                    byte[] buffer=new byte[65536];int n;long total=0;
+                    while((n=Os.read(input,buffer,0,buffer.length))>0) {
+                        for(int offset=0;offset<n;) {
+                            int written=Os.write(output,buffer,offset,n-offset);
+                            if(written<=0) throw new IOException("Ошибка записи файла.");
+                            offset+=written;
+                        }
+                        total+=n;
+                    }
+                    if(total!=staged.st_size||!matches(lookup(path),target.st_dev,target.st_ino)) throw changed();
+                    Os.fsync(output);Os.fchmod(output,0600);committed=true;
+                    Os.fsync(output);syncParent(parent);
+                    Os.unlink(journal.getPath());syncParent(baseDir.getFileDescriptor());
+                } finally {
+                    try {
+                        if(!committed&&target!=null&&matches(lookup(path),target.st_dev,target.st_ino)) Os.unlink(path);
+                    } finally { Os.close(output); }
+                }
+            } finally { Os.close(input); }
+        }
+    }
+
+    private void publish(String path,FileDescriptor parent,InputStream in,EditSnapshot original,String relative) throws IOException,ErrnoException {
         String temp=path.substring(0,path.lastIndexOf('/')+1)+".mcsa-"+UUID.randomUUID()+".part";
         FileDescriptor fd=Os.open(temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
         StructStat created=null;
@@ -267,7 +332,11 @@ final class ServerFileStore {
                 Os.rename(temp,path);renamed=true;
             } else {
                 int start=path.lastIndexOf('/')+1;
-                NativeFileOps.publish(parent,temp.substring(start),path.substring(start));
+                try { NativeFileOps.publish(parent,temp.substring(start),path.substring(start)); }
+                catch(ErrnoException e) {
+                    if(e.errno!=ENOSYS&&e.errno!=EOPNOTSUPP&&e.errno!=EINVAL) throw e;
+                    legacyCopy(temp,path,relative,parent,staged);return;
+                }
                 renamed=true;
                 StructStat result=lookup(path);
                 if(!regular(result)||!matches(result,created.st_dev,created.st_ino)) throw changed();

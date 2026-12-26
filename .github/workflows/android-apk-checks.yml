@@ -165,5 +165,7 @@ jobs:
         if: always()
         with:
           name: android-files-api${{ matrix.api }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: android-files-evidence/
+          path: |
+            android-files-evidence/
+            ui-shots/*.png
           retention-days: 7

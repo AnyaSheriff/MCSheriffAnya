@@ -39,6 +39,21 @@ public final class ServerFileStoreTest {
         catch(IOException expected) { /* отказ */ }
     }
 
+    @Test public void interruptedImportOnlyRemovesIncompleteOriginal() throws Exception {
+        File target=new File(root,"note");
+        for(boolean complete:new boolean[]{false,true}) {
+            try(FileOutputStream file=new FileOutputStream(target)) { file.write(42); }
+            android.system.StructStat stat=Os.stat(target.getPath());
+            if(!complete) Os.chmod(target.getPath(),0);
+            try(DataOutputStream data=new DataOutputStream(new FileOutputStream(new File(home,"file-import.pending")))) {
+                data.writeUTF("note");data.writeLong(stat.st_dev);data.writeLong(stat.st_ino);
+            }
+            new BackupStore(home).recoverForLaunch();
+            assertEquals(complete,target.exists());
+        }
+        assertEquals("*",store.readText("note"));
+    }
+
     @Test public void browseEditAndDeleteOnlyEmptyDirectories() throws Exception {
         store.createFile("a");
         store.createDirectory("мир");
