@@ -130,7 +130,7 @@ final class ExplorerAdapter extends RecyclerView.Adapter<ExplorerAdapter.Holder>
             int side = dp(grid ? 52 : 40);
             FrameLayout.LayoutParams image = new FrameLayout.LayoutParams(side, side,
                     grid ? Gravity.TOP | Gravity.CENTER_HORIZONTAL : Gravity.START | Gravity.CENTER_VERTICAL);
-            if (grid) image.topMargin = dp(8);
+            if (grid) { image.topMargin = dp(8);image.setMarginEnd(dp(6)); }
             else image.setMarginStart(dp(16));
             root.addView(icon, image);
 
@@ -157,7 +157,7 @@ final class ExplorerAdapter extends RecyclerView.Adapter<ExplorerAdapter.Holder>
             actions.setBackgroundResource(buttonRipple);
             actions.setImageResource(R.drawable.explorer_more);
             actions.setColorFilter(muted);
-            actions.setPadding(dp(12), dp(12), dp(12), dp(12));
+            actions.setPaddingRelative(dp(grid ? 20 : 12), dp(12), dp(grid ? 4 : 12), dp(12));
             actions.setOnClickListener(v -> invoke(more));
             root.addView(actions, new FrameLayout.LayoutParams(dp(48), dp(48),
                     Gravity.END | (grid ? Gravity.TOP : Gravity.CENTER_VERTICAL)));
@@ -205,6 +205,11 @@ final class ExplorerAdapter extends RecyclerView.Adapter<ExplorerAdapter.Holder>
                 CharSequence shown = original;
                 int split = getPaint().breakText(original, 0, original.length(), true, width, null);
                 if (split > 0 && split < original.length()) {
+                    // Сначала пробуем переносить по границе слов или перед расширением.
+                    for (int i=split;i>0;i--) {
+                        if ((original.charAt(i)=='.'||original.charAt(i-1)=='-'||original.charAt(i-1)=='_')
+                                && getPaint().measureText(original,i,original.length())<=width) { split=i;break; }
+                    }
                     CharSequence tail = original.subSequence(split, original.length());
                     shown = original.subSequence(0, split) + "\n"
                             + TextUtils.ellipsize(tail, getPaint(), width, TextUtils.TruncateAt.MIDDLE);

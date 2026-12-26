@@ -131,7 +131,7 @@ final class ServerExplorer extends LinearLayout {
                 part.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.explorer_home,0,0,0);
                 part.setCompoundDrawableTintList(ColorStateList.valueOf(accent));part.setCompoundDrawablePadding(dp(8));
             }
-            part.setPadding(i<0?dp(16):dp(8),0,dp(8),0);part.setMinHeight(dp(48));part.setSingleLine();
+            part.setPadding(i<0?dp(16):dp(8),0,dp(8),0);part.setSingleLine();part.setMinHeight(dp(48));
             if(!target.equals(path)) { part.setBackgroundResource(ripple);part.setOnClickListener(v->navigate.accept(target)); }
             trail.addView(part);
         }

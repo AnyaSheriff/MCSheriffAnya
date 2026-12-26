@@ -174,6 +174,13 @@ public final class MainActivity extends AppCompatActivity {
         shell.setCardElevation(0); shell.setStrokeWidth(0); shell.addView(view);
         LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-1,-2); params.setMargins(0,dp(8),0,dp(8)); page.addView(shell,params); return view;
     }
+    private void displayPage() {
+        LinearLayout root=container;
+        setContentView(root);
+        // При смене страницы Android не всегда повторяет уже выданные отступы окна.
+        root.post(()->{ if(root.isAttachedToWindow()) root.requestApplyInsets(); });
+        update();
+    }
     private void draw() {
         onlineValue=null;tpsValue=null;cpuValue=null;ramValue=null;resources=null;
         synchronized(HostState.LOCK) { HostState.dashboardVisible=tab==0&&getLifecycle().getCurrentState().isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED); }
@@ -189,7 +196,7 @@ public final class MainActivity extends AppCompatActivity {
             return insets;
         });
         if(browsing) {
-            page=container;serverFiles();setContentView(container);update();return;
+            page=container;serverFiles();displayPage();return;
         }
         TextView title=text("MCSheriffAnya",21,INK); title.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL)); container.addView(title);
         if(tab==0) container.addView(text("Minecraft Java 26.3 · Сервер на телефоне",14,MUTED));
@@ -199,7 +206,7 @@ public final class MainActivity extends AppCompatActivity {
         nav.addView(navButton("Сервер",R.id.tab_home,0),new LinearLayout.LayoutParams(0,-2,1));
         nav.addView(navButton("Консоль",R.id.tab_console,1),new LinearLayout.LayoutParams(0,-2,1));
         nav.addView(navButton("Настройки",R.id.tab_settings,2),new LinearLayout.LayoutParams(0,-2,1));
-        container.addView(nav); setContentView(container); update();
+        container.addView(nav);displayPage();
     }
     private void home() {
         LinearLayout info=card(); status=text("",22,INK); info.addView(status);
