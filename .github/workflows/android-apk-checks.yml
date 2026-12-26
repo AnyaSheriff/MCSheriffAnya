@@ -9,7 +9,7 @@ on:
         required: false
         default: 'full'
         type: choice
-        options: ['full', 'files', 'stage-cores']
+        options: ['full', 'files', 'stage-cores', 'signed']
       core_update_pin:
         description: 'Verified candidate native pin for OTA checks; bundled APK pin stays unchanged'
         required: false
@@ -23,6 +23,60 @@ on:
 permissions:
   contents: read
 jobs:
+  fetch-draft:
+    if: inputs.test_mode == 'signed' && github.ref == 'refs/heads/feature/android-stage-20261227'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the exact locally signed x64 draft asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H 'Accept: application/octet-stream' repos/AnyaSheriff/MCSheriffAnya/releases/assets/948739037 > new.apk
+          echo 'db555c4e26d03da1255fdab62bacb3b49a6e9a27fd8023c38d309a15b4166d87  new.apk' | sha256sum -c -
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-install
+          path: new.apk
+          retention-days: 1
+  signed-device:
+    needs: fetch-draft
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [24, 36]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: e912077e4da4457082cf4a5420c2b5e43ca19717
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-install
+      - name: Fetch old APK and enable emulator acceleration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download android-0.2.5-preview -p mcsa-android-x64.apk -O old.apk
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash tools/android/test-signed-upgrade.sh old.apk new.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: signed-api${{ matrix.api }}-${{ github.run_id }}
+          path: android-files-evidence/
+          retention-days: 7
   stage-cores:
     if: inputs.test_mode == 'stage-cores' && github.ref == 'refs/heads/feature/android-stage-20261227'
     runs-on: ubuntu-24.04
@@ -58,7 +112,7 @@ jobs:
                   sp.run(['gh','release','upload',tag,name],check=True)
           PY
   build:
-    if: inputs.test_mode != 'files' && inputs.test_mode != 'stage-cores'
+    if: inputs.test_mode == 'full' || github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
