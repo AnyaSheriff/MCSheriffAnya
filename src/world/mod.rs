@@ -1940,6 +1940,7 @@ impl World {
                 WorldKind::Normal => {
                     let mut terrain = Terrain::new(seed, Style::Vanilla).with_preview(preview);
                     if preview && !level.new {
+                        terrain.gentle_hills = level.gentle_hills;
                         terrain.edges = terrain_edges::load(&storage, seed, level.ridges)?;
                     }
                     Generator::Normal(terrain)
@@ -4257,6 +4258,9 @@ impl World {
         {
             let version = if terrain.edges.is_some() { "blended" } else { "current" };
             text.push_str(&format!("ridges-0.2.12 = {version}\n"));
+            if terrain.gentle_hills {
+                text.push_str("gentle-hills = true\n");
+            }
         }
 
         if self.fight.started {
@@ -5998,6 +6002,9 @@ struct Level {
     /// У старых миров метки нет. У переходных сохраняем исходный контур отдельно.
     ridges: Option<terrain_edges::Ridges>,
 
+    /// У миров без этой метки сохраняем прежние склоны независимо от версии хребтов.
+    gentle_hills: bool,
+
     /// Места, ждущие своего такта.
     waiting: Vec<SavedTick>,
 
@@ -6125,7 +6132,9 @@ fn load_level(directory: &Path, terrain: &Path) -> io::Result<Level> {
                 // Испорченный файл откладываем: следующая запись иначе
                 // сделала бы его копией и затёрла бы целую.
                 let aside = directory.join(LEVEL_CORRUPT);
-                let _ = fs::rename(directory.join(LEVEL), &aside);
+                fs::rename(directory.join(LEVEL), &aside).map_err(|e| io::Error::new(
+                    e.kind(), format!("Не удалось отложить {} в {}: {e}. Запуск остановлен, чтобы сохранить {}", LEVEL, aside.display(), LEVEL_OLD),
+                ))?;
 
                 log_warn!("{} не читается ({}), мир прочитан по {}; испорченный отложен в {}", LEVEL, why, LEVEL_OLD, aside.display());
             }
@@ -6140,7 +6149,7 @@ fn load_level(directory: &Path, terrain: &Path) -> io::Result<Level> {
         _ => None,
     };
 
-    if has_regions(&terrain.join(REGIONS)) {
+    if has_regions(&terrain.join(REGIONS))? {
         return Err(io::Error::other(format!(
             "в {} есть регионы, но файл мира не читается ({}): ни {}, ни {}. \
              Сервер не запущен, чтобы не выдумать миру новое семя. Восстановите {} \
@@ -6161,15 +6170,24 @@ fn load_level(directory: &Path, terrain: &Path) -> io::Result<Level> {
 }
 
 /// Лежат ли в папке регионов записанные чанки.
-fn has_regions(regions: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(regions) else {
-        return false;
+fn has_regions(regions: &Path) -> io::Result<bool> {
+    // Только отсутствие папки допустимо для нового мира. Ошибка чтения
+    // или оборванная ссылка не доказывают, что чанков нет.
+    let entries = match fs::read_dir(regions) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+            && fs::symlink_metadata(regions).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) => return Ok(false),
+        Err(e) => return Err(e),
     };
 
-    entries.flatten().any(|entry| {
-        entry.path().extension().is_some_and(|extension| extension == "mcs" || extension == "rcw")
-            && entry.metadata().is_ok_and(|meta| meta.len() > 0)
-    })
+    for entry in entries {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|extension| extension == "mcs" || extension == "rcw")
+            && entry.metadata()?.len() > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Берёт замок папки мира: файл `session.lock`, запертый `flock`. Замок
@@ -6225,6 +6243,7 @@ impl Level {
             seed: None,
             kind: None,
             ridges: None,
+            gentle_hills: false,
             waiting: Vec::new(),
             moving: Vec::new(),
             cargo: Vec::new(),
@@ -6261,6 +6280,7 @@ fn read_level(path: &Path) -> Result<Option<Level>, String> {
             "time-offset" => level.time_offset = value.parse().unwrap_or(0),
             "seed" => level.seed = value.parse().ok(),
             "type" => level.kind = Some(WorldKind::from_setting(value)),
+            "gentle-hills" => level.gentle_hills = value.parse().map_err(|_| "неизвестный вариант склонов")?,
             "ridges-0.2.12" => level.ridges = Some(match value {
                 "current" => terrain_edges::Ridges::Current,
                 "blended" => terrain_edges::Ridges::Blended,
@@ -7264,6 +7284,33 @@ mod safety_tests {
         assert_eq!(fs::read(dir.0.join(TICKS)).unwrap(), b"ok");
     }
 
+    #[test]
+    fn failed_level_quarantine_preserves_the_good_backup() {
+        let dir = crate::layout::tests::Scratch::new();
+        let path = &dir.0;
+        fs::write(path.join(LEVEL), b"broken").unwrap();
+        fs::write(path.join(LEVEL_OLD), b"seed = 7\n").unwrap();
+        fs::create_dir(path.join(LEVEL_CORRUPT)).unwrap();
+        assert!(load_level(path, path).is_err());
+        assert_eq!(fs::read(path.join(LEVEL)).unwrap(), b"broken");
+        assert_eq!(fs::read(path.join(LEVEL_OLD)).unwrap(), b"seed = 7\n");
+        fs::remove_dir(path.join(LEVEL_CORRUPT)).unwrap();
+        assert_eq!(load_level(path, path).unwrap().seed, Some(7));
+    }
+
+    #[test]
+    fn unreadable_region_directory_prevents_a_fresh_seed() {
+        let dir = crate::layout::tests::Scratch::new();
+        let path = &dir.0;
+        fs::write(path.join(LEVEL), b"broken").unwrap();
+        fs::write(path.join(LEVEL_OLD), b"broken").unwrap();
+        // Обычный файл вместо каталога: read_dir откажет даже под root.
+        fs::write(path.join(REGIONS), b"blocked").unwrap();
+        assert!(load_level(path, path).is_err());
+        fs::remove_file(path.join(REGIONS)).unwrap();
+        assert!(load_level(path, path).unwrap().new);
+    }
+
     /// Испорченный level.dat не даёт миру новое семя: мир читается по
     /// level.dat_old, а испорченный откладывается.
     #[test]
@@ -7443,6 +7490,44 @@ mod safety_tests {
     }
 
     #[test]
+    fn gentle_hills_round_trip_without_changing_existing_ridges() {
+        let path = directory("gentle_hills");
+        let level = path.join(LEVEL);
+        let catalog = crate::gameplay_catalog::Catalog::new(crate::gameplay_catalog::Profile::Preview26_3);
+        let open = || World::open_with_catalog(&path, Some(13), WorldKind::Normal, catalog).unwrap();
+        let profile = |world: &World| {
+            let Generator::Normal(t) = world.generator.as_ref() else { unreachable!() };
+            t.generation_profile()
+        };
+        let fresh = profile(&open());
+        assert_eq!(fresh & 16, 16);
+        assert_eq!(profile(&open()), fresh);
+        let saved = fs::read_to_string(&level).unwrap();
+        assert!(saved.contains("gentle-hills = true\n"));
+        assert!(saved.contains("ridges-0.2.12 = current\n"));
+
+        // Мир 0.2.12: хребты уже новые, склоны ещё прежние.
+        fs::write(&level, saved.replace("gentle-hills = true\n", "")).unwrap();
+        let old = open();
+        assert_eq!(profile(&old), fresh ^ 16);
+        old.save_level();
+        drop(old);
+        assert!(!fs::read_to_string(&level).unwrap().contains("gentle-hills"));
+        assert_eq!(profile(&open()), fresh ^ 16);
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn legacy_world_does_not_save_preview_terrain_flags() {
+        let path = directory("legacy_hills");
+        drop(World::open(&path, Some(13), WorldKind::Normal).unwrap());
+        let saved = fs::read_to_string(path.join(LEVEL)).unwrap();
+        assert!(!saved.contains("gentle-hills"));
+        assert!(!saved.contains("ridges-0.2.12"));
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
     fn ridge_transition_survives_saves_without_following_the_player() {
         let catalog = crate::gameplay_catalog::Catalog::new(crate::gameplay_catalog::Profile::Preview26_3);
         for legacy in [true, false] {
@@ -7466,14 +7551,16 @@ mod safety_tests {
             assert_eq!(profile(&open().unwrap()), plain);
             assert!(!contour.exists(), "у нового мира не нужен переход");
 
-            // Снимаем только метку версии, как у мира до смены генерации.
+            // У мира до 0.2.12 ещё не было ни одной из двух меток.
             let level = path.join(LEVEL);
             let previous = fs::read_to_string(&level).unwrap();
             assert!(previous.contains("ridges-0.2.12 = current"));
-            fs::write(&level, previous.replace("ridges-0.2.12 = current\n", "")).unwrap();
+            fs::write(&level, previous.replace("ridges-0.2.12 = current\n", "")
+                .replace("gentle-hills = true\n", "")).unwrap();
             let mut upgraded = open().unwrap();
             let blended = profile(&upgraded);
-            assert_ne!(blended, plain);
+            assert_ne!(blended, plain & !16);
+            assert_eq!(blended & 24, 8, "контур не должен занимать бит пологих склонов");
             assert_eq!(plain & 7, blended & 7);
             let snapshot = fs::read(&contour).unwrap();
             let source = upgraded.source();

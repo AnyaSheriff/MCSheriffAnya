@@ -121,6 +121,33 @@ fn forest_soil_runs_across_the_chunk_border_beside_stony_peaks() {
 }
 
 #[test]
+fn humid_hills_keep_ledges_but_reduce_abrupt_drops_for_new_worlds() {
+    for (seed, cx, cz, side) in [(SEED, 17, -51, 9), (1_792_939_653_127_071_019, -587, 624, 11)] {
+        let fresh = Terrain::new(seed, Style::Vanilla).with_preview(true);
+        let mut previous = Terrain::new(seed, Style::Vanilla).with_preview(true);
+        previous.gentle_hills = false;
+        let (x0, z0) = (cx * 16, cz * 16);
+        let (x1, z1) = (x0 + side * 16 - 1, z0 + side * 16 - 1);
+        let jumps = |t: &Terrain| {
+            let grid = t.relief_grid(x0, z0, x1, z1);
+            let mut count = 0;
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    let y = grid.top(x, z);
+                    if x > x0 && (grid.top(x - 1, z) - y).abs() >= 8 { count += 1; }
+                    if z > z0 && (grid.top(x, z - 1) - y).abs() >= 8 { count += 1; }
+                }
+            }
+            count
+        };
+        let old = jumps(&previous);
+        let new = jumps(&fresh);
+        assert!(new > 50 && new * 4 < old * 3, "{cx},{cz}: {old} → {new}");
+        assert_eq!(jumps(&previous), old);
+    }
+}
+
+#[test]
 fn windswept_ridge_keeps_cliffs_without_a_wall_of_spires() {
     let terrain = Terrain::new(SEED, Style::Vanilla).with_preview(true);
     // В сохранении 26.3 у этого хребта максимум 129 и 759 перепадов

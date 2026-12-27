@@ -1395,6 +1395,12 @@ impl Bag {
         true
     }
 
+    /// Как в Inventory::slot_limit: от шлема до ботинок — одна вещь своего типа.
+    fn armor_accepts(place: Place, incoming: Option<Stack>) -> bool {
+        let (Place::Slot(slot @ 5..=8), Some(stack)) = (place, incoming) else { return true; };
+        stack.count == 1 && Inventory::slot_limit(slot, stack) == 1
+    }
+
     /// Проклятие несъёмности удерживает надетую вещь, но не мешает
     /// носить её в рюкзаке и не ограничивает творческий режим.
     fn bound(&self, place: Place, creative: bool) -> bool {
@@ -1438,7 +1444,7 @@ impl Bag {
 
         let total = there.map_or(0, |t| t.count) + count;
 
-        if total > blocks::stack_size(moving.item) {
+        if total > blocks::stack_size(moving.item) || !Self::armor_accepts(to, Some(moving.with_count(total))) {
             return false;
         }
 
@@ -1456,6 +1462,7 @@ impl Bag {
         let (a, b) = (self.get(from), self.get(to));
 
         if from != to && (self.bound(from, creative) || self.bound(to, creative)) { return false; }
+        if from != to && (!Self::armor_accepts(from, b) || !Self::armor_accepts(to, a)) { return false; }
 
         self.set(from, b);
         self.set(to, a);
@@ -1776,6 +1783,47 @@ mod tests {
         let take = request(1, 1, |out| { out.u8(0).u8(1); slot(out, HOTBAR_AND_INVENTORY, 0); slot(out, CURSOR, 0); });
         assert_eq!(bag.handle_requests(&take, false).response[3], 0);
         assert_eq!(bag.get(Place::Cursor), Some(cursed));
+    }
+
+    #[test]
+    fn armor_checks_type_and_count_on_moves_and_both_sides_of_swaps() {
+        for creative in [false, true] {
+            for (name, count, armor_slot, allowed) in [
+                ("stone", 1, 0, false), ("diamond_helmet", 1, 1, false),
+                ("diamond_helmet", 1, 0, true), ("diamond_boots", 1, 3, true),
+                ("carved_pumpkin", 2, 0, false), ("carved_pumpkin", 1, 0, true),
+            ] {
+                for action in [0, 1, 2] {
+                    let mut bag = Bag::new(Inventory::new());
+                    let stack = item(name, count);
+                    bag.inventory.set(FIRST_HOTBAR, Some(stack));
+                    let payload = request(1, 1, |out| {
+                        out.u8(action);
+                        if action == 2 {
+                            slot(out, ARMOR, armor_slot);
+                            slot(out, HOTBAR_AND_INVENTORY, 0);
+                        } else {
+                            out.u8(count as u8);
+                            slot(out, HOTBAR_AND_INVENTORY, 0);
+                            slot(out, ARMOR, armor_slot);
+                        }
+                    });
+                    assert_eq!(bag.handle_requests(&payload, creative).response[3], u8::from(!allowed), "{name}, action={action}");
+                    assert_eq!(bag.inventory.slot(FIRST_HOTBAR), (!allowed).then_some(stack));
+                    assert_eq!(bag.inventory.slot(FIRST_ARMOR + i32::from(armor_slot)), allowed.then_some(stack));
+                }
+            }
+        }
+        let mut bag = Bag::new(Inventory::new());
+        bag.inventory.set(FIRST_HOTBAR, Some(item("carved_pumpkin", 2)));
+        let equip = request(1, 1, |out| { out.u8(1).u8(1); slot(out, HOTBAR, 0); slot(out, ARMOR, 0); });
+        assert_eq!(bag.handle_requests(&equip, false).response[3], 0);
+        assert_eq!(bag.handle_requests(&equip, false).response[3], 1);
+        let swap = request(2, 1, |out| { out.u8(2); slot(out, HOTBAR, 0); slot(out, ARMOR, 1); });
+        assert_eq!(bag.handle_requests(&swap, false).response[3], 1);
+        assert_eq!(bag.inventory.slot(FIRST_HOTBAR), Some(item("carved_pumpkin", 1)));
+        assert_eq!(bag.inventory.slot(FIRST_ARMOR), Some(item("carved_pumpkin", 1)));
+        assert_eq!(bag.inventory.slot(FIRST_ARMOR + 1), None);
     }
 
     /// Неудачное действие откатывает и те, что прошли до него.

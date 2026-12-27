@@ -110,11 +110,11 @@ fn ring_node(node: i32) -> (f64, f64, f64) {
     (RING_R * angle.cos(), y, RING_R * angle.sin())
 }
 
-/// Ближайший игрок (не наблюдатель) не дальше `range`.
+/// Ближайший доступный для атаки игрок не дальше `range`.
 fn nearest(mob: &Mob, players: &[ai::Watcher], range: f64) -> Option<(i32, (f64, f64, f64))> {
     players
         .iter()
-        .filter(|player| !player.spectator)
+        .filter(|player| player.targetable && !player.spectator)
         .map(|player| (player.id, (player.x, player.y, player.z), (player.x - mob.x).hypot(player.z - mob.z)))
         .filter(|(_, _, dist)| *dist <= range)
         .min_by(|a, b| a.2.total_cmp(&b.2))
@@ -239,12 +239,16 @@ pub fn think(mob: &mut Mob, players: &[ai::Watcher], rng: &mut Rng) {
             }
         }
         CHARGING => match state.prey.and_then(|id| players.iter().find(|player| player.id == id)) {
-            Some(player) if state.timer < 100 => {
-                if fly_to(mob, (player.x, player.y + 2.0, player.z), CHARGE_SPEED) < 4.0 {
+            // За время рывка игрок мог погибнуть или сменить режим.
+            Some(player) if player.targetable && !player.spectator => {
+                if state.timer >= 100 || fly_to(mob, (player.x, player.y + 2.0, player.z), CHARGE_SPEED) < 4.0 {
                     state.enter(CIRCLING);
                 }
             }
-            _ => state.enter(CIRCLING),
+            _ => {
+                state.prey = None;
+                state.enter(CIRCLING);
+            }
         },
         _ => {}
     }
@@ -359,11 +363,54 @@ mod tests {
         assert!((mob.x, mob.z) != (0.0, 0.0), "дракон не сдвинулся");
     }
 
+    fn player() -> ai::Watcher {
+        ai::Watcher { id: 1, x: 30.0, y: 100.0, z: 0.0, eye: 1.62, holding: [None, None], spectator: false, targetable: true, look: (0.0, 0.0), pumpkin: false, sprinting: false, riding: false, gold_armor: false, witch_health: 20.0, witch_effects: 0 }
+    }
+
+    #[test]
+    fn strafing_skips_closer_untargetable_player() {
+        let mut mob = dragon();
+        let near = ai::Watcher { id: 2, x: 5.0, targetable: false, ..player() };
+        mob.dragon.enter(STRAFING);
+        think(&mut mob, &[near, player()], &mut Rng::new(1));
+        assert_eq!(mob.dragon.prey, Some(1));
+        assert!(mob.dragon.fireball.is_some());
+    }
+
+    #[test]
+    fn scanning_ignores_untargetable_player() {
+        let mut mob = dragon();
+        mob.y = PERCH_Y;
+        mob.dragon.enter(SCANNING);
+        mob.dragon.timer = 24;
+        let near = ai::Watcher { x: 5.0, y: PERCH_Y, targetable: false, ..player() };
+        think(&mut mob, &[near], &mut Rng::new(1));
+        assert_eq!(mob.dragon.phase, SCANNING);
+        assert_eq!(mob.dragon.prey, None);
+    }
+
+    #[test]
+    fn charge_stops_when_player_becomes_untargetable() {
+        let mut mob = dragon();
+        let mut rng = Rng::new(1);
+        let mut target = player();
+        mob.dragon.enter(CHARGING);
+        mob.dragon.prey = Some(target.id);
+        think(&mut mob, &[target], &mut rng);
+        assert_eq!(mob.dragon.phase, CHARGING);
+        let at = (mob.x, mob.y, mob.z);
+        target.targetable = false;
+        think(&mut mob, &[target], &mut rng);
+        assert_eq!(mob.dragon.phase, CIRCLING);
+        assert_eq!(mob.dragon.prey, None);
+        assert_eq!((mob.x, mob.y, mob.z), at);
+    }
+
     #[test]
     fn strafing_dragon_shoots_a_fireball_within_64_blocks() {
         let mut mob = dragon();
         let mut rng = Rng::new(1);
-        let player = ai::Watcher { id: 1, x: 30.0, y: 100.0, z: 0.0, eye: 1.62, holding: [None, None], spectator: false, targetable: true, look: (0.0, 0.0), pumpkin: false, sprinting: false, riding: false, gold_armor: false , witch_health: 20.0, witch_effects: 0, };
+        let player = player();
 
         mob.dragon.enter(STRAFING);
         think(&mut mob, &[player], &mut rng);

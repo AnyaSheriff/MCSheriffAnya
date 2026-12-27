@@ -903,6 +903,8 @@ pub struct Terrain {
     /// при открытии или сохранении соседних чанков.
     #[cfg(not(seedmap_core))]
     pub(super) edges: Option<Box<super::terrain_edges::Edges>>,
+    /// Пологие ветреные холмы новых миров. Старые сохраняют свой профиль.
+    pub(super) gentle_hills: bool,
     /// Опыт A6: включается только MCSA_A6_DENSITY=1, приёмка не пройдена [проверить].
     density_router: Option<Box<terrain_density::Router>>,
     /// Фазы климата 26.3; старые профили оставляют прежние шумы.
@@ -955,6 +957,7 @@ impl Terrain {
         Terrain {
             #[cfg(not(seedmap_core))]
             edges: None,
+            gentle_hills: true,
             density_router: None,
             climate_fields: None,
             continent: Noise::new(seed),
@@ -1044,7 +1047,8 @@ impl Terrain {
     /// двух обновлённых миров, даже если у них совпадают семена.
     pub fn generation_profile(&self) -> u64 {
         let flags = u64::from(self.style == Style::Vanilla) | (u64::from(self.preview) << 1)
-            | (u64::from(self.density_router.is_some()) << 2);
+            | (u64::from(self.density_router.is_some()) << 2)
+            | (u64::from(self.gentle_hills && self.preview && self.style == Style::Vanilla) << 4);
         #[cfg(not(seedmap_core))]
         if let Some(edges) = &self.edges {
             return flags | edges.cache_key();
@@ -1735,7 +1739,19 @@ impl Terrain {
         } else { 30.0 };
         let amplitude = 30.0 + 12.0 * upper;
         let broken = broken + (amplitude - broken) * wide;
-        let rugged = (broken * shattered + (MOUNTAIN_FOOT - 8.0 * alpine) * foot) * inland * land;
+        // На влажных ветреных холмах мелкая волна давала целые гряды
+        // отвесных стен. Уменьшаем только её размах, плавно по климату.
+        // Положение гребня, русла рек и вершины высоких гор не сдвигаем.
+        let softening = if shape_ridges && self.gentle_hills && shattered > 0.0 {
+            let humid = smooth_step((climate.humidity - 0.09) / 0.05)
+                * (1.0 - smooth_step((climate.humidity - 0.24) / 0.06));
+            let coastal = 1.0 - smooth_step((climate.continent - 0.25) / 0.16);
+            // Глубина пещер считается от верха столбца. Оставляем прежнюю
+            // высоту на кромке моря, в том числе над серными пещерами.
+            let interior = smooth_step(climate.continent / 0.05);
+            ridge_weight * humid * coastal * interior * (0.29 + 0.38 * smooth_step(climate.weirdness / 0.2))
+        } else { 0.0 };
+        let rugged = (broken * (1.0 - softening) * shattered + (MOUNTAIN_FOOT - 8.0 * alpine) * foot) * inland * land;
 
         // Болота и мангры: по таблице биомов это самая ровная суша (эрозия
         // выше 0.55) в низинах в тепле. Земля там лежит вровень с водой и

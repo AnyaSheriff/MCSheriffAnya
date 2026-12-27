@@ -537,7 +537,7 @@ impl Inventory {
 
     /// Броня принимает только свой тип экипировки и ровно одну вещь.
     /// Официальные340/775/777: bedrock в слот шлема не помещается.
-    fn slot_limit(slot: i32, stack: Stack) -> i32 {
+    pub(crate) fn slot_limit(slot: i32, stack: Stack) -> i32 {
         if (5..=8).contains(&slot) {
             i32::from(crate::combat::info(stack.item).is_some_and(|info| i32::from(info.equip_slot) == 12 - slot))
         } else { stack.limit() }
