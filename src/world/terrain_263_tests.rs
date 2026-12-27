@@ -80,6 +80,47 @@ fn village_floors_do_not_bury_grass() {
 }
 
 #[test]
+fn high_forest_keeps_its_soil_across_the_old_stone_cutoff() {
+    use terrain::Biome;
+    let terrain = Terrain::new(SEED, Style::Vanilla).with_preview(true);
+    let old = Terrain::new(SEED, Style::Vanilla);
+    let plateau = Column { biome: Biome::SavannaPlateau, ..Column::flat(132) };
+    assert_eq!(terrain.surface(&plateau, -1320, 132, 2190, 0), None);
+    let cold = Column { biome: Biome::Taiga, ..Column::flat(180) };
+    let x = (-128..128).find(|&x| terrain.snow_falls(&cold, x, 181, 0)).unwrap();
+    assert_eq!(terrain.surface(&cold, x, 180, 0, 0), Some("grass_block[snowy=true]"));
+    for biome in [Biome::Forest, Biome::DarkForest, Biome::Taiga, Biome::SparseJungle, Biome::Plains] {
+        for height in [113, 114, 132] {
+            for steep in [false, true] {
+                let col = Column { biome, steep, ..Column::flat(height) };
+                for (depth, expected) in [(0, Some("grass_block")), (1, Some("dirt")),
+                    (2, Some("dirt")), (3, Some("dirt")), (4, None)] {
+                    assert_eq!(terrain.surface(&col, -1320, height - depth, 2190, depth), expected, "{col:?}");
+                }
+                if height > 113 {
+                    assert_eq!(old.surface(&col, -1320, height, 2190, 0), None);
+                }
+                let peak = Column { biome: Biome::StonyPeaks, ..col };
+                assert!(matches!(terrain.surface(&peak, -1320, height, 2190, 0), None | Some("calcite")));
+            }
+        }
+    }
+}
+
+#[test]
+fn forest_soil_runs_across_the_chunk_border_beside_stony_peaks() {
+    let generator = Generator::Normal(Terrain::new(SEED, Style::Vanilla).with_preview(true));
+    // В 0.2.12-alpha по обе стороны границы на Y=121 был голый камень.
+    for (cx, x) in [(-86, 15), (-85, 0)] {
+        let chunk = Chunk::generated(&generator, cx, 133);
+        assert_eq!(crate::blocks::block_at_state(chunk.block(x, 121, 12)), Some("grass_block"));
+        for y in 118..=120 {
+            assert_eq!(crate::blocks::block_at_state(chunk.block(x, y, 12)), Some("dirt"));
+        }
+    }
+}
+
+#[test]
 fn windswept_ridge_keeps_cliffs_without_a_wall_of_spires() {
     let terrain = Terrain::new(SEED, Style::Vanilla).with_preview(true);
     // В сохранении 26.3 у этого хребта максимум 129 и 759 перепадов

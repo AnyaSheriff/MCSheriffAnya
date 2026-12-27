@@ -3734,13 +3734,17 @@ impl Terrain {
                 0..=3 => Some("mud"),
                 _ => None,
             },
-            // Высокие кряжи оголяются: на них держится только камень.
             // Глубже земли — камень; снег незачем проверять для каждого блока.
             _ if depth > 3 => None,
-            // Вики, World generation: «first few layers are dirt».
-            // Сам Y не оголяет лес: этот старый срез снимал почву у соседей
-            // вишнёвой рощи после подъёма поверхности. По умолчанию прежний.
-            _ if self.density_router.is_none() && height > SEA + 50 && !snowy() => None,
+            // Вики, World generation: «first few layers are dirt». В разрезах
+            // 26.3 лес у каменных пиков сохраняет почву и выше Y=113. Скалы
+            // определяет биом выше; старый срез оставляем другим профилям.
+            _ if self.density_router.is_none() && height > SEA + 50
+                && !(self.preview && self.style == Style::Vanilla && matches!(biome,
+                    Biome::Forest | Biome::FlowerForest | Biome::BirchForest | Biome::OldGrowthBirchForest
+                    | Biome::DarkForest | Biome::Taiga | Biome::Jungle | Biome::SparseJungle
+                    | Biome::BambooJungle | Biome::Plains | Biome::SunflowerPlains))
+                && !snowy() => None,
             _ => match depth {
                 0 => Some(grass),
                 1..=3 => Some("dirt"),
