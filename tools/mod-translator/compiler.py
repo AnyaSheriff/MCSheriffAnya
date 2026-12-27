@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import json
 import re
 
+ACTION_TEXT_BYTES = 128 * 1024
+
 
 class Refusal(ValueError):
     def __init__(self, code, message, line=1, column=1):
@@ -241,7 +243,7 @@ def c_string(text):
 
 def generate(program):
     lines = ['#include "plugin.h"', '#include <stdlib.h>', '#include <string.h>',
-             'static bool active;', 'static char buffer[131073];', 'static size_t used;',
+             'static bool active;', f'static char buffer[{ACTION_TEXT_BYTES + 1}];', 'static size_t used;',
              'static void append(const void *p, size_t n) { if(n > sizeof(buffer)-1-used) abort(); if(n) memcpy(buffer+used,p,n); used+=n; }']
     callbacks = program['callbacks']
     commands = [(i, c) for i, c in enumerate(callbacks) if c['event'] == 'onCommand']
