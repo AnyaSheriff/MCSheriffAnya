@@ -1434,7 +1434,8 @@ impl Bag {
             return true;
         }
 
-        if self.bound(from, creative) { return false; }
+        // Выход очищается в конце запроса: класть туда предметы игрока нельзя.
+        if to == Place::CreativeOutput || self.bound(from, creative) { return false; }
 
         let there = self.get(to);
 
@@ -1461,6 +1462,10 @@ impl Bag {
         };
         let (a, b) = (self.get(from), self.get(to));
 
+        // Обмен с пустой ячейкой позволяет забрать результат в любом порядке.
+        if from != to && ((from == Place::CreativeOutput && b.is_some()) || (to == Place::CreativeOutput && a.is_some())) {
+            return false;
+        }
         if from != to && (self.bound(from, creative) || self.bound(to, creative)) { return false; }
         if from != to && (!Self::armor_accepts(from, b) || !Self::armor_accepts(to, a)) { return false; }
 
@@ -1900,6 +1905,42 @@ mod tests {
         assert_eq!(handled.response[3], 0); // принято
         assert_eq!(bag.inventory.slot(FIRST_HOTBAR), Some(Stack::new(stone, 6)));
         assert_eq!(bag.get(Place::Cursor), Some(Stack::new(stone, 4)));
+    }
+
+    #[test]
+    fn temporary_output_cannot_swallow_inventory_items() {
+        let mut bag = Bag::new(Inventory::new());
+        let stack = item("stone", 10);
+        bag.set(Place::Slot(FIRST_HOTBAR), Some(stack));
+
+        for (action, reverse) in [(1, false), (2, false), (2, true)] {
+            let payload = request(1, 1, |out| {
+                out.u8(action);
+                if action == 1 { out.u8(3); }
+                if reverse { slot(out, CREATIVE_OUTPUT, CREATIVE_OUTPUT_SLOT); }
+                slot(out, HOTBAR_AND_INVENTORY, 0);
+                if !reverse { slot(out, CREATIVE_OUTPUT, CREATIVE_OUTPUT_SLOT); }
+            });
+            assert_eq!(bag.handle_requests(&payload, true).response[3], 1);
+            assert_eq!(bag.inventory.slot(FIRST_HOTBAR), Some(stack));
+        }
+    }
+
+    #[test]
+    fn creative_output_can_swap_into_an_empty_slot() {
+        let stone = item("stone", 64);
+        let entry = (1..=1496).find(|entry| creative_item(*entry) == Some(stone.item)).expect("камень в меню");
+        for reverse in [false, true] {
+            let mut bag = Bag::new(Inventory::new());
+            let payload = request(1, 2, |out| {
+                out.u8(14).varint(entry).u8(1).u8(2);
+                if reverse { slot(out, CREATIVE_OUTPUT, CREATIVE_OUTPUT_SLOT); }
+                slot(out, HOTBAR_AND_INVENTORY, 0);
+                if !reverse { slot(out, CREATIVE_OUTPUT, CREATIVE_OUTPUT_SLOT); }
+            });
+            assert_eq!(bag.handle_requests(&payload, true).response[3], 0);
+            assert_eq!(bag.inventory.slot(FIRST_HOTBAR), Some(stone));
+        }
     }
 
     /// Из выхода творческого меню в выживании ничего не взять, а то, что

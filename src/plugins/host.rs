@@ -795,6 +795,9 @@ impl Host {
     fn reload_wasm(&mut self, order: &[String]) -> Result<Vec<String>, String> {
         // Проверяем всю цепочку до первого disable. Запускаем именно проверенные
         // компоненты, даже если на диске уже началась следующая замена файлов.
+        // Меню может сменить владельца в пределах группы, но не отобрать
+        // его у работающего модуля за её пределами.
+        let mut menu_taken = self.loaded.iter().any(|p| p.race_menu.is_some() && !order.contains(&p.manifest.name));
         let mut prepared = Vec::with_capacity(order.len());
         for (index, each) in order.iter().enumerate() {
             let Some((folder, trusted)) = self.find_folder(each) else {
@@ -802,6 +805,11 @@ impl Host {
             };
             let (manifest, pre) = self.prepare_wasm(&folder, trusted, &order[index..])
                 .map_err(|error| format!("перезагрузка прервана на {each}: {error}"))?;
+            if pre.component().get_export_index(None, "mcsa:api/race-menu@0.1.0").is_some() {
+                if !trusted { return Err(format!("{each}: меню рас доступно только доверенному модулю из modules/")); }
+                if menu_taken { return Err(format!("{each}: меню рас уже обслуживает другой модуль")); }
+                menu_taken = true;
+            }
             prepared.push((folder, trusted, manifest, pre));
         }
 

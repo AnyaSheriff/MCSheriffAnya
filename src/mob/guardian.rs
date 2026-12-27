@@ -120,6 +120,10 @@ pub fn sense(mob: &mut Mob, view: &dyn View) {
     mob.guardian.wet = in_water(mob, view);
 }
 
+fn can_target(player: &ai::Watcher) -> bool {
+    player.targetable && !player.spectator
+}
+
 /// Мысль стража: проклятие (древний), луч по цели, иначе — плыть.
 pub fn think(mob: &mut Mob, view: &dyn View, ctx: &Ctx, rng: &mut Rng) -> Plan {
     let mut plan = Plan::default();
@@ -132,7 +136,7 @@ pub fn think(mob: &mut Mob, view: &dyn View, ctx: &Ctx, rng: &mut Rng) -> Plan {
         mob.guardian.cursed = ctx
             .players
             .iter()
-            .filter(|player| player.targetable && (player.x - x).powi(2) + (player.y - y).powi(2) + (player.z - z).powi(2) < CURSE_RANGE * CURSE_RANGE)
+            .filter(|player| can_target(player) && (player.x - x).powi(2) + (player.y - y).powi(2) + (player.z - z).powi(2) < CURSE_RANGE * CURSE_RANGE)
             .map(|player| player.id)
             .collect();
     }
@@ -142,18 +146,18 @@ pub fn think(mob: &mut Mob, view: &dyn View, ctx: &Ctx, rng: &mut Rng) -> Plan {
 
     // Цель держится, пока видна и в дальности.
     if let Some(id) = mob.guardian.target {
-        let keep = !peaceful
-            && ctx.players.iter().find(|player| player.id == id).is_some_and(|player| {
-                let at = (player.x, player.y + player.eye, player.z);
+        // Смена режима снимает цель даже в паузе после выстрела.
+        let current = ctx.players.iter().find(|player| player.id == id && can_target(player));
+        let keep = !peaceful && current.is_some_and(|player| {
+            let at = (player.x, player.y + player.eye, player.z);
 
-                player.targetable
-                    && (at.0 - eye.0).powi(2) + (at.1 - eye.1).powi(2) + (at.2 - eye.2).powi(2) <= BEAM_RANGE * BEAM_RANGE
-                    && super::hostile::sees(view, eye, at)
-            });
+            (at.0 - eye.0).powi(2) + (at.1 - eye.1).powi(2) + (at.2 - eye.2).powi(2) <= BEAM_RANGE * BEAM_RANGE
+                && super::hostile::sees(view, eye, at)
+        });
 
         // Исчезнувшая цель (в том числе притворившийся мёртвым аксолотль)
         // не оставляет луч висеть в паузе после выстрела. [проверить] Пакеты.
-        if !keep && (mob.guardian.after == 0 || !ctx.players.iter().any(|p|p.id==id)) {
+        if !keep && (mob.guardian.after == 0 || current.is_none()) {
             mob.guardian.target = None;
             mob.guardian.beam = 0;
             mob.guardian.after = 0;
@@ -164,7 +168,7 @@ pub fn think(mob: &mut Mob, view: &dyn View, ctx: &Ctx, rng: &mut Rng) -> Plan {
         let near = ctx
             .players
             .iter()
-            .filter(|player| player.targetable && !player.spectator)
+            .filter(|player| can_target(player))
             .map(|player| (player, (player.x - eye.0).powi(2) + (player.y + player.eye - eye.1).powi(2) + (player.z - eye.2).powi(2)))
             .filter(|(player, dist)| *dist <= SEEK_RANGE * SEEK_RANGE && super::hostile::sees(view, eye, (player.x, player.y + player.eye, player.z)))
             .min_by(|a, b| a.1.total_cmp(&b.1));
@@ -375,11 +379,30 @@ mod tests {
         assert!(mob.guardian.moving);
     }
 
+    #[test]
+    fn beam_rechecks_target_on_firing_tick() {
+        let player = watcher(1, (0.5, 5.0, 5.5));
+        for invalid in [ai::Watcher { spectator: true, ..player }, ai::Watcher { targetable: false, ..player }] {
+            let mut mob = Mob::new(5, Kind::Guardian, (0.5, 5.0, 0.5));
+            mob.guardian.target = Some(player.id);
+            mob.guardian.beam = BEAM_GUARDIAN - 1;
+            let ctx = Ctx { players: &[invalid], mates: &[], difficulty: 2, sky: 15, sun_up: true };
+            assert!(think(&mut mob, &Pool, &ctx, &mut Rng::new(3)).melee.is_none());
+            assert_eq!(mob.guardian.target, None);
+            assert_eq!(mob.guardian.beam, 0);
+        }
+    }
+
     /// Проклятие: раз в 1200 тактов, игрокам в 50 блоках.
     #[test]
     fn elder_curses_every_minute() {
         let mut mob = Mob::new(7, Kind::ElderGuardian, (0.5, 5.0, 0.5));
-        let players = [watcher(1, (0.5, 20.0, 40.5)), watcher(2, (0.5, 20.0, 80.5))];
+        let players = [
+            watcher(1, (0.5, 20.0, 40.5)),
+            watcher(2, (0.5, 20.0, 80.5)),
+            ai::Watcher { spectator: true, ..watcher(3, (0.5, 5.0, 5.5)) },
+            ai::Watcher { targetable: false, ..watcher(4, (0.5, 5.0, 5.5)) },
+        ];
         let ctx = Ctx { players: &players, mates: &[], difficulty: 2, sky: 15, sun_up: true };
         let mut rng = Rng::new(3);
         let mut curses = Vec::new();

@@ -398,18 +398,41 @@ fn reload_all_preflights_every_component_and_restarts_each_once() {
 }
 
 #[test]
+fn reload_preserves_commands_on_menu_conflict() {
+    let root = server_root("reload-menu");
+    assert!(install(&root, "modules", "race-demo", "first", ""));
+    assert!(install(&root, "modules", "hello", "second", ""));
+    let mut host = Host::new(shared(), root.clone()).unwrap();
+    host.load("first").unwrap();
+    host.load("second").unwrap();
+    assert!(install(&root, "modules", "race-demo", "second", ""));
+    assert!(host.reload("second").unwrap_err().contains("другой модуль"));
+    assert!(host.reload_all_wasm().unwrap_err().contains("другой модуль"));
+    assert_eq!(host.run_command(console(), "hello", &[]).unwrap().1, "Привет, Console!");
+    assert!(install(&root, "modules", "hello", "first", ""));
+    assert_eq!(host.reload_all_wasm().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn reload_continues_after_start_failure_but_skips_missing_dependencies() {
     let root = server_root("reload-partial");
     assert!(install(&root, "modules", "race-demo", "first", ""));
     assert!(install(&root, "modules", "chat-filter", "second", ""));
     assert!(install(&root, "plugins", "chat-filter", "child", "dependencies = [\"second\"]\n"));
     assert!(install(&root, "plugins", "hello", "independent", ""));
-    let mut host = Host::new(shared(), root.clone()).unwrap();
+    let mut server = shared();
+    let config = root.join("test.properties");
+    std::fs::write(&config, "plugin-folders-full=module/second:assets\n").unwrap();
+    Arc::get_mut(&mut server).unwrap().settings = crate::config::mcsheriffanya::Settings::load(&config);
+    let assets = root.join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    let mut host = Host::new(server, root.clone()).unwrap();
     for name in ["first", "second", "child", "independent"] { host.load(name).unwrap(); }
-    // Компонент исправен, но второму модулю нельзя занять уже работающее меню.
-    assert!(install(&root, "modules", "race-demo", "second", ""));
+    // Компонент исправен, но при запуске больше нельзя открыть разрешённую папку.
+    std::fs::remove_dir(&assets).unwrap();
     let error = host.reload_all_wasm().unwrap_err();
-    assert!(error.contains("другой модуль") && error.contains("child пропущен"), "{error}");
+    assert!(error.contains("не запущен second") && error.contains("child пропущен"), "{error}");
     assert!(host.is_loaded("first") && !host.is_loaded("second") && !host.is_loaded("child"));
     assert_eq!(host.run_command(console(), "hello", &[]).unwrap().1, "Привет, Console!");
 }
