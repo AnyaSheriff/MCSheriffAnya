@@ -100,6 +100,78 @@ fn fabric_requires_unambiguous_server_metadata_with_known_dependencies() {
     assert!(inspect(Fabric, &zip(&[("fabric.mod.json", extended.as_bytes())])).is_ok());
 }
 
+const CLIENT_CONFIG: &str = r#"{"package":"test.probe","client":["Hud"],"mixins":[],"server":[]}"#;
+
+fn assert_mixin_metadata(mixins: &str, config: Option<&str>, allowed: bool) {
+    let child = zip(&[("fabric.mod.json", MOD.as_bytes())]);
+    let class = simple_class("probe/Unused", false, 0);
+    let pack = |extra: &str, files: &[(&str, &[u8])]| {
+        let doc = format!(r#"{{"schemaVersion":1,"id":"probe","version":"1","mixins":[{mixins}]{extra}}}"#);
+        let mut entries = vec![("fabric.mod.json", doc.as_bytes()), ("safe.json", CLIENT_CONFIG.as_bytes())];
+        if let Some(text) = config { entries.push(("demo.json", text.as_bytes())); }
+        entries.extend_from_slice(files);
+        zip(&entries)
+    };
+    let active = pack(r#","entrypoints":{"main":["probe.Good"]}"#, &[]);
+    let library = pack("", &[("probe/Unused.class", &class)]);
+    let bundle = pack(r#","jars":[{"file":"child.jar"}]"#, &[("child.jar", &child)]);
+    for (api, result) in [
+        ("inspect", inspect(Fabric, &active).map(|info| info.name == "probe")),
+        ("register", mcsa_jar::Libraries::default().register(library).map(|lib| lib.is_some())),
+        ("fabric_bundle", mcsa_jar::fabric_bundle(&bundle).map(|mods| mods.is_some_and(|m| m.len() == 1))),
+    ] {
+        let ok = if allowed { matches!(result, Ok(true)) } else {
+            matches!(&result, Err(e) if e.contains("требует Mixin на сервере"))
+        };
+        assert!(ok, "{api}: {mixins}, {config:?}: {result:?}");
+    }
+}
+
+#[test]
+fn fabric_accepts_client_only_mixin_configs_in_each_archive_role() {
+    assert_mixin_metadata(r#"{"config":"demo.json","environment":"client"}"#, None, true);
+    for entry in [r#""demo.json""#, r#"{"config":"demo.json"}"#,
+                  r#"{"config":"demo.json","environment":"server"}"#,
+                  r#"{"config":"demo.json","environment":"*"}"#] {
+        assert_mixin_metadata(entry, Some(CLIENT_CONFIG), true);
+    }
+}
+
+#[test]
+fn fabric_rejects_ambiguous_or_server_mixin_configs_in_each_archive_role() {
+    assert_mixin_metadata(r#""demo.json""#, None, false);
+    for config in [r#"{"package":"test.probe", "client":["Hud"]"#,
+                   r#"{"package":"test.probe","server":["Tick"],"server":[]}"#,
+                   r#"{"package":"test.probe","mixins":["Both"]}"#,
+                   r#"{"package":"test.probe","server":["Tick"]}"#,
+                   r#"{"package":"test.probe","client":["Hud"],"plugin":"test.Plugin"}"#,
+                   r#"{"package":"test.probe","client":["Hud"],"parent":"safe.json"}"#] {
+        assert_mixin_metadata(r#""demo.json""#, Some(config), false);
+    }
+    let unsafe_config = Some(r#"{"package":"test.probe","server":["Tick"]}"#);
+    assert_mixin_metadata(r#""safe.json","demo.json""#, unsafe_config, false);
+    assert_mixin_metadata(r#"{"config":"demo.json","environment":"server"},"safe.json""#, unsafe_config, false);
+}
+
+#[test]
+fn mixin_resources_share_a_bounded_budget() {
+    let check = |count: usize, size: usize| {
+        let names: Vec<_> = (0..count).map(|i| format!("config/{i}.json")).collect();
+        let doc = serde_json::json!({"schemaVersion":1,"id":"probe","version":"1",
+            "entrypoints":{"main":["probe.Good"]},"mixins":names}).to_string();
+        let data = format!("{CLIENT_CONFIG:size$}");
+        let mut files = vec![("fabric.mod.json",doc.as_bytes())];
+        files.extend(names.iter().map(|name| (name.as_str(),data.as_bytes())));
+        inspect(Fabric, &zip(&files))
+    };
+    for (count, size) in [(64,4096),(8,32768)] {
+        assert!(check(count,size).is_ok());
+        assert!(check(count,size+1).is_err());
+    }
+    assert!(check(65,128).is_err());
+    assert!(check(1,32769).is_err());
+}
+
 #[test]
 fn class_size_paths_and_reserved_api_prefixes_are_checked() {
     for path in ["../bad.class", "org/bukkit/Bukkit.class", "net/fabricmc/api/Bad.class",

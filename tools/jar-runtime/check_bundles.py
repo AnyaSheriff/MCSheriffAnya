@@ -13,6 +13,7 @@ from check_libraries import ACTIVE, PROOF, check
 from check_server import Check, configure, digest, require, stop_server
 
 LABEL = 'demo_bundle.jar!/META-INF/jars/consumer.jar'
+CLIENT_PROBE = {'package': 'test.probe', 'client': ['Hud'], 'mixins': [], 'server': []}
 
 
 def check_port(port):
@@ -21,19 +22,25 @@ def check_port(port):
         test.bind(('127.0.0.1', port))
 
 
-def bundle(path, consumer, library, copies):
+def bundle(path, consumer, library, copies, probe=None):
     # Вложенные JAR переносим целиком. Потребитель идёт первым и в JSON, и в ZIP.
     children = [('META-INF/jars/consumer.jar', consumer)]
     children.extend((f'META-INF/jars/library-{i}.jar', library) for i in range(copies))
-    write_bundle(path, children)
+    write_bundle(path, children, probe)
 
 
-def write_bundle(path, children):
+def write_bundle(path, children, probe=None, depends=None):
     metadata = dict(schemaVersion=1, id='demo_bundle', version='1.0.0', environment='server',
                     jars=[{'file': name} for name, _ in children])
+    if depends is not None:
+        metadata['depends'] = depends
+    if probe is not None:
+        metadata['mixins'] = ['probe.json']
     with ZipFile(path, 'w') as archive:
         # ZipInfo без текущего времени даёт стабильную контрольную сумму.
         archive.writestr(ZipInfo('fabric.mod.json'), json.dumps(metadata))
+        if probe is not None:
+            archive.writestr(ZipInfo('probe.json'), json.dumps(probe))
         for name, data in children:
             archive.writestr(ZipInfo(name), data)
 
@@ -124,8 +131,22 @@ def main():
         params = (binary, work, configure(work, args.port), args.output, report)
         try:
             discovery_limits(params, path, consumer, library)
+            external = work/'mods/zz-consumer.jar'
+            external.write_bytes(consumer)
+            for requirement, status in [('=1.2.3', 0), ('>=2', 1)]:
+                write_bundle(path, [('lib.jar', library)], CLIENT_PROBE, {'score_library': requirement})
+                expected = 'БИБЛИОТЕКА  mods/demo_bundle.jar!/lib.jar' if not status else 'найдена версия 1.2.3'
+                check(*params, f'single-{status}', status, expected, 'Перевод прошли 0 из 2' if status else 'OK  mods/zz-consumer.jar')
+            external.unlink()
+            for case, override in [('common', {'mixins': ['Shared']}), ('plugin', {'plugin': 'test.probe.Plugin'})]:
+                bundle(path, consumer, library, 1, {**CLIENT_PROBE, **override})
+                report['bundles'][case] = digest(path)
+                check(*params, case, 1, 'ОШИБКА  mods/demo_bundle.jar —', 'требует Mixin на сервере')
+                text = (args.output/f'{case}.log').read_text(encoding='utf-8')
+                require('demo_bundle.jar!/' not in text and 'score_consumer' not in text and 'score_library' not in text,
+                        'вложения отклонённой сборки не должны быть видны')
             for case, copies in [('missing', 0), ('duplicate', 2), ('together', 1)]:
-                bundle(path, consumer, library, copies)
+                bundle(path, consumer, library, copies, CLIENT_PROBE if case == 'together' else None)
                 report['bundles'][case] = digest(path)
                 if copies == 1:
                     check(*params, case, 0, 'OK  mods/' + LABEL, 'score_consumer', 'Перевод прошли 1 из 1')

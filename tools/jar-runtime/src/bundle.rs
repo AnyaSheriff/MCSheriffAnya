@@ -31,11 +31,15 @@ fn check_paths(jar: &Jar<'_>, declared: Option<&BTreeSet<&str>>) -> Result<()> {
     Ok(())
 }
 
-fn check_child(jar: &mut Jar<'_>, ids: &mut BTreeSet<String>) -> Result<()> {
+fn check_child(jar: &mut Jar<'_>, ids: &mut BTreeSet<String>, requires: &mut serde_json::Map<String, serde_json::Value>) -> Result<()> {
     let data = resource(jar, "fabric.mod.json", MAX_DESCRIPTOR)?;
     let text = std::str::from_utf8(&data).map_err(|_| "fabric.mod.json должен быть в UTF-8")?;
-    for id in crate::descriptor::child_ids(text)? {
+    let (names, version) = crate::descriptor::child_ids(text)?;
+    for id in names {
         if !ids.insert(id.clone()) { return Err(format!("повтор id или provides в контейнере Fabric: {id}")); }
+        if let Some(req) = requires.remove(&id) && !crate::version::supports_library(&version, &req) {
+            return Err(format!("контейнер требует {id} {req}, найдена версия {version}"));
+        }
     }
     check_paths(jar, None)
 }
@@ -44,7 +48,7 @@ fn check_child(jar: &mut Jar<'_>, ids: &mut BTreeSet<String>) -> Result<()> {
 /// что файл следует проверить обычным способом как одиночный мод или библиотеку.
 pub fn fabric_bundle(bytes: &[u8]) -> Result<Option<Vec<BundleMember>>> {
     let mut jar = crate::root_archive(bytes, Kind::Fabric)?;
-    let Some((root, paths)) = crate::descriptor::bundle(&mut jar)? else { return Ok(None) };
+    let Some(crate::descriptor::Bundle { root, paths, mut child_requires }) = crate::descriptor::bundle(&mut jar)? else { return Ok(None) };
     let mut entries_left = MAX_ENTRIES.checked_sub(jar.len()).ok_or("больше 4096 записей в контейнере Fabric")?;
     let mut bytes_left = MAX_CHILD_BYTES;
     let declared = paths.iter().map(String::as_str).collect();
@@ -58,8 +62,11 @@ pub fn fabric_bundle(bytes: &[u8]) -> Result<Option<Vec<BundleMember>>> {
         bytes_left -= data.len();
         let mut child = archive(&data, entries_left).map_err(context)?;
         entries_left -= child.len();
-        check_child(&mut child, &mut ids).map_err(context)?;
+        check_child(&mut child, &mut ids, &mut child_requires).map_err(context)?;
         mods.push((path, data));
+    }
+    if let Some((id, req)) = child_requires.iter().next() {
+        return Err(format!("контейнер требует {id} {req}, вложенный мод не предоставляет этот id"));
     }
     Ok(Some(mods))
 }
@@ -96,6 +103,29 @@ mod tests {
     }
 
     fn pair(z: &[u8], a: &[u8]) -> Vec<u8> { pack(root(), &[("a.jar", a), ("z.jar", z)]) }
+
+    #[test]
+    fn single_child_dependency_checks_version_without_providing_a_library() {
+        let mut inner = meta("child");
+        inner["version"] = json!("1.7.11");
+        inner["provides"] = json!(["alias"]);
+        inner["entrypoints"] = json!({"main":["test.Main"]});
+        inner["mixins"] = json!(["server.json"]);
+        let child = pack(inner, &[]);
+        let wrap = |depends: Value| {
+            let mut outer = meta("distribution");
+            outer["jars"] = json!([{"file":"child.jar"}]);
+            outer["depends"] = depends;
+            fabric_bundle(&pack(outer, &[("child.jar", &child)]))
+        };
+        let children = wrap(json!({"child":"=1.7.11","alias":">=1.7 <2","java":">=21"})).unwrap().unwrap();
+        assert_eq!(children.len(), 1);
+        assert!(crate::inspect(Kind::Fabric, &children[0].1).unwrap_err().contains("требует Mixin"));
+        for deps in [json!({"child":"=1.7.12"}), json!({"alias":false}), json!({"other":"*"}),
+                     json!({"java":">=26"}), json!({"fabric-api":"1"}), json!({"distribution":"2"})] {
+            assert!(wrap(deps).is_err());
+        }
+    }
 
     #[test]
     fn only_passive_containers_in_declaration_order() {

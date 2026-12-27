@@ -10,6 +10,8 @@ use yaml_rust2::parser::{Event, Parser};
 use crate::{Jar, MAX_DESCRIPTOR, Result, Text, resource};
 use crate::permissions::{Access, Permissions};
 
+mod mixin;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind { Bukkit, Fabric }
 
@@ -233,7 +235,7 @@ impl<'de> Visitor<'de> for Json {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Value, A::Error> {
         let mut items = Map::new();
         while let Some(key) = map.next_key::<String>()? {
-            if items.contains_key(&key) { return Err(A::Error::custom("повтор ключа в fabric.mod.json")); }
+            if items.contains_key(&key) { return Err(A::Error::custom("повтор ключа в JSON")); }
             items.insert(key, map.next_value_seed(Json(self.0 + 1))?);
         }
         Ok(Value::Object(items))
@@ -359,11 +361,13 @@ fn libraries(field: Option<&Value>) -> Result<Vec<String>> {
 }
 
 // Fabric, схема 1. Строка или объект без environment относятся и к серверу.
-// Только явно клиентские настройки не нужны на выделенном сервере.
+// Для общего файла дополнительно проверяем стороны внутри самой конфигурации.
 // https://docs.fabricmc.net/1.21.11/develop/getting-started/project-structure
-fn check_mixins(field: Option<&Value>) -> Result<()> {
+fn check_mixins(field: Option<&Value>, mut jar: Option<&mut Jar<'_>>) -> Result<()> {
     let Some(value) = field else { return Ok(()) };
     let entries = value.as_array().ok_or("в fabric.mod.json поле mixins должно быть списком")?;
+    let mut budget = 256 * 1024;
+    let mut checked = BTreeSet::new();
     for (i, entry) in entries.iter().enumerate() {
         let (config, environment) = match entry {
             Value::String(path) => (path.as_str(), None),
@@ -377,17 +381,31 @@ fn check_mixins(field: Option<&Value>) -> Result<()> {
             }
             _ => return Err(format!("в mixins[{i}] требуется имя файла или объект с полем config")),
         };
-        // Пути внутри мода задаются от его корня. Сам файл не открываем.
+        // Только точный путь внутри того же архива, без поиска на диске.
         if config.contains(['\\', ':']) || config.chars().any(char::is_control)
             || config.split('/').any(|s| matches!(s, "" | "." | "..") || s.trim() != s) {
             return Err(format!("в mixins[{i}].config нужен относительный путь к файлу внутри мода"));
         }
         match environment {
-            Some(Value::String(s)) if s == "client" => (),
-            None => return Err(format!("mixins[{i}] без environment требует Mixin на сервере, это пока не поддерживается")),
-            Some(Value::String(s)) if matches!(s.as_str(), "*" | "server") =>
-                return Err(format!("mixins[{i}] требует Mixin на сервере, это пока не поддерживается")),
+            Some(Value::String(s)) if s == "client" => continue,
+            None => (),
+            Some(Value::String(s)) if matches!(s.as_str(), "*" | "server") => (),
             _ => return Err(format!("в mixins[{i}].environment ожидается строка client, server или *")),
+        }
+        if !checked.insert(config) { continue; }
+        let scope = if environment.is_none() { " без environment" } else { "" };
+        let blocked = || format!("mixins[{i}]{scope} требует Mixin на сервере, это пока не поддерживается");
+        let Some(archive) = jar.as_deref_mut() else { return Err(blocked()); };
+        if checked.len() > 64 || config.len() > 256 || !config.ends_with(".json") {
+            return Err(format!("{} (ожидается до 64 конфигураций JSON с путями до 256 байт)", blocked()));
+        }
+        let data = resource(archive, config, budget.min(MAX_DESCRIPTOR))
+            .map_err(|e| format!("{} ({e})", blocked()))?;
+        budget -= data.len();
+        let text = std::str::from_utf8(&data).map_err(|_| format!("{} ({config}: нужен UTF-8)", blocked()))?;
+        if !mixin::client_only(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("{} ({config}: {e})", blocked()))? {
+            return Err(blocked());
         }
     }
     Ok(())
@@ -401,17 +419,17 @@ fn fabric_json(text: &str) -> Result<Value> {
     Ok(v)
 }
 
-// Поле entrypoints в схеме Fabric 1 необязательно. Без точек входа JAR
-// можно предложить в качестве библиотеки, но нельзя запускать как мод.
-pub(crate) fn child_ids(text: &str) -> Result<Vec<String>> {
+pub(crate) fn child_ids(text: &str) -> Result<(Vec<String>, String)> {
     let v = fabric_json(text.trim_start_matches('\u{feff}'))?;
     if !libraries(v.get("jars"))?.is_empty() { return Err("второй уровень jars в контейнере Fabric".into()); }
     let id = scalar(&v, "id")?;
     validate_fabric_id(&id)?;
     let aliases = provides(v.get("provides"), &id)?;
-    Ok(std::iter::once(id).chain(aliases.iter().map(ToString::to_string)).collect())
+    Ok((std::iter::once(id).chain(aliases.iter().map(ToString::to_string)).collect(), scalar(&v, "version")?))
 }
 
+// Поле entrypoints в схеме Fabric 1 необязательно. Без точек входа JAR
+// можно предложить в качестве библиотеки или контейнера.
 fn passive_manifest(jar: &mut Jar<'_>) -> Result<Option<Value>> {
     if jar.index_for_name("fabric.mod.json").is_none() { return Ok(None); }
     if jar.index_for_name("plugin.yml").is_some() {
@@ -433,30 +451,55 @@ fn passive_json(text: &str) -> Result<Option<Value>> {
 
 pub(crate) fn library(jar: &mut Jar<'_>) -> Result<Option<Descriptor>> {
     let Some(v) = passive_manifest(jar)? else { return Ok(None) };
-    let (descriptor, nested) = fabric_fields(&v, true, &crate::Libraries::default(), &mut Vec::new())?;
+    let (descriptor, nested) = fabric_fields(&v, true, &crate::Libraries::default(), &mut Vec::new(), Some(jar))?;
     if !nested.is_empty() { return Err("внешняя библиотека не должна требовать вложенных JAR".into()); }
     Ok(Some(descriptor))
 }
 
-pub(crate) fn bundle(jar: &mut Jar<'_>) -> Result<Option<(Descriptor, Vec<String>)>> {
-    let Some(v) = passive_manifest(jar)? else { return Ok(None) };
-    bundle_fields(&v)
+pub(crate) struct Bundle {
+    pub root: Descriptor,
+    pub paths: Vec<String>,
+    pub child_requires: Map<String, Value>,
 }
 
-fn bundle_fields(v: &Value) -> Result<Option<(Descriptor, Vec<String>)>> {
+pub(crate) fn bundle(jar: &mut Jar<'_>) -> Result<Option<Bundle>> {
+    let Some(mut v) = passive_manifest(jar)? else { return Ok(None) };
+    // У оболочки с единственным модом можно проверить зависимость по его
+    // описанию. Других точек входа у неё нет: отказ мода остановит всю группу.
+    // Не публикуем найденный id как доступную библиотеку для остальных модов.
+    let mut child_requires = Map::new();
+    if v["jars"].as_array().is_some_and(|j| j.len() == 1) && v["depends"].is_object() {
+        let primary = scalar(&v, "id")?;
+        let aliases = provides(v.get("provides"), &primary)?;
+        if let Some(deps) = v["depends"].as_object_mut() {
+            for (id, req) in std::mem::take(deps) {
+                if matches!(id.as_str(), "minecraft" | "java" | "fabricloader") || crate::version::fabric_api_module(&id)
+                    || id == primary || aliases.iter().any(|a| a.as_ref() == id) {
+                    deps.insert(id, req);
+                } else {
+                    validate_fabric_id(&id)?;
+                    child_requires.insert(id, req);
+                }
+            }
+        }
+    }
+    Ok(bundle_fields(&v, Some(jar))?.map(|(root, paths)| Bundle { root, paths, child_requires }))
+}
+
+fn bundle_fields(v: &Value, jar: Option<&mut Jar<'_>>) -> Result<Option<(Descriptor, Vec<String>)>> {
     if v.get("jars").is_none_or(|j| j.as_array().is_some_and(Vec::is_empty)) {
         return Ok(None);
     }
     // Вложенные моды пока не могут удовлетворять зависимости контейнера.
-    fabric_fields(v, true, &crate::Libraries::default(), &mut Vec::new()).map(Some)
+    fabric_fields(v, true, &crate::Libraries::default(), &mut Vec::new(), jar).map(Some)
 }
 
 #[cfg(test)]
 fn fabric(text: &str) -> Result<(Descriptor, Vec<String>)> {
-    fabric_fields(&fabric_json(text)?, false, &crate::Libraries::default(), &mut Vec::new())
+    fabric_fields(&fabric_json(text)?, false, &crate::Libraries::default(), &mut Vec::new(), None)
 }
 
-fn fabric_fields(v: &Value, library: bool, available: &crate::Libraries, required: &mut Vec<usize>)
+fn fabric_fields(v: &Value, library: bool, available: &crate::Libraries, required: &mut Vec<usize>, jar: Option<&mut Jar<'_>>)
     -> Result<(Descriptor, Vec<String>)> {
     let name = scalar(v, "id")?;
     validate_fabric_id(&name)?;
@@ -470,7 +513,7 @@ fn fabric_fields(v: &Value, library: bool, available: &crate::Libraries, require
         _ => return Err("неподдерживаемое поле environment мода Fabric".into()),
     }
     let libraries = libraries(v.get("jars"))?;
-    check_mixins(v.get("mixins"))?;
+    check_mixins(v.get("mixins"), jar)?;
     // У accessWidener нет допустимой пустой формы. Для словарей разрешаем
     // только отсутствие поля или пустой объект, без подмены на null и [].
     if v.get("accessWidener").is_some() {
@@ -558,7 +601,7 @@ pub(crate) fn read(jar: &mut Jar<'_>, kind: Kind, available: &crate::Libraries, 
     let text = text.trim_start_matches('\u{feff}');
     match kind {
         Kind::Bukkit => Ok((bukkit(text)?, Vec::new())),
-        Kind::Fabric => fabric_fields(&fabric_json(text)?, false, available, required),
+        Kind::Fabric => fabric_fields(&fabric_json(text)?, false, available, required, Some(jar)),
     }
 }
 
@@ -590,16 +633,16 @@ mod tests {
         v["entrypoints"] = json!({});
         for _ in 0..2 {
             let root = passive_json(&v.to_string()).unwrap().unwrap();
-            let (desc, paths) = bundle_fields(&root).unwrap().unwrap();
+            let (desc, paths) = bundle_fields(&root, None).unwrap().unwrap();
             assert_eq!(desc.info.name, "container");
             assert!(desc.entries.is_empty());
             assert_eq!(paths, ["second.jar", "first.jar"]);
             v.as_object_mut().unwrap().remove("entrypoints");
         }
         v["jars"] = json!([]);
-        assert!(bundle_fields(&v).unwrap().is_none());
+        assert!(bundle_fields(&v, None).unwrap().is_none());
         v.as_object_mut().unwrap().remove("jars");
-        assert!(bundle_fields(&v).unwrap().is_none());
+        assert!(bundle_fields(&v, None).unwrap().is_none());
     }
 
     #[test]
@@ -613,7 +656,7 @@ mod tests {
         ] {
             let mut v = root.clone();
             v[key] = value;
-            assert!(bundle_fields(&v).is_err(), "{v}");
+            assert!(bundle_fields(&v, None).is_err(), "{v}");
         }
     }
 
