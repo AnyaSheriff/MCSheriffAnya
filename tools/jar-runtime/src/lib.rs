@@ -33,6 +33,12 @@ type Jar<'a> = ZipArchive<Cursor<&'a [u8]>>;
 
 /// Размер внешнего файла. Записи и классы считаем вместе с библиотеками.
 pub const MAX_JAR: usize = 16 * 1024 * 1024;
+// В основном архиве Fabric могут лежать крупные ресурсы клиента. Для них
+// расширяем только пределы файла и индекса, не объём читаемого кода.
+pub fn jar_limit(kind: Kind) -> usize {
+    match kind { Kind::Fabric => 32 * 1024 * 1024, Kind::Bukkit => MAX_JAR }
+}
+const FABRIC_ENTRIES: usize = 16_384;
 const MAX_DESCRIPTOR: usize = 32 * 1024;
 const MAX_CLASSES: usize = 128;
 const MAX_CLASS: usize = 256 * 1024;
@@ -41,7 +47,7 @@ const MAX_ENTRIES: usize = 4096;
 
 // PKWARE APPNOTE §4.3.12 и §4.3.16. Проверяем размер обычного каталога
 // ZIP до выделения его индекса. В пределах наших лимитов ZIP64 не нужен.
-fn directory_count(bytes: &[u8]) -> Result<usize> {
+fn directory_count(bytes: &[u8], limit: usize) -> Result<usize> {
     const BAD: &str = "не читается JAR (ожидается одиночный архив ZIP32)";
     let tail = &bytes[bytes.len().saturating_sub(22 + u16::MAX as usize)..];
     let i = tail.windows(4).rposition(|sig| sig == b"PK\x05\x06").ok_or(BAD)?;
@@ -49,7 +55,7 @@ fn directory_count(bytes: &[u8]) -> Result<usize> {
     let short = |n| u16::from_le_bytes([end[n], end[n+1]]) as usize;
     let word = |n| u32::from_le_bytes([end[n], end[n+1], end[n+2], end[n+3]]) as usize;
     let count = short(10);
-    if count > MAX_ENTRIES { return Err("слишком много записей в JAR".into()); }
+    if count > limit { return Err("слишком много записей в JAR вместе с библиотеками".into()); }
     let start = word(16);
     let length = word(12);
     if short(4) != 0 || short(6) != 0 || short(8) != count || i + 22 + short(20) != tail.len()
@@ -60,11 +66,17 @@ fn directory_count(bytes: &[u8]) -> Result<usize> {
 }
 
 fn archive(bytes: &[u8], entries_left: usize) -> Result<Jar<'_>> {
-    if bytes.len() > MAX_JAR {
-        return Err("JAR больше 16 МиБ".into());
-    }
-    let count = directory_count(bytes)?;
-    if count > entries_left { return Err("слишком много записей в JAR вместе с библиотеками".into()); }
+    bounded_archive(bytes, MAX_JAR, entries_left.min(MAX_ENTRIES))
+}
+
+fn root_archive(bytes: &[u8], kind: Kind) -> Result<Jar<'_>> {
+    let entries = if kind == Kind::Fabric { FABRIC_ENTRIES } else { MAX_ENTRIES };
+    bounded_archive(bytes, jar_limit(kind), entries)
+}
+
+fn bounded_archive(bytes: &[u8], limit: usize, entries_left: usize) -> Result<Jar<'_>> {
+    if bytes.len() > limit { return Err(format!("JAR больше {} МиБ", limit >> 20)); }
+    let count = directory_count(bytes, entries_left)?;
     let jar = ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("не читается JAR ({e})"))?;
     // Индекс zip адресует файлы по имени. Если две записи заняли одно
     // имя, разные загрузчики могли бы увидеть разные версии описания.

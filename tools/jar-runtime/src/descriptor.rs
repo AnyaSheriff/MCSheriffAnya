@@ -336,7 +336,9 @@ fn provides(field: Option<&Value>, primary: &str) -> Result<Arc<[Text]>> {
 fn libraries(field: Option<&Value>) -> Result<Vec<String>> {
     let Some(field) = field else { return Ok(Vec::new()) };
     let entries = field.as_array().ok_or("поле jars должно быть массивом")?;
-    if entries.len() > 16 { return Err("в поле jars больше 16 библиотек".into()); }
+    // У каждого файла должен быть хотя бы один класс. Общие лимиты на
+    // число классов, размер кода и распакованные библиотеки остаются в loader.
+    if entries.len() > 64 { return Err("в поле jars больше 64 библиотек".into()); }
     let mut paths = Vec::new();
     for item in entries {
         let entry = item.as_object().filter(|o| o.len() == 1)
@@ -750,8 +752,12 @@ mod tests {
             v["jars"] = jars;
             assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("jars")));
         }
-        v["jars"] = Value::Array((0..17).map(|i| json!({"file":format!("{i}.jar")})).collect());
-        assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("16")));
+        for count in [17, 64] {
+            v["jars"] = Value::Array((0..count).map(|i| json!({"file":format!("{i}.jar")})).collect());
+            assert_eq!(fabric(&v.to_string()).unwrap().1.len(), count);
+        }
+        v["jars"] = Value::Array((0..65).map(|i| json!({"file":format!("{i}.jar")})).collect());
+        assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("64")));
     }
 
     #[test]

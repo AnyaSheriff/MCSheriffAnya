@@ -69,7 +69,7 @@ fn collect<'a>(jar: &mut Jar<'_>, library: Option<&'a str>, mode: Mode,
 
 pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode, available: &crate::Libraries)
     -> Result<(Descriptor, BTreeMap<Text, Class>)> {
-    let mut jar = archive(bytes, MAX_ENTRIES)?;
+    let mut jar = crate::root_archive(bytes, kind)?;
     let mut required = Vec::new();
     let (descriptor, libraries) = descriptor::read(&mut jar, kind, available, &mut required)?;
     let mut classes = BTreeMap::new();
@@ -77,7 +77,9 @@ pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode, available: &crate::Libr
     let mut sources = BTreeMap::new();
     let mut code_left = MAX_CODE;
     collect(&mut jar, None, mode, &mut sources, &mut code_left)?;
-    let mut entries_left = MAX_ENTRIES - jar.len();
+    // У групп с библиотеками прежний общий предел. Большой одиночный
+    // архив не получает дополнительного места для вложенных записей.
+    let mut entries_left = MAX_ENTRIES.saturating_sub(jar.len());
     let mut bytes_left = MAX_LIBRARY_BYTES;
     for name in &libraries {
         let context = |e: String| format!("jars {name} ({e})");

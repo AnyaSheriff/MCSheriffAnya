@@ -77,7 +77,13 @@ impl<'a> Term<'a> {
             .unwrap_or((Op::Equal, token));
         // Разбираем сборку первой, поскольку в её имени возможен дефис.
         let (version, _) = split_suffix(body, '+')?;
-        let (core, prerelease) = split_suffix(version, '-')?;
+        // В границах Fabric встречается «>=1.21.11- <1.21.12-»: пустой
+        // суффикс идёт перед любым предварительным выпуском этого номера.
+        // Не принимаем такое сокращение за версию самой библиотеки.
+        let (core, prerelease) = if matches!(op, Op::Less | Op::LessEqual | Op::Greater | Op::GreaterEqual)
+            && let Some(number) = body.strip_suffix('-').filter(|s| !s.contains(['-', '+'])) {
+            (number, Some(""))
+        } else { split_suffix(version, '-')? };
         let mut bound = [0; 8];
         let mut prefix = None;
         for (i, part) in core.split('.').enumerate() {
@@ -319,6 +325,21 @@ mod tests {
         assert!(supports("fabricloader", &json!("~0.18.3")));
         assert!(!supports("fabricloader", &json!("~0.17.3")));
         assert!(!supports("fabricloader", &json!("^0.18.5")));
+    }
+
+    #[test]
+    fn empty_prerelease_bounds_cover_exactly_one_release_series() {
+        let range = serde_json::json!(">=1.21.11- <1.21.12-");
+        assert!(supports("minecraft", &range));
+        for version in ["1.21.11-0", "1.21.11-alpha.1", "1.21.11", "1.21.11+build"] {
+            assert!(supports_library(version, &range), "{version}");
+        }
+        for version in ["1.21.10", "1.21.11-", "1.21.12-0", "1.21.12-beta", "1.21.12", "26.3"] {
+            assert!(!supports_library(version, &range), "{version}");
+        }
+        for bad in ["1.21.11-", "=1.21.11-", ">=1.x-", ">=-", ">=1.21.11-+build", ">=1.21.12- <26.3-"] {
+            assert!(!supports("minecraft", &serde_json::json!(bad)), "{bad}");
+        }
     }
 
     #[test]

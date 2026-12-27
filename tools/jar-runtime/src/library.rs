@@ -28,7 +28,7 @@ impl Libraries {
     /// Возвращает None для обычного мода. Никаких внешних файлов или кода
     /// на этом этапе не требуется. До успеха все имена остаются свободными.
     pub fn register(&mut self, bytes: Vec<u8>) -> Result<Option<FabricMod>> {
-        let mut jar = archive(&bytes, MAX_ENTRIES)?;
+        let mut jar = crate::root_archive(&bytes, crate::Kind::Fabric)?;
         let Some(info) = descriptor::library(&mut jar)? else { return Ok(None) };
         if self.items.len() >= 64 || bytes.len() > MAX_JAR - self.size || jar.len() > MAX_ENTRIES - self.entries {
             return Err("общий лимит внешних библиотек Fabric (64 файла, 16 МиБ, 4096 записей)".into());

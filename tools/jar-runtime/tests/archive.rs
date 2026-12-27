@@ -36,6 +36,26 @@ fn metadata_is_not_execution_or_even_proof_of_a_loadable_class() {
 }
 
 #[test]
+fn fabric_resources_do_not_raise_the_library_or_code_limits() {
+    let names: Vec<_> = (0..16_384).map(|i| format!("assets/test/{i}")).collect();
+    let mut entries = vec![("fabric.mod.json", MOD.as_bytes())];
+    entries.extend(names.iter().map(|name| (name.as_str(), &[][..])));
+    assert!(inspect(Fabric, &zip(&entries)).unwrap_err().contains("много записей"));
+    entries.pop();
+    let packed = zip(&entries);
+    assert_eq!(inspect(Fabric, &packed).unwrap().name, "good");
+    assert!(check(Fabric, &packed).unwrap_err().contains("128 классов"));
+    assert!(inspect(Bukkit, &packed).unwrap_err().contains("много записей"));
+    entries.truncate(4097);
+    entries[0].1 = br#"{"schemaVersion":1,"id":"good","version":"1"}"#;
+    assert!(mcsa_jar::Libraries::default().register(zip(&entries)).unwrap_err().contains("лимит внешних"));
+    let packed = zip(&[("fabric.mod.json", MOD.as_bytes()), ("assets/resource", &vec![0; MAX_JAR])]);
+    assert!(inspect(Fabric, &packed).is_ok());
+    assert!(inspect(Bukkit, &packed).unwrap_err().contains("16 МиБ"));
+    assert!(inspect(Fabric, &vec![0; mcsa_jar::jar_limit(Fabric) + 1]).unwrap_err().contains("32 МиБ"));
+}
+
+#[test]
 fn ambiguous_entries_and_truncated_directories_are_rejected() {
     let mut duplicate = zip(&[("plugin.yml", PLUGIN), ("plugin.ym2", b"bad")]);
     for pos in 0..duplicate.len() - 9 {
@@ -99,6 +119,22 @@ fn with_libraries(names: &[&str], files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut entries = vec![("fabric.mod.json", doc.as_bytes())];
     entries.extend_from_slice(files);
     zip(&entries)
+}
+
+#[test]
+fn many_small_libraries_share_one_budget_and_validate_the_last_entry() {
+    let paths: Vec<_> = (0..64).map(|i| format!("lib/{i}.jar")).collect();
+    let mut children: Vec<_> = (0..64).map(|i| zip(&[(&format!("probe/C{i}.class"), b"")])).collect();
+    let pack = |children: &[Vec<u8>]| {
+        let names: Vec<_> = paths.iter().map(String::as_str).collect();
+        let files: Vec<_> = names.iter().copied().zip(children.iter().map(Vec::as_slice)).collect();
+        with_libraries(&names, &files)
+    };
+    assert_eq!(inspect(Fabric, &pack(&children)).unwrap().name, "good");
+    children[63] = children[0].clone();
+    assert!(inspect(Fabric, &pack(&children)).unwrap_err().contains("повтор класса"));
+    children[63] = zip(&[("fabric.mod.json", MOD.as_bytes())]);
+    assert!(inspect(Fabric, &pack(&children)).unwrap_err().contains("вложенные моды"));
 }
 
 #[test]

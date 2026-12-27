@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mcsa_jar::{Action, Actor, ActorKind, Block, BukkitEvent, Dispatch, FabricMod, FabricPhase, FabricStartup,
-    Info, Kind, MAX_JAR, Output, Plugin, Priority, TickPart};
+    Info, Kind, Output, Plugin, Priority, TickPart};
 
 use super::{Crash, Host, InsideGuard, Outcome, PLUGINS_DIR, PlayerView, Stats, Verdict};
 use crate::plugins::api::{self, mcsa::api::types as wit};
@@ -63,13 +63,14 @@ impl Candidate {
 
     fn bytes(&self) -> Result<Vec<u8>, String> {
         let metadata = self.path.symlink_metadata().map_err(|e| e.to_string())?;
-        if !metadata.is_file() || metadata.len() > MAX_JAR as u64 {
-            return Err("нужен обычный JAR до 16 МиБ".into());
+        let limit = mcsa_jar::jar_limit(self.kind);
+        if !metadata.is_file() || metadata.len() > limit as u64 {
+            return Err(format!("нужен обычный JAR до {} МиБ", limit >> 20));
         }
-        let mut bytes = Vec::new();
-        fs::File::open(&self.path).map_err(|e| e.to_string())?.take(MAX_JAR as u64 + 1)
+        let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
+        fs::File::open(&self.path).map_err(|e| e.to_string())?.take(limit as u64 + 1)
             .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_JAR { return Err("слишком большой JAR".into()); }
+        if bytes.len() > limit { return Err("слишком большой JAR".into()); }
         Ok(bytes)
     }
 }
