@@ -4,7 +4,7 @@ import subprocess
 import sys
 import unittest
 
-from preview_command import Refusal, preview
+from preview_command import Refusal, preview, preview_chat
 
 
 # Искусственный вход для проверки разбора, не исполняется.
@@ -24,6 +24,22 @@ public final class Test implements Mod {
 
 
 class PreviewTests(unittest.TestCase):
+    def test_chat_pass_and_limit(self):
+        source = SOURCE.replace('ctx.onStart(() -> { ctx.log("start"); });',
+                                'ctx.onChat(c -> { ctx.log(c.message() + c.message()); });')
+        part = '🌲' * 16384
+        self.assertEqual(preview_chat(source, 'A', 'id', part), {
+            'event': 'onChat', 'cancelled': False,
+            'actions': [{'operation': 'log', 'text': part * 2}]})
+        with self.assertRaisesRegex(ValueError, '128 КиБ'):
+            preview_chat(source, 'A', 'id', part + 'x')
+
+    def test_chat_cancel_continues(self):
+        source = SOURCE.replace('ctx.onStart(() -> { ctx.log("start"); });',
+                                'ctx.onChat(c -> { c.cancel(); ctx.log(c.message()); });')
+        self.assertEqual(preview_chat(source, 'A', 'id', '')['actions'],
+                         [{'operation': 'cancel'}, {'operation': 'log', 'text': ''}])
+
     def test_permission_before_actions(self):
         with self.assertRaisesRegex(ValueError, 'нужен уровень 2, указан 1'):
             preview(SOURCE, 'say', 'Console', ['x' * 131073], level=1)
@@ -72,6 +88,55 @@ class PreviewTests(unittest.TestCase):
 
 
 class PreviewCliTests(unittest.TestCase):
+    def welcome(self, mode, *extra):
+        return subprocess.run([sys.executable, '-B', 'preview_command.py', mode,
+                               'fixtures/welcome/Welcome.java', 'Аня', 'id-1', *extra],
+                              cwd=Path(__file__).resolve().parent, capture_output=True, encoding='utf-8')
+
+    def test_join_order_and_recipient(self):
+        result = self.welcome('--join')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {'event': 'onJoin', 'actions': [
+            {'operation': 'message', 'recipient': 'id-1', 'text': 'mod:join:1:Аня'},
+            {'operation': 'message', 'recipient': 'id-1', 'text': 'mod:join:2:id-1'}]})
+
+    def test_quit_only(self):
+        result = self.welcome('--quit')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {'event': 'onQuit', 'actions': [
+            {'operation': 'broadcast', 'text': 'mod:quit:Аня'}]})
+
+    def test_event_modes_reject_extra_arguments(self):
+        for extra in ['--join', '--chat', 'message']:
+            self.assertEqual(self.welcome('--quit', extra).returncode, 2)
+
+    def chat(self, *messages, fixture='chat/ChatAudit.java', options=()):
+        return subprocess.run([sys.executable, '-B', 'preview_command.py', '--chat', *options,
+                               '--', 'fixtures/' + fixture, 'Аня', 'id-1', *messages],
+                              cwd=Path(__file__).resolve().parent, capture_output=True, encoding='utf-8')
+
+    def test_chat_fixture(self):
+        result = self.chat('- два слова 🌲')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            'event': 'onChat', 'cancelled': True, 'actions': [
+                {'operation': 'broadcast', 'text': 'chat:first:Аня:- два слова 🌲'},
+                {'operation': 'cancel'},
+                {'operation': 'broadcast', 'text': 'chat:second:id-1:- два слова 🌲'},
+                {'operation': 'cancel'}]})
+
+    def test_chat_without_handlers(self):
+        result = self.chat('', fixture='command/CommandAudit.java')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout),
+                         {'event': 'onChat', 'cancelled': False, 'actions': []})
+
+    def test_chat_bad_arguments(self):
+        for result in (self.chat(), self.chat('a', 'b'), self.chat('a', options=('--level', '0'))):
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, '')
+            self.assertIn('--chat', result.stderr)
+
     def invoke(self, level, *command):
         root = Path(__file__).resolve().parent
         options = [] if level is None else ['--level', str(level)]
