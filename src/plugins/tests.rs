@@ -398,6 +398,23 @@ fn reload_all_preflights_every_component_and_restarts_each_once() {
 }
 
 #[test]
+fn reload_continues_after_start_failure_but_skips_missing_dependencies() {
+    let root = server_root("reload-partial");
+    assert!(install(&root, "modules", "race-demo", "first", ""));
+    assert!(install(&root, "modules", "chat-filter", "second", ""));
+    assert!(install(&root, "plugins", "chat-filter", "child", "dependencies = [\"second\"]\n"));
+    assert!(install(&root, "plugins", "hello", "independent", ""));
+    let mut host = Host::new(shared(), root.clone()).unwrap();
+    for name in ["first", "second", "child", "independent"] { host.load(name).unwrap(); }
+    // Компонент исправен, но второму модулю нельзя занять уже работающее меню.
+    assert!(install(&root, "modules", "race-demo", "second", ""));
+    let error = host.reload_all_wasm().unwrap_err();
+    assert!(error.contains("другой модуль") && error.contains("child пропущен"), "{error}");
+    assert!(host.is_loaded("first") && !host.is_loaded("second") && !host.is_loaded("child"));
+    assert_eq!(host.run_command(console(), "hello", &[]).unwrap().1, "Привет, Console!");
+}
+
+#[test]
 fn reload_checks_dependents_before_disabling_the_base() {
     let root = server_root("reload-child");
     if !install(&root, "plugins", "hello", "base", "")

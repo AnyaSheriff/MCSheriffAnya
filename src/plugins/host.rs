@@ -812,14 +812,21 @@ impl Host {
 
         let mut done = Vec::new();
 
+        // После disable уже нельзя прерывать всю очередь: из-за одной ошибки
+        // запуска остались бы выключены и независимые плагины.
+        let mut errors = Vec::new();
         for (each, (folder, trusted, manifest, pre)) in order.iter().zip(prepared) {
+            if let Some(missing) = manifest.dependencies.iter().find(|name| !self.wasm_loaded(name)) {
+                errors.push(format!("{each} пропущен: не запущен {missing}"));
+                continue;
+            }
             match self.start_wasm(&folder, trusted, manifest, pre) {
                 Ok(summary) => done.push(summary),
-                Err(error) => return Err(format!("перезагрузка прервана на {each}: {error}")),
+                Err(error) => errors.push(format!("не запущен {each}: {error}")),
             }
         }
 
-        Ok(done)
+        if errors.is_empty() { Ok(done) } else { Err(errors.join("; ")) }
     }
 
     /// Загружает всё, что лежит на диске, в порядке зависимостей. Отчёт —
