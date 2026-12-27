@@ -373,17 +373,15 @@ pub fn adopt_file(old: &Path, new: &Path) -> io::Result<bool> {
 // Прерванная запись не должна выглядеть как готовый профиль при следующем входе.
 // Обычный rename мог бы заменить файл, созданный параллельным входом.
 fn publish_profile(new: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<bool> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let temp = new.with_extension(format!("adopt-{}-{id}", std::process::id()));
-    let mut fresh = fs::File::create_new(&temp)?;
+    let (temp, mut fresh) = create_pending(new)?;
     let written = write(&mut fresh).and_then(|()| fresh.sync_all());
     drop(fresh);
-    let published = written.and_then(|()| publish_without_replacing(&temp, new));
-    if !matches!(published, Ok(true)) && let Err(error) = fs::remove_file(&temp) {
-        log_warn!("Не удалось удалить временный файл игрока {}: {}", temp.display(), error);
+    if let Err(error) = written {
+        discard_pending(&temp);
+        return Err(error);
     }
+    let published = publish_without_replacing(&temp, new);
+    if !matches!(published, Ok(true)) { discard_pending(&temp); }
     match published {
         Ok(_) => {
             if let Some(parent) = new.parent() { crate::world::region::sync_directory(parent); }
@@ -391,6 +389,28 @@ fn publish_profile(new: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<(
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && ordinary_file(new, false)? => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+// Одновременные сохранения не должны писать в один файл даже после rename.
+fn create_pending(path: &Path) -> io::Result<(PathBuf, fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("{}-{id}.tmp", std::process::id()));
+        match fs::File::create_new(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "заняты временные имена профиля"))
+}
+
+fn discard_pending(temp: &Path) {
+    if let Err(error) = fs::remove_file(temp) {
+        log_warn!("Не удалось удалить временный файл игрока {}: {}", temp.display(), error);
     }
 }
 
@@ -682,20 +702,27 @@ fn take<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
 pub fn save(directory: &Path, uuid: &[u8; 16], data: &PlayerData) -> io::Result<()> {
     let path = path_for(directory, uuid);
     let out = encode(data)?;
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, &out)?;
-    fs::rename(&temporary, &path)
+    replace_profile(&path, &out)
 }
 
 /// Проверяет всё дерево до открытия временного файла.
 pub fn save_for_catalog(directory: &Path, uuid: &[u8; 16], data: &PlayerData, catalog: Catalog) -> io::Result<()> {
     let out = encode_for_catalog(data, catalog)?;
     let path = path_for(directory, uuid);
-    let temporary = path.with_extension("tmp");
-    ordinary_file(&path, false)?;
-    ordinary_file(&temporary, true)?;
-    fs::write(&temporary, out)?;
-    fs::rename(temporary, path)
+    replace_profile(&path, &out)
+}
+
+fn replace_profile(path: &Path, out: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    ordinary_file(path, false)?;
+    // Сохраняем проверку старого имени из предыдущих версий сервера.
+    ordinary_file(&path.with_extension("tmp"), true)?;
+    let (temp, mut fresh) = create_pending(path)?;
+    let written = fresh.write_all(out);
+    drop(fresh);
+    let result = written.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() { discard_pending(&temp); }
+    result
 }
 
 fn encode_for_catalog(data: &PlayerData, catalog: Catalog) -> io::Result<Vec<u8>> {
@@ -879,6 +906,26 @@ mod tests {
         assert_eq!(fs::read(&new).unwrap(), bytes);
         let loaded = load_checked_for_catalog(&root, &uuid, Catalog::new(Profile::Preview26_3)).unwrap().unwrap();
         assert_eq!(loaded.inventory.slot(36), Some(crate::inventory::Stack::new(1, 17)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overlapping_saves_keep_the_published_inventory_intact() {
+        use std::io::Write;
+        let root = test_directory("overlap");
+        let uuid = [7; 16];
+        let path = path_for(&root, &uuid);
+        let (temp, mut first) = create_pending(&path).unwrap();
+        first.write_all(b"partial").unwrap();
+        let runtime = Catalog::new(Profile::Preview26_3);
+        let current = sample();
+        save_for_catalog(&root, &uuid, &current, runtime).unwrap();
+        first.write_all(b"still writing").unwrap();
+        drop(first);
+        assert_eq!(fs::read(&temp).unwrap(), b"partialstill writing");
+        assert_eq!(fs::read(&path).unwrap(), encode_for_catalog(&current, runtime).unwrap());
+        discard_pending(&temp);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 
