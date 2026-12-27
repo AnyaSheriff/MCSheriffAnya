@@ -1940,7 +1940,7 @@ impl World {
                 WorldKind::Normal => {
                     let mut terrain = Terrain::new(seed, Style::Vanilla).with_preview(preview);
                     if preview && !level.new {
-                        terrain.gentle_hills = level.gentle_hills;
+                        terrain.hills = level.hills;
                         terrain.edges = terrain_edges::load(&storage, seed, level.ridges)?;
                     }
                     Generator::Normal(terrain)
@@ -4258,8 +4258,10 @@ impl World {
         {
             let version = if terrain.edges.is_some() { "blended" } else { "current" };
             text.push_str(&format!("ridges-0.2.12 = {version}\n"));
-            if terrain.gentle_hills {
-                text.push_str("gentle-hills = true\n");
+            match terrain.hills {
+                terrain::Hills::Legacy => {},
+                terrain::Hills::Gentle => text.push_str("gentle-hills = true\n"),
+                terrain::Hills::Broad => text.push_str("gentle-hills = broad\n"),
             }
         }
 
@@ -6003,7 +6005,7 @@ struct Level {
     ridges: Option<terrain_edges::Ridges>,
 
     /// У миров без этой метки сохраняем прежние склоны независимо от версии хребтов.
-    gentle_hills: bool,
+    hills: terrain::Hills,
 
     /// Места, ждущие своего такта.
     waiting: Vec<SavedTick>,
@@ -6243,7 +6245,7 @@ impl Level {
             seed: None,
             kind: None,
             ridges: None,
-            gentle_hills: false,
+            hills: terrain::Hills::Legacy,
             waiting: Vec::new(),
             moving: Vec::new(),
             cargo: Vec::new(),
@@ -6280,7 +6282,12 @@ fn read_level(path: &Path) -> Result<Option<Level>, String> {
             "time-offset" => level.time_offset = value.parse().unwrap_or(0),
             "seed" => level.seed = value.parse().ok(),
             "type" => level.kind = Some(WorldKind::from_setting(value)),
-            "gentle-hills" => level.gentle_hills = value.parse().map_err(|_| "неизвестный вариант склонов")?,
+            "gentle-hills" => level.hills = match value {
+                "false" => terrain::Hills::Legacy,
+                "true" => terrain::Hills::Gentle,
+                "broad" => terrain::Hills::Broad,
+                _ => return Err("неизвестный вариант склонов".into()),
+            },
             "ridges-0.2.12" => level.ridges = Some(match value {
                 "current" => terrain_edges::Ridges::Current,
                 "blended" => terrain_edges::Ridges::Blended,
@@ -7500,20 +7507,27 @@ mod safety_tests {
             t.generation_profile()
         };
         let fresh = profile(&open());
-        assert_eq!(fresh & 16, 16);
+        assert_eq!(fresh & 48, 32);
         assert_eq!(profile(&open()), fresh);
         let saved = fs::read_to_string(&level).unwrap();
-        assert!(saved.contains("gentle-hills = true\n"));
+        assert!(saved.contains("gentle-hills = broad\n"));
         assert!(saved.contains("ridges-0.2.12 = current\n"));
 
+        fs::write(&level, saved.replace("gentle-hills = broad", "gentle-hills = true")).unwrap();
+        let gentle = open();
+        assert_eq!(profile(&gentle), fresh ^ 48);
+        gentle.save_level();
+        drop(gentle);
+        assert_eq!(profile(&open()), fresh ^ 48);
+
         // Мир 0.2.12: хребты уже новые, склоны ещё прежние.
-        fs::write(&level, saved.replace("gentle-hills = true\n", "")).unwrap();
+        fs::write(&level, saved.replace("gentle-hills = broad\n", "")).unwrap();
         let old = open();
-        assert_eq!(profile(&old), fresh ^ 16);
+        assert_eq!(profile(&old), fresh ^ 32);
         old.save_level();
         drop(old);
         assert!(!fs::read_to_string(&level).unwrap().contains("gentle-hills"));
-        assert_eq!(profile(&open()), fresh ^ 16);
+        assert_eq!(profile(&open()), fresh ^ 32);
         fs::remove_dir_all(&path).unwrap();
     }
 
@@ -7556,11 +7570,11 @@ mod safety_tests {
             let previous = fs::read_to_string(&level).unwrap();
             assert!(previous.contains("ridges-0.2.12 = current"));
             fs::write(&level, previous.replace("ridges-0.2.12 = current\n", "")
-                .replace("gentle-hills = true\n", "")).unwrap();
+                .replace("gentle-hills = broad\n", "")).unwrap();
             let mut upgraded = open().unwrap();
             let blended = profile(&upgraded);
-            assert_ne!(blended, plain & !16);
-            assert_eq!(blended & 24, 8, "контур не должен занимать бит пологих склонов");
+            assert_ne!(blended, plain & !48);
+            assert_eq!(blended & 56, 8, "контур не должен занимать биты профиля склонов");
             assert_eq!(plain & 7, blended & 7);
             let snapshot = fs::read(&contour).unwrap();
             let source = upgraded.source();

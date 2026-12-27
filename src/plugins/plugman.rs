@@ -55,13 +55,14 @@ pub fn run(args: &[String], source: &Source, shared: &Shared) -> Answer {
         ("load", Some(name)) => host.load(name).map(|summary| format!("Загружен {summary}")),
         ("unload", Some(name)) => host.unload(name),
         ("reload", Some("all")) => {
-            let names: Vec<String> = host.loaded.iter().map(|plugin| plugin.manifest.name.clone())
-                .chain(host.jars.iter().map(|j| j.info().name.clone())).collect();
-            let mut done = 0;
+            let names: Vec<String> = host.jars.iter().map(|j| j.info().name.clone()).collect();
             let mut errors = Vec::new();
+            let mut done = match host.reload_all_wasm() {
+                Ok(loaded) => loaded.len(),
+                Err(error) => { errors.push(error); 0 }
+            };
 
             for name in names {
-                // Уже перезагруженный вместе с основой пропускаем.
                 if !host.is_loaded(&name) {
                     continue;
                 }

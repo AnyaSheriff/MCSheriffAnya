@@ -367,16 +367,51 @@ fn ordinary_file(path: &Path, in_place: bool) -> io::Result<bool> {
 pub fn adopt_file(old: &Path, new: &Path) -> io::Result<bool> {
     if ordinary_file(new, false)? || !ordinary_file(old, false)? { return Ok(false); }
     let mut previous = fs::File::open(old)?;
-    let mut fresh = match fs::File::create_new(new) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-        result => result?,
-    };
-    if let Err(e) = io::copy(&mut previous, &mut fresh).and_then(|_| fresh.sync_all()) {
-        drop(fresh);
-        let _ = fs::remove_file(new);
-        return Err(e);
+    publish_profile(new, |fresh| io::copy(&mut previous, fresh).map(|_| ()))
+}
+
+// Прерванная запись не должна выглядеть как готовый профиль при следующем входе.
+// Обычный rename мог бы заменить файл, созданный параллельным входом.
+fn publish_profile(new: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<bool> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temp = new.with_extension(format!("adopt-{}-{id}", std::process::id()));
+    let mut fresh = fs::File::create_new(&temp)?;
+    let written = write(&mut fresh).and_then(|()| fresh.sync_all());
+    drop(fresh);
+    let published = written.and_then(|()| publish_without_replacing(&temp, new));
+    if !matches!(published, Ok(true)) && let Err(error) = fs::remove_file(&temp) {
+        log_warn!("Не удалось удалить временный файл игрока {}: {}", temp.display(), error);
     }
-    Ok(true)
+    match published {
+        Ok(_) => {
+            if let Some(parent) = new.parent() { crate::world::region::sync_directory(parent); }
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && ordinary_file(new, false)? => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// true — временное имя уже исчезло при переименовании.
+fn publish_without_replacing(temp: &Path, new: &Path) -> io::Result<bool> {
+    // На Android жёсткие ссылки могут быть запрещены даже внутри каталога приложения.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let from = CString::new(temp.as_os_str().as_bytes())?;
+        let to = CString::new(new.as_os_str().as_bytes())?;
+        // SAFETY: обе строки живы до возврата; флаг RENAME_NOREPLACE = 1.
+        let rc = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, from.as_ptr(),
+            libc::AT_FDCWD, to.as_ptr(), 1u32) };
+        if rc == 0 { return Ok(true); }
+        let error = io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) {
+            return Err(error);
+        }
+    }
+    fs::hard_link(temp, new).map(|()| false)
 }
 
 /// Причина отказа, которую нельзя заменить входом с пустыми данными.
@@ -815,6 +850,50 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         assert_eq!(load_checked_for_catalog(&root, &uuid, Catalog::new(Profile::Preview26_3)), Err(LoadError::InvalidData));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn identity_copy_failure_leaves_retryable_profile() {
+        use std::io::Write;
+        let root = test_directory("identity-retry");
+        let old = path_for(&root, &[3; 16]);
+        let uuid = [4; 16];
+        let new = path_for(&root, &uuid);
+        let bytes = super::incompatible_tests::RELEASED_V9;
+        // Ошибка проверки старого пути не равнозначна отсутствию профиля.
+        fs::create_dir(&old).unwrap();
+        assert!(adopt_file(&old, &new).is_err());
+        assert!(!new.try_exists().unwrap());
+        fs::remove_dir(&old).unwrap();
+        fs::write(&old, bytes).unwrap();
+        let failure = publish_profile(&new, |file| {
+            file.write_all(&bytes[..8])?;
+            assert!(!new.try_exists()?);
+            Err(io::ErrorKind::WriteZero.into())
+        });
+        assert_eq!(failure.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert!(adopt_file(&old, &new).unwrap());
+        assert_eq!(fs::read(&old).unwrap(), bytes);
+        assert_eq!(fs::read(&new).unwrap(), bytes);
+        let loaded = load_checked_for_catalog(&root, &uuid, Catalog::new(Profile::Preview26_3)).unwrap().unwrap();
+        assert_eq!(loaded.inventory.slot(36), Some(crate::inventory::Stack::new(1, 17)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn identity_copy_never_replaces_concurrent_save() {
+        use std::io::Write;
+        let root = test_directory("identity-concurrent");
+        let new = path_for(&root, &[4; 16]);
+        let copied = publish_profile(&new, |file| {
+            file.write_all(b"old")?;
+            fs::write(&new, b"current")
+        }).unwrap();
+        assert!(!copied);
+        assert_eq!(fs::read(&new).unwrap(), b"current");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -80,9 +80,9 @@ fn encode(seed: i64, regions: &Regions) -> Vec<u8> {
 }
 
 fn cache_key(data: &[u8]) -> u64 {
-    // Бит 3 отличает карту от чистого мира, бит 4 занят профилем холмов.
+    // Бит 3 отличает карту от чистого мира, биты 4–5 заняты профилем холмов.
     let start = data.len() - SUM;
-    (u64::from_be_bytes(data[start..start + 8].try_into().unwrap()) & !31) | 8
+    (u64::from_be_bytes(data[start..start + 8].try_into().unwrap()) & !63) | 8
 }
 
 fn decode(data: &[u8], seed: i64) -> io::Result<Edges> {

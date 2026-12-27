@@ -525,22 +525,20 @@ async fn server(mut settings: config::mcsheriffanya::Settings, first_start: bool
 /// лежат его файл и права. Теперь опознаватель считается из ника — старое
 /// переносим на новый, чтобы игрок не потерял вещи и права. Старый файл не
 /// трогаем: копия, а не перенос.
-fn adopt_old_identity(shared: &Shared, name: &str, sent: &[u8; 16], uuid: &[u8; 16]) {
+fn adopt_old_identity(shared: &Shared, name: &str, sent: &[u8; 16], uuid: &[u8; 16]) -> io::Result<()> {
     if sent == uuid {
-        return;
+        return Ok(());
     }
 
     let directory = &shared.playerdata;
     let old = playerdata::path_for(directory, sent);
     let new = playerdata::path_for(directory, uuid);
 
-    match playerdata::adopt_file(&old, &new) {
-        Ok(true) => log_info!(
+    if playerdata::adopt_file(&old, &new)? {
+        log_info!(
             "Файл игрока {} перенесён на опознаватель {} (был {})",
             name, format_uuid(uuid), format_uuid(sent)
-        ),
-        Ok(false) => {}
-        Err(error) => log_warn!("Не удалось перенести файл игрока {}: {}", name, error),
+        );
     }
 
     shared
@@ -548,6 +546,7 @@ fn adopt_old_identity(shared: &Shared, name: &str, sent: &[u8; 16], uuid: &[u8; 
         .lock()
         .expect("права захвачены другим потоком")
         .adopt(uuid, name);
+    Ok(())
 }
 
 /// Выгоняет всех с сообщением об остановке и ждёт, пока они уйдут (не
@@ -832,8 +831,13 @@ async fn handle_connection_inner(
                 // в online-mode права определяются проверенным UUID.
                 let sent = login.uuid;
                 login.uuid = offline_uuid(&login.username);
-                if password_auth.is_none() {
-                    adopt_old_identity(&shared, &login.username, &sent, &login.uuid);
+                // После ошибки переноса пустой профиль закрыл бы путь к старому сохранению.
+                if password_auth.is_none()
+                    && let Err(error) = adopt_old_identity(&shared, &login.username, &sent, &login.uuid)
+                {
+                    log_warn!("Не удалось перенести файл игрока {}: {}", login.username, error);
+                    send_login_disconnect(&mut socket, "Не удалось перенести данные игрока. Повторите вход позже.").await?;
+                    return Ok(());
                 }
                 None
             };

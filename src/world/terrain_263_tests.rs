@@ -125,25 +125,31 @@ fn humid_hills_keep_ledges_but_reduce_abrupt_drops_for_new_worlds() {
     for (seed, cx, cz, side) in [(SEED, 17, -51, 9), (1_792_939_653_127_071_019, -587, 624, 11)] {
         let fresh = Terrain::new(seed, Style::Vanilla).with_preview(true);
         let mut previous = Terrain::new(seed, Style::Vanilla).with_preview(true);
-        previous.gentle_hills = false;
+        previous.hills = terrain::Hills::Legacy;
         let (x0, z0) = (cx * 16, cz * 16);
         let (x1, z1) = (x0 + side * 16 - 1, z0 + side * 16 - 1);
-        let jumps = |t: &Terrain| {
+        let sample = |t: &Terrain| {
             let grid = t.relief_grid(x0, z0, x1, z1);
             let mut count = 0;
+            let mut peak = MIN_Y;
             for z in z0..=z1 {
                 for x in x0..=x1 {
                     let y = grid.top(x, z);
+                    peak = peak.max(y);
                     if x > x0 && (grid.top(x - 1, z) - y).abs() >= 8 { count += 1; }
                     if z > z0 && (grid.top(x, z - 1) - y).abs() >= 8 { count += 1; }
                 }
             }
-            count
+            (peak, count)
         };
-        let old = jumps(&previous);
-        let new = jumps(&fresh);
+        let (_, old) = sample(&previous);
+        let (peak, new) = sample(&fresh);
         assert!(new > 50 && new * 4 < old * 3, "{cx},{cz}: {old} → {new}");
-        assert_eq!(jumps(&previous), old);
+        assert_eq!(sample(&previous).1, old);
+        // У широкого гребня выше вершина, но меньше обрывов, чем при первом сглаживании.
+        previous.hills = terrain::Hills::Gentle;
+        let (low, cliffs) = sample(&previous);
+        assert!(peak > low && new <= cliffs, "{cx},{cz}: высота {low} → {peak}, обрывы {cliffs} → {new}");
     }
 }
 

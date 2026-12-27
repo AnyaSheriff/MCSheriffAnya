@@ -897,6 +897,10 @@ const RIVER_DEPTH: f64 = 14.0;
 /// Как круто поднимается берег реки: блоков на единицу гребней и долин.
 const RIVER_BANK: f64 = 300.0;
 
+/// Вид хребта фиксируется при создании мира, чтобы не получить шов при обновлении.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hills { Legacy, Gentle, Broad }
+
 /// Рельеф мира: набор шумов от одного семени.
 pub struct Terrain {
     /// Контур на момент обновления. Он один для всех потоков и не растёт
@@ -904,7 +908,7 @@ pub struct Terrain {
     #[cfg(not(seedmap_core))]
     pub(super) edges: Option<Box<super::terrain_edges::Edges>>,
     /// Пологие ветреные холмы новых миров. Старые сохраняют свой профиль.
-    pub(super) gentle_hills: bool,
+    pub(super) hills: Hills,
     /// Опыт A6: включается только MCSA_A6_DENSITY=1, приёмка не пройдена [проверить].
     density_router: Option<Box<terrain_density::Router>>,
     /// Фазы климата 26.3; старые профили оставляют прежние шумы.
@@ -957,7 +961,7 @@ impl Terrain {
         Terrain {
             #[cfg(not(seedmap_core))]
             edges: None,
-            gentle_hills: true,
+            hills: Hills::Broad,
             density_router: None,
             climate_fields: None,
             continent: Noise::new(seed),
@@ -1048,7 +1052,7 @@ impl Terrain {
     pub fn generation_profile(&self) -> u64 {
         let flags = u64::from(self.style == Style::Vanilla) | (u64::from(self.preview) << 1)
             | (u64::from(self.density_router.is_some()) << 2)
-            | (u64::from(self.gentle_hills && self.preview && self.style == Style::Vanilla) << 4);
+            | (if self.preview && self.style == Style::Vanilla { self.hills as u64 } else { 0 } << 4);
         #[cfg(not(seedmap_core))]
         if let Some(edges) = &self.edges {
             return flags | edges.cache_key();
@@ -1740,16 +1744,26 @@ impl Terrain {
         let amplitude = 30.0 + 12.0 * upper;
         let broken = broken + (amplitude - broken) * wide;
         // На влажных ветреных холмах мелкая волна давала целые гряды
-        // отвесных стен. Уменьшаем только её размах, плавно по климату.
-        // Положение гребня, русла рек и вершины высоких гор не сдвигаем.
-        let softening = if shape_ridges && self.gentle_hills && shattered > 0.0 {
+        // отвесных стен. Часть высоты возвращаем широким плечом гребня:
+        // оно не меняет знак по вертикали и не создаёт лишних навесов.
+        let softening = if shape_ridges && self.hills != Hills::Legacy && shattered > 0.0 {
             let humid = smooth_step((climate.humidity - 0.09) / 0.05)
                 * (1.0 - smooth_step((climate.humidity - 0.24) / 0.06));
             let coastal = 1.0 - smooth_step((climate.continent - 0.25) / 0.16);
             // Глубина пещер считается от верха столбца. Оставляем прежнюю
             // высоту на кромке моря, в том числе над серными пещерами.
             let interior = smooth_step(climate.continent / 0.05);
-            ridge_weight * humid * coastal * interior * (0.29 + 0.38 * smooth_step(climate.weirdness / 0.2))
+            let hills = ridge_weight * humid * coastal * interior;
+            let flank = smooth_step(climate.weirdness / 0.2);
+            if self.hills == Hills::Gentle {
+                hills * (0.29 + 0.38 * flank)
+            } else {
+                let warm = smooth_step((climate.temperature + 0.15) / 0.3);
+                let crest = smooth_step((climate.weirdness.abs() - 0.45 + 0.24 * warm) / 0.17);
+                let wooded = smooth_step((climate.humidity - 0.13) / 0.06);
+                surface += (28.0 + 8.0 * warm) * hills * crest * wooded * shattered;
+                hills * (0.39 + 0.39 * flank)
+            }
         } else { 0.0 };
         let rugged = (broken * (1.0 - softening) * shattered + (MOUNTAIN_FOOT - 8.0 * alpine) * foot) * inland * land;
 

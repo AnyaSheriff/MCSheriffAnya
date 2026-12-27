@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
+use wasmtime::component::{Component, HasSelf, InstancePre, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store, StoreLimitsBuilder};
 
 use super::api::{CommandRegistry, Module, PluginCtx, mcsa};
@@ -414,6 +414,13 @@ impl Host {
     }
 
     fn load_from(&mut self, folder: &Path, trusted: bool) -> Outcome {
+        let (manifest, pre) = self.prepare_wasm(folder, trusted, &[])?;
+        self.start_wasm(folder, trusted, manifest, pre)
+    }
+
+    // В хвосте очереди перезагрузки ещё работают старые экземпляры.
+    // К моменту запуска текущего компонента этих зависимостей уже не будет.
+    fn prepare_wasm(&self, folder: &Path, trusted: bool, pending: &[String]) -> Result<(Manifest, InstancePre<PluginCtx>), String> {
         let manifest = Manifest::read(folder)?;
         let folder_name = folder.file_name().and_then(|name| name.to_str()).unwrap_or("");
 
@@ -421,13 +428,13 @@ impl Host {
             return Err(format!("имя в plugin.toml («{}») не совпадает с папкой («{folder_name}»)", manifest.name));
         }
 
-        if self.is_loaded(&manifest.name) {
+        if pending.first() != Some(&manifest.name) && self.is_loaded(&manifest.name) {
             return Err(format!("{} уже загружен", manifest.name));
         }
 
         // Зависимость в plugin.toml требует компонент WASM. Совпадение
         // имени с JAR не должно менять результат ручной загрузки.
-        if let Some(missing) = manifest.dependencies.iter().find(|dependency| !self.wasm_loaded(dependency)) {
+        if let Some(missing) = manifest.dependencies.iter().find(|dependency| pending.contains(dependency) || !self.wasm_loaded(dependency)) {
             return Err(format!("{}: сперва нужен плагин {missing}", manifest.name));
         }
 
@@ -440,7 +447,26 @@ impl Host {
 
         let bytes = std::fs::read(&wasm_path).map_err(|error| format!("{}: {error}", manifest.wasm_file()))?;
         let component = Component::new(&self.engine, &bytes).map_err(|error| format!("{}: не wasm-компонент: {}", manifest.wasm_file(), short(&error)))?;
+        // Проверяем импорты и обязательные экспорты без запуска гостевого кода.
+        // Для необязательных экспортов при запуске понадобится исходный Instance.
+        let linker = if trusted { &self.trusted } else { &self.sandbox };
+        let pre = linker.instantiate_pre(&component).and_then(|pre| {
+            super::api::ModulePre::new(pre.clone())?;
+            Ok(pre)
+        }).map_err(|error| Self::wasm_start_error(&manifest.name, &error))?;
+        Ok((manifest, pre))
+    }
 
+    fn wasm_start_error(name: &str, error: &wasmtime::Error) -> String {
+        let text = short(error);
+        if text.contains("privileged") {
+            format!("{name}: плагину нужен интерфейс модулей (privileged), а он лежит в {PLUGINS_DIR}/ — перенеси в {MODULES_DIR}/")
+        } else {
+            format!("{name}: не запустился: {text}")
+        }
+    }
+
+    fn start_wasm(&mut self, folder: &Path, trusted: bool, manifest: Manifest, pre: InstancePre<PluginCtx>) -> Outcome {
         let limits = if trusted { MODULE_LIMITS } else { PLUGIN_LIMITS };
         #[cfg(test)]
         let limits = Limits { epochs: self.test_call_epochs.unwrap_or(limits.epochs), ..limits };
@@ -462,25 +488,9 @@ impl Host {
 
         self.ensure_clock();
 
-        let linker = if trusted { &self.trusted } else { &self.sandbox };
         let raw = {
             let _inside = InsideGuard::enter();
-
-            // Проверяем обязательные экспорты до исполнения стартового кода гостя.
-            let prepared = linker.instantiate_pre(&component);
-            let validated = prepared.and_then(|pre| {
-                super::api::ModulePre::new(pre.clone())?;
-                pre.instantiate(&mut store)
-            });
-            validated.map_err(|error| {
-                let text = short(&error);
-
-                if text.contains("privileged") {
-                    format!("{}: плагину нужен интерфейс модулей (privileged), а он лежит в {PLUGINS_DIR}/ — перенеси в {MODULES_DIR}/", manifest.name)
-                } else {
-                    format!("{}: не запустился: {text}", manifest.name)
-                }
-            })?
+            pre.instantiate(&mut store).map_err(|error| Self::wasm_start_error(&manifest.name, &error))?
         };
 
         let instance = Module::new(&mut store, &raw).map_err(|error| short(&error))?;
@@ -770,10 +780,30 @@ impl Host {
             return Err(format!("{name} не загружен"));
         }
 
-        let dependents = self.dependents(name);
         let mut order = vec![name.to_string()];
+        order.extend(self.dependents(name));
+        self.reload_wasm(&order).map(|done| format!("перезагружено: {}", done.join(", ")))
+    }
 
-        order.extend(dependents.iter().cloned());
+    pub(super) fn reload_all_wasm(&mut self) -> Result<Vec<String>, String> {
+        // Порядок загрузки уже учитывает зависимости. Отдельный reload на
+        // каждый корень запускал общих потомков несколько раз за одну команду.
+        let order: Vec<_> = self.loaded.iter().map(|plugin| plugin.manifest.name.clone()).collect();
+        self.reload_wasm(&order)
+    }
+
+    fn reload_wasm(&mut self, order: &[String]) -> Result<Vec<String>, String> {
+        // Проверяем всю цепочку до первого disable. Запускаем именно проверенные
+        // компоненты, даже если на диске уже началась следующая замена файлов.
+        let mut prepared = Vec::with_capacity(order.len());
+        for (index, each) in order.iter().enumerate() {
+            let Some((folder, trusted)) = self.find_folder(each) else {
+                return Err(format!("перезагрузка прервана на {each} — нет папки компонента WASM"));
+            };
+            let (manifest, pre) = self.prepare_wasm(&folder, trusted, &order[index..])
+                .map_err(|error| format!("перезагрузка прервана на {each}: {error}"))?;
+            prepared.push((folder, trusted, manifest, pre));
+        }
 
         // Выгрузка — с конца, загрузка — с начала.
         for each in order.iter().rev() {
@@ -782,18 +812,14 @@ impl Host {
 
         let mut done = Vec::new();
 
-        for each in &order {
-            // Если папка исчезла, не заменяем прежний WASM одноимённым JAR.
-            let Some((folder, trusted)) = self.find_folder(each) else {
-                return Err(format!("перезагрузка прервана на {each} — нет папки компонента WASM"));
-            };
-            match self.load_from(&folder, trusted) {
+        for (each, (folder, trusted, manifest, pre)) in order.iter().zip(prepared) {
+            match self.start_wasm(&folder, trusted, manifest, pre) {
                 Ok(summary) => done.push(summary),
                 Err(error) => return Err(format!("перезагрузка прервана на {each}: {error}")),
             }
         }
 
-        Ok(format!("перезагружено: {}", done.join(", ")))
+        Ok(done)
     }
 
     /// Загружает всё, что лежит на диске, в порядке зависимостей. Отчёт —

@@ -344,6 +344,79 @@ fn dependencies_load_first_and_block_unload() {
 }
 
 #[test]
+fn reload_preserves_commands_when_wasm_is_corrupt_or_missing() {
+    let root = server_root("reload-corrupt");
+    if !install(&root, "plugins", "hello", "hello", "") { return; }
+    let folder = root.join("plugins/hello");
+    let mut host = Host::new(shared(), root).unwrap();
+    host.load("hello").unwrap();
+
+    std::fs::write(folder.join("hello.wasm"), b"broken").unwrap();
+    assert!(host.reload("hello").unwrap_err().contains("не wasm-компонент"));
+    assert_eq!(host.run_command(console(), "hello", &[]).unwrap().1, "Привет, Console!");
+    std::fs::remove_file(folder.join("plugin.toml")).unwrap();
+    assert!(host.reload("hello").unwrap_err().contains("нет папки компонента WASM"));
+    assert_eq!(host.command_level("hello"), Some(0));
+}
+
+#[test]
+fn reload_preserves_commands_when_component_lacks_required_exports() {
+    let root = server_root("reload-no-exports");
+    if !install(&root, "plugins", "hello", "hello", "") { return; }
+    let wasm = root.join("plugins/hello/hello.wasm");
+    let mut host = Host::new(shared(), root).unwrap();
+    host.load("hello").unwrap();
+
+    // Корректный пустой компонент (component) без обязательных интерфейсов MCSA.
+    std::fs::write(wasm, b"\0asm\x0d\0\x01\0").unwrap();
+    let error = host.reload("hello").unwrap_err();
+    assert!(error.contains("hello: не запустился"), "{error}");
+    assert_eq!(host.command_level("hello"), Some(0));
+    assert_eq!(host.run_command(console(), "hello", &[]).unwrap().1, "Привет, Console!");
+}
+
+#[test]
+fn reload_all_preflights_every_component_and_restarts_each_once() {
+    let root = server_root("reload-all-wasm");
+    if !install(&root, "plugins", "hello", "base", "")
+        || !install(&root, "plugins", "chat-filter", "child", "dependencies = [\"base\"]\n") { return; }
+    let folder = root.join("plugins/child");
+    let mut host = Host::new(shared(), root).unwrap();
+    assert!(host.reload_all_wasm().unwrap().is_empty());
+    host.load("base").unwrap();
+    host.load("child").unwrap();
+    let manifest = folder.join("plugin.toml");
+    let old = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, old.replace("\"base\"", "\"missing\"")).unwrap();
+    assert!(host.reload_all_wasm().unwrap_err().contains("missing"));
+    assert!(host.is_loaded("child"));
+    assert_eq!(host.run_command(console(), "hello", &[]).unwrap().1, "Привет, Console!");
+    std::fs::write(&manifest, old).unwrap();
+    let loaded = host.reload_all_wasm().unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert!(loaded[0].starts_with("base ") && loaded[1].starts_with("child "), "{loaded:?}");
+}
+
+#[test]
+fn reload_checks_dependents_before_disabling_the_base() {
+    let root = server_root("reload-child");
+    if !install(&root, "plugins", "hello", "base", "")
+        || !install(&root, "plugins", "chat-filter", "child", "dependencies = [\"base\"]\n") { return; }
+    let child = root.join("plugins/child/child.wasm");
+    let mut host = Host::new(shared(), root).unwrap();
+    host.load("base").unwrap();
+    host.load("child").unwrap();
+    let original = std::fs::read(&child).unwrap();
+    std::fs::write(&child, b"broken").unwrap();
+    assert!(host.reload("base").unwrap_err().contains("на child"));
+    assert!(host.is_loaded("child"));
+    assert_eq!(host.run_command(console(), "hello", &[]).unwrap().1, "Привет, Console!");
+    std::fs::write(child, original).unwrap();
+    assert!(host.reload("base").unwrap().contains("child"));
+    assert_eq!(host.command_level("hello"), Some(0));
+}
+
+#[test]
 fn repeating_tasks_run_on_their_ticks() {
     let root = server_root("tasks");
 
