@@ -66,6 +66,9 @@ pub(crate) struct Descriptor {
     pub description: Option<String>,
     pub licenses: Arc<[Text]>,
     pub provides: Arc<[Text]>,
+    pub authors: Arc<[Text]>,
+    pub contributors: Arc<[Text]>,
+    pub custom_keys: Arc<[Text]>,
     pub permissions: Permissions,
     pub entries: Vec<(String, Init)>,
     pub commands: Vec<Command>,
@@ -193,6 +196,7 @@ fn bukkit(text: &str) -> Result<Descriptor> {
     }
     let description = v.get("description").and_then(Value::as_str).map(str::to_owned);
     Ok(Descriptor { info, display_name, description, licenses: Arc::default(), provides: Arc::default(),
+        authors: Arc::default(), contributors: Arc::default(), custom_keys: Arc::default(),
         permissions, entries, commands })
 }
 
@@ -250,6 +254,51 @@ fn licenses(field: Option<&Value>) -> Result<Arc<[Text]>> {
         item.as_str().filter(|s| s.len() <= crate::runtime::MAX_STRING)
             .map(Text::from).ok_or_else(|| "некорректная строка в поле license".to_string())
     }).collect()
+}
+
+// В UTF-8 число байтов не меньше числа кодовых единиц UTF-16.
+fn metadata_text(s: &str) -> bool {
+    s.len() <= crate::runtime::MAX_STRING && !s.chars().any(char::is_control)
+}
+
+fn people(v: &Value, key: &str) -> Result<Arc<[Text]>> {
+    let Some(field) = v.get(key) else { return Ok(Arc::default()); };
+    let limit = crate::api::collections::LIMIT;
+    let items = field.as_array().filter(|a| a.len() <= limit)
+        .ok_or_else(|| format!("поле {key} должно содержать список до {limit} имён"))?;
+    items.iter().enumerate().map(|(i, item)| {
+        let invalid = || format!("некорректное имя в {key}[{i}]");
+        let name = if let Some(raw) = item.as_str() {
+            if !metadata_text(raw) { return Err(invalid()); }
+            // Снимаем контакты с конца только у строковой записи «имя <email> (url)».
+            let mut name = raw.trim();
+            for (open, close) in [('(', ')'), ('<', '>')] {
+                if let Some((prefix, _)) = name.strip_suffix(close).and_then(|s| s.rsplit_once(open)) {
+                    name = prefix.trim_end();
+                }
+            }
+            name
+        } else {
+            item.get("name").and_then(Value::as_str).filter(|s| metadata_text(s)).ok_or_else(invalid)?
+        };
+        if name.trim().is_empty() { return Err(invalid()); }
+        Ok(Text::from(name))
+    }).collect()
+}
+
+fn custom_keys(field: Option<&Value>) -> Result<Arc<[Text]>> {
+    // Старые описания с массивом в custom уже загружались. У массива нет именных ключей.
+    let Some(map) = field.and_then(Value::as_object) else { return Ok(Arc::default()); };
+    let limit = crate::api::collections::LIMIT;
+    if map.len() > limit { return Err(format!("в поле custom допустимо до {limit} ключей")); }
+    // Повторы уже отклонены в Json::visit_map. Значение null тоже имеет ключ.
+    let mut keys = Vec::with_capacity(map.len());
+    for key in map.keys() {
+        if !metadata_text(key) { return Err("некорректный ключ в custom".into()); }
+        keys.push(Text::from(key.as_str()));
+    }
+    keys.sort_unstable();
+    Ok(keys.into())
 }
 
 // https://wiki.fabricmc.net/documentation:fabric_mod_json_spec
@@ -431,6 +480,7 @@ fn fabric_fields(v: &Value, library: bool, available: &crate::Libraries, require
         None => None,
     };
     Ok((Descriptor { display_name, info, description, licenses: licenses(v.get("license"))?, provides,
+        authors: people(v, "authors")?, contributors: people(v, "contributors")?, custom_keys: custom_keys(v.get("custom"))?,
         permissions: Permissions::default(), entries, commands: vec![] }, libraries))
 }
 
@@ -611,6 +661,49 @@ mod tests {
             assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("provides")), "{name}");
             let primary = fabric(&manifest(name).to_string());
             assert_eq!(primary.is_err(), matches!(name, "minecraft" | "java" | "fabricloader"), "{name}");
+        }
+    }
+
+    #[test]
+    fn fabric_people_and_custom_keys() {
+        let mut v = manifest("sample");
+        for d in [fabric(&v.to_string()).unwrap().0, bukkit("name: Sample\nversion: 1\nmain: probe.Main\n").unwrap()] {
+            assert!(d.authors.is_empty() && d.contributors.is_empty() && d.custom_keys.is_empty());
+        }
+        v["authors"] = json!(["Аня <a@example.org> (https://example.org)", {"name":"Dev (Team)"}, "Аня"]);
+        v["contributors"] = json!(["A B <a@example.org>", "C (https://example.org)", {"name":"D"}]);
+        v["custom"] = json!({"z":null, "a:b":{"nested":true}, "A":false});
+        let d = fabric(&v.to_string()).unwrap().0;
+        assert_eq!(d.authors.as_ref(), [Text::from("Аня"), Text::from("Dev (Team)"), Text::from("Аня")]);
+        assert_eq!(d.contributors.as_ref(), [Text::from("A B"), Text::from("C"), Text::from("D")]);
+        assert_eq!(d.custom_keys.as_ref(), [Text::from("A"), Text::from("a:b"), Text::from("z")]);
+        assert!(fabric_json(r#"{"schemaVersion":1,"custom":{"a":null,"\u0061":2}}"#).is_err());
+    }
+
+    #[test]
+    fn fabric_people_and_custom_limits() {
+        let limit = crate::api::collections::LIMIT;
+        let long = "😀".repeat(crate::runtime::MAX_STRING / 4 + 1);
+        for key in ["authors", "contributors"] {
+            let mut v = manifest("sample");
+            v[key] = json!(vec!["A"; limit]);
+            assert!(fabric(&v.to_string()).is_ok());
+            for bad in [Value::Null, json!("A"), json!([null]), json!([{}]), json!([{"name":1}]),
+                json!([" <a@example.org>"]), json!([long]), json!([{"name":long}]), json!(vec!["A"; limit + 1])] {
+                v[key] = bad;
+                assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains(key)));
+            }
+        }
+        let mut v = manifest("sample");
+        v["custom"] = Value::Object((0..limit).map(|i| (i.to_string(), Value::Null)).collect());
+        assert_eq!(fabric(&v.to_string()).unwrap().0.custom_keys.len(), limit);
+        v["custom"]["extra"] = Value::Null;
+        assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("custom")));
+        v["custom"] = json!({(long):null});
+        assert!(matches!(fabric(&v.to_string()), Err(e) if e.contains("custom")));
+        for legacy in [Value::Null, json!(["not-a-key"])] {
+            v["custom"] = legacy;
+            assert!(fabric(&v.to_string()).unwrap().0.custom_keys.is_empty());
         }
     }
 

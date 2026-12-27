@@ -11,6 +11,7 @@ import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.loader.api.ModContainer;
 import net.fabricmc.loader.api.metadata.ModMetadata;
+import net.fabricmc.loader.api.metadata.Person;
 
 public final class ModInfo implements ModInitializer {
     private static ModContainer original;
@@ -25,8 +26,21 @@ public final class ModInfo implements ModInitializer {
         ServerPlayerEvents.JOIN.register(player -> query());
     }
 
+    private static boolean validPeople(Collection<Person> people, String first, String second) {
+        int count = 0;
+        for (Person person : people) {
+            if (!person.getName().equals(count == 0 ? first : second)) return false;
+            count++;
+        }
+        return count == 2;
+    }
+
     private static boolean validMetadata(ModContainer mod) {
         ModMetadata info = mod.getMetadata();
+        if (!validPeople(info.getAuthors(), "Ира", "Alex")
+                || !validPeople(info.getContributors(), "Лена", "Sam")
+                || !info.containsCustomValue("probe:null") || !info.containsCustomValue("probe:enabled")
+                || info.containsCustomValue("probe:missing")) return false;
         if (!"fabric".equals(info.getType()) || mod.getContainingMod().isPresent()) return false;
         FabricLoader loader = FabricLoader.getInstance();
         Collection<String> aliases = info.getProvides();

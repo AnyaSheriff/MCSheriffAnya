@@ -156,6 +156,13 @@ WASM и Fabric проверяются раньше, их снять из Bukkit 
 не добавляют поддержку зависимостей между произвольными модами.
 
 `getType()` и `getLicense()` возвращают тип и список лицензий мода.
+`getAuthors()` и `getContributors()` возвращают коллекции только для чтения
+в порядке из `fabric.mod.json`. Метод [`Person.getName()`](https://maven.fabricmc.net/docs/fabric-loader-0.18.4/net/fabricmc/loader/api/metadata/Person.html#getName())
+возвращает имя из строки или поля `name` объекта. Контактные данные через
+`getContact()` пока недоступны. `containsCustomValue("demo:key")` проверяет
+наличие ключа в объекте `custom` с учётом регистра, в том числе при значениях
+`false` и `null`. Чтение самих значений пока не поддерживается.
+
 Через [поле `jars`](https://wiki.fabricmc.net/documentation:fabric_mod_json_spec)
 можно подключить обычные библиотеки Java из самого мода. Пути в `file`
 отсчитываются от корня JAR. Библиотеки читаются в памяти, на диск ничего
@@ -298,7 +305,7 @@ Java и API загрузчика. Если запись в `mixins` явно п�
 | Набор | Прямые вызовы или поля | Обработчики | Строк в выборке |
 | --- | ---: | ---: | ---: |
 | [Bukkit](contracts/bukkit.json) | 111 | 7 | 272 |
-| [Fabric](contracts/fabric.json) | 18 | 16 | 107 |
+| [Fabric](contracts/fabric.json) | 22 | 16 | 108 |
 | [Поля Fabric](contracts/fabric.json) | 15 | 0 | 61 |
 | [Java](contracts/java.json) | 160 | 0 | 160 |
 | [Массивы Java](contracts/arrays.json) | 51 | 0 | 51 |

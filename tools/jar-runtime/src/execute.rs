@@ -577,6 +577,7 @@ mod tests {
             descriptor: crate::descriptor::Descriptor {
                 info: crate::Info { name: "probe".into(), version: "1".into(), kind: crate::Kind::Fabric },
                 display_name: "Probe".into(), description: None, licenses: Default::default(),
+                authors: Default::default(), contributors: Default::default(), custom_keys: Default::default(),
                 provides: Default::default(), permissions: Default::default(),
                 entries: vec![], commands: vec![],
             },

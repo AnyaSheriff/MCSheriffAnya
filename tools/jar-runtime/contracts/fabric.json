@@ -83,7 +83,8 @@
     "https://maven.fabricmc.net/docs/fabric-loader-0.18.4/net/fabricmc/loader/api/ModContainer.html",
     "https://maven.fabricmc.net/docs/fabric-loader-0.18.4/net/fabricmc/loader/api/Version.html",
     "https://maven.fabricmc.net/docs/fabric-loader-0.18.4/net/fabricmc/loader/api/entrypoint/EntrypointContainer.html",
-    "https://maven.fabricmc.net/docs/fabric-loader-0.18.4/net/fabricmc/loader/api/metadata/ModMetadata.html"
+    "https://maven.fabricmc.net/docs/fabric-loader-0.18.4/net/fabricmc/loader/api/metadata/ModMetadata.html",
+    "https://maven.fabricmc.net/docs/fabric-loader-0.18.4/net/fabricmc/loader/api/metadata/Person.html"
   ],
   "methods": [
     {"owner": "net/fabricmc/api/DedicatedServerModInitializer", "name": "onInitializeServer", "descriptor": "()V", "static": false, "source": 0},
@@ -189,6 +190,7 @@
     {"owner": "net/fabricmc/loader/api/metadata/ModMetadata", "name": "getName", "descriptor": "()Ljava/lang/String;", "static": false, "source": 81},
     {"owner": "net/fabricmc/loader/api/metadata/ModMetadata", "name": "getDescription", "descriptor": "()Ljava/lang/String;", "static": false, "source": 81},
     {"owner": "net/fabricmc/loader/api/metadata/ModMetadata", "name": "getAuthors", "descriptor": "()Ljava/util/Collection;", "static": false, "source": 81},
+    {"owner": "net/fabricmc/loader/api/metadata/Person", "name": "getName", "descriptor": "()Ljava/lang/String;", "static": false, "source": 82},
     {"owner": "net/fabricmc/loader/api/metadata/ModMetadata", "name": "getContributors", "descriptor": "()Ljava/util/Collection;", "static": false, "source": 81},
     {"owner": "net/fabricmc/loader/api/metadata/ModMetadata", "name": "getLicense", "descriptor": "()Ljava/util/Collection;", "static": false, "source": 81},
     {"owner": "net/fabricmc/loader/api/metadata/ModMetadata", "name": "containsCustomValue", "descriptor": "(Ljava/lang/String;)Z", "static": false, "source": 81},

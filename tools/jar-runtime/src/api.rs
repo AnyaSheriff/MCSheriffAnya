@@ -614,6 +614,7 @@ fn permission_checks_require_the_current_sender_of_the_declared_type() -> Result
         descriptor: Descriptor {
             info: crate::Info { name: "probe".into(), version: "1".into(), kind: crate::Kind::Bukkit },
             display_name: "Probe".into(), description: None, licenses: Default::default(),
+            authors: Default::default(), contributors: Default::default(), custom_keys: Default::default(),
             provides: Default::default(), permissions,
             entries: vec![], commands: vec![],
         },

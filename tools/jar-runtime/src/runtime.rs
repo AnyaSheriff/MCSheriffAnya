@@ -953,6 +953,7 @@ mod tests {
         let descriptor = Descriptor {
             info: Info { name: "probe".into(), version: "1".into(), kind: Kind::Bukkit },
             display_name: "Probe".into(), description: None, licenses: Default::default(),
+            authors: Default::default(), contributors: Default::default(), custom_keys: Default::default(),
             provides: Default::default(), permissions: Default::default(),
             entries: vec![], commands: vec![],
         };

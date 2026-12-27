@@ -12,6 +12,7 @@ use crate::{Kind, Result, Text};
 const LOADER: &str = "net/fabricmc/loader/api/FabricLoader";
 const CONTAINER: &str = "net/fabricmc/loader/api/ModContainer";
 const METADATA: &str = "net/fabricmc/loader/api/metadata/ModMetadata";
+const PERSON: &str = "net/fabricmc/loader/api/metadata/Person";
 const VERSION: &str = "net/fabricmc/loader/api/Version";
 const OPTIONAL: &str = "java/util/Optional";
 const COLLECTION: &str = "java/util/Collection";
@@ -28,6 +29,9 @@ struct Details {
     version: Text,
     description: Text,
     licenses: Arc<[Text]>,
+    authors: Arc<[Text]>,
+    contributors: Arc<[Text]>,
+    custom_keys: Arc<[Text]>,
     provides: Arc<[Text]>,
     sorted_aliases: Vec<Text>,
 }
@@ -45,6 +49,9 @@ impl FabricMod {
             version: d.info.version.as_str().into(),
             description: d.description.as_deref().unwrap_or_default().into(),
             licenses: d.licenses.clone(),
+            authors: d.authors.clone(),
+            contributors: d.contributors.clone(),
+            custom_keys: d.custom_keys.clone(),
             provides: d.provides.clone(),
             sorted_aliases,
         })))
@@ -77,6 +84,15 @@ impl PartialEq for FabricMod {
 
 impl Eq for FabricMod {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Group { Authors, Contributors }
+
+impl Group {
+    fn names(self, m: &FabricMod) -> &[Text] {
+        match self { Self::Authors => &m.0.authors, Self::Contributors => &m.0.contributors }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum View {
     Optional(Option<FabricMod>),
@@ -86,6 +102,9 @@ pub(crate) enum View {
     All(Arc<[FabricMod]>),
     Licenses(FabricMod),
     Provides(FabricMod),
+    People(FabricMod, Group),
+    // У однофамильцев, даже с одинаковыми именами, разные записи.
+    Person(FabricMod, Group, usize),
 }
 
 impl View {
@@ -96,7 +115,8 @@ impl View {
             (Self::Container(_), CONTAINER) |
             (Self::Metadata(_), METADATA) |
             (Self::Version(_), VERSION | "java/lang/Comparable") |
-            (Self::All(_) | Self::Licenses(_) | Self::Provides(_), COLLECTION | "java/lang/Iterable")
+            (Self::Person(..), PERSON) |
+            (Self::All(_) | Self::Licenses(_) | Self::Provides(_) | Self::People(..), COLLECTION | "java/lang/Iterable")
         )
     }
 
@@ -105,6 +125,7 @@ impl View {
             Self::All(mods) => Ok(mods.len()),
             Self::Licenses(m) => Ok(m.0.licenses.len()),
             Self::Provides(m) => Ok(m.0.provides.len()),
+            Self::People(m, group) => Ok(group.names(m).len()),
             _ => Err(INVALID.into()),
         }
     }
@@ -114,6 +135,7 @@ impl View {
             Self::All(mods) => mods.get(index).map(|m| Self::Container(m.clone()).value()),
             Self::Licenses(m) => m.0.licenses.get(index).cloned().map(Value::Str),
             Self::Provides(m) => m.0.provides.get(index).cloned().map(Value::Str),
+            Self::People(m, group) => group.names(m).get(index).map(|_| Self::Person(m.clone(), *group, index).value()),
             _ => None,
         }
     }
@@ -123,6 +145,8 @@ impl View {
             (Self::All(mods), Value::Host(Handle::FabricInfo(Self::Container(m)))) => mods.contains(m),
             (Self::Licenses(m), Value::Str(s)) => m.0.licenses.contains(s),
             (Self::Provides(m), Value::Str(s)) => m.0.provides.contains(s),
+            (Self::People(m, group), Value::Host(Handle::FabricInfo(Self::Person(other, role, index)))) =>
+                m == other && group == role && *index < group.names(m).len(),
             _ => false,
         }
     }
@@ -139,7 +163,9 @@ pub(super) fn resolve(k: &Member, mode: Mode) -> bool {
         (CONTAINER, "getContainingMod", "()Ljava/util/Optional;") |
         (CONTAINER, "getContainedMods", "()Ljava/util/Collection;") |
         (METADATA, "getId" | "getName" | "getDescription" | "getType", "()Ljava/lang/String;") |
-        (METADATA, "getLicense" | "getProvides", "()Ljava/util/Collection;") |
+        (METADATA, "getLicense" | "getProvides" | "getAuthors" | "getContributors", "()Ljava/util/Collection;") |
+        (METADATA, "containsCustomValue", "(Ljava/lang/String;)Z") |
+        (PERSON, "getName", "()Ljava/lang/String;") |
         (METADATA, "getVersion", "()Lnet/fabricmc/loader/api/Version;") |
         (VERSION, "getFriendlyString", "()Ljava/lang/String;") |
         (OPTIONAL, "isPresent" | "isEmpty", "()Z") |
@@ -190,6 +216,10 @@ fn read(mods: &Arc<[FabricMod]>, k: &Member, this: &Value, args: &[Value]) -> Re
         (View::Metadata(_), "getType", []) => Value::text("fabric"),
         (View::Metadata(m), "getLicense", []) => Ok(View::Licenses(m.clone()).value()),
         (View::Metadata(m), "getProvides", []) => Ok(View::Provides(m.clone()).value()),
+        (View::Metadata(m), "getAuthors", []) => Ok(View::People(m.clone(), Group::Authors).value()),
+        (View::Metadata(m), "getContributors", []) => Ok(View::People(m.clone(), Group::Contributors).value()),
+        (View::Metadata(m), "containsCustomValue", [Value::Str(key)]) => Ok(flag(m.0.custom_keys.binary_search(key).is_ok())),
+        (View::Person(m, group, index), "getName", []) => Value::text(group.names(m).get(*index).ok_or(INVALID)?.clone()),
         (View::Metadata(m), "getId", []) => Value::text(m.0.id.clone()),
         (View::Metadata(m), "getName", []) => Value::text(m.0.name.clone()),
         (View::Metadata(m), "getDescription", []) => Value::text(m.0.description.clone()),
@@ -207,6 +237,10 @@ pub(super) fn apply(run: &mut Run<'_>, k: &Member, this: &Value, args: &[Value])
             run.state.fabric_mods.iter().map(FabricMod::lookup_cost).sum(),
         (Value::Host(Handle::FabricInfo(View::All(all))), "contains") => all.len(),
         (Value::Host(Handle::FabricInfo(View::Provides(m))), "contains") => 4 * m.0.provides.len(),
+        (Value::Host(Handle::FabricInfo(View::Metadata(m))), "containsCustomValue") => {
+            let bytes = match args { [Value::Str(s)] => s.len(), _ => 0 };
+            (1 + bytes / 16) * (1 + m.0.custom_keys.len().next_power_of_two().ilog2() as usize)
+        }
         (Value::Host(Handle::FabricInfo(View::Licenses(m))), "contains") => {
             // Суммарная длина всех строк ограничена размером описания мода.
             let n = m.0.licenses.len();
@@ -233,6 +267,7 @@ mod tests {
         Descriptor {
             info: crate::Info { kind, name: "sample".into(), version: "1.0".into() },
             display_name: "Проба".into(), description: None, licenses: Default::default(),
+            authors: Default::default(), contributors: Default::default(), custom_keys: Default::default(),
             provides: Default::default(),
             permissions: Default::default(), entries: vec![], commands: vec![],
         }
@@ -246,6 +281,30 @@ mod tests {
         Run {
             program, state, input: Default::default(), output: Default::default(),
             fuel: 64, enabling: false, completing: false,
+        }
+    }
+
+    #[test]
+    fn people_are_read_only_scoped_to_the_group_and_snapshot() {
+        let mut d = descriptor(Kind::Fabric);
+        d.authors = Arc::from([Text::from("Аня"), Text::from("Аня")]);
+        d.contributors = Arc::from([Text::from("Аня")]);
+        d.custom_keys = Arc::from([Text::from("demo:key")]);
+        let m = FabricMod::from_descriptor(&d).unwrap();
+        let authors = View::People(m.clone(), Group::Authors);
+        let first = authors.element(0).unwrap();
+        assert_ne!(first, authors.element(1).unwrap());
+        assert!(authors.element(2).is_none());
+        assert!(authors.contains(&first));
+        assert!(!View::People(m.clone(), Group::Contributors).contains(&first));
+        assert!(!View::People(FabricMod::from_descriptor(&d).unwrap(), Group::Authors).contains(&first));
+        let mods = Arc::default();
+        assert_eq!(read(&mods, &key(PERSON, "getName", "()Ljava/lang/String;"), &first, &[]), Value::text("Аня"));
+        assert!(read(&mods, &key(COLLECTION, "clear", "()V"), &authors.value(), &[]).is_err());
+        let custom = key(METADATA, "containsCustomValue", "(Ljava/lang/String;)Z");
+        let metadata = View::Metadata(m).value();
+        for (name, found) in [("demo:key", true), ("Demo:key", false), ("demo", false)] {
+            assert_eq!(read(&mods, &custom, &metadata, &[Value::Str(name.into())]), Ok(flag(found)));
         }
     }
 

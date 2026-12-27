@@ -63,7 +63,7 @@ fn public_api_sample() {
     let collections = count("java.util", include_str!("../contracts/collections.json"), false);
     let optional = count("java.util.Optional", include_str!("../contracts/optional.json"), false);
     assert_eq!(bukkit, (111, 7, 272));
-    assert_eq!(fabric, (18, 16, 107));
+    assert_eq!(fabric, (22, 16, 108));
     assert_eq!(fields, (15, 0, 61));
     assert_eq!(java, (160, 0, 160));
     assert_eq!(arrays, (51, 0, 51));
