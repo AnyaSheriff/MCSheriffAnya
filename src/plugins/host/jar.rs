@@ -53,29 +53,64 @@ fn jar_senders_distinguish_block_console_and_player_even_with_identical_authorit
 #[derive(Clone)]
 struct Candidate {
     kind: Kind,
+    // У вложенного мода это только ключ в реестре. На диске открываем
+    // исключительно внешний файл, даже при ручной перезагрузке.
     path: PathBuf,
+    origin: Origin,
+}
+
+#[derive(Clone)]
+enum Origin {
+    Disk,
+    Rejected(String),
+    Nested { outer: PathBuf, member: String, snapshot: Option<std::sync::Arc<Vec<u8>>> },
 }
 
 impl Candidate {
     fn label(&self) -> String {
-        self.path.file_name().unwrap_or_default().to_string_lossy().chars().filter(|c| !c.is_control()).collect()
+        let filename = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().chars()
+            .filter(|c| !c.is_control()).collect::<String>();
+        match &self.origin {
+            Origin::Nested { outer, member, .. } => format!("{}!/{member}", filename(outer)),
+            _ => filename(&self.path),
+        }
     }
 
     fn bytes(&self) -> Result<Vec<u8>, String> {
-        let metadata = self.path.symlink_metadata().map_err(|e| e.to_string())?;
-        let limit = mcsa_jar::jar_limit(self.kind);
+        match &self.origin {
+            Origin::Disk => Self::read_file(&self.path, self.kind),
+            Origin::Rejected(error) => Err(error.clone()),
+            Origin::Nested { snapshot: Some(data), .. } => Ok(data.as_ref().clone()),
+            Origin::Nested { outer, member, snapshot: None } => {
+                let bytes = Self::read_file(outer, Kind::Fabric)?;
+                mcsa_jar::fabric_bundle(&bytes)?.into_iter().flatten()
+                    .find(|(name, _)| name == member).map(|(_, data)| data)
+                    .ok_or_else(|| format!("в архиве больше нет мода {member}"))
+            }
+        }
+    }
+
+    fn read_file(path: &Path, kind: Kind) -> Result<Vec<u8>, String> {
+        let metadata = path.symlink_metadata().map_err(|e| e.to_string())?;
+        let limit = mcsa_jar::jar_limit(kind);
         if !metadata.is_file() || metadata.len() > limit as u64 {
             return Err(format!("нужен обычный JAR до {} МиБ", limit >> 20));
         }
         let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
-        fs::File::open(&self.path).map_err(|e| e.to_string())?.take(limit as u64 + 1)
+        fs::File::open(path).map_err(|e| e.to_string())?.take(limit as u64 + 1)
             .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if bytes.len() > limit { return Err("слишком большой JAR".into()); }
         Ok(bytes)
     }
 }
 
-fn scan(root: &Path) -> io::Result<Vec<Candidate>> {
+#[derive(Default)]
+struct Scan {
+    files: Vec<Candidate>,
+    skipped: Vec<Candidate>,
+}
+
+fn scan(root: &Path) -> io::Result<Scan> {
     let mut files = Vec::new();
     for (folder, kind) in [(PLUGINS_DIR, Kind::Bukkit), (MODS_DIR, Kind::Fabric)] {
         let path = root.join(folder);
@@ -90,24 +125,61 @@ fn scan(root: &Path) -> io::Result<Vec<Candidate>> {
             let path = entry.path();
             if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("jar"))
                 && entry.file_type()?.is_file() {
-                files.push(Candidate { kind, path });
+                files.push(Candidate { kind, path, origin: Origin::Disk });
             }
         }
     }
     files.sort_by(|a,b| a.path.cmp(&b.path));
-    Ok(files)
+    // Сначала отбираем файлы на диске: содержимое одного контейнера
+    // не должно вытеснить независимые моды или библиотеки из поиска.
+    let skipped = files.split_off(files.len().min(LIMIT));
+    Ok(Scan { files: expand_bundles(files), skipped })
 }
 
-fn candidates(root: &Path) -> Vec<Candidate> {
+fn expand_bundles(files: Vec<Candidate>) -> Vec<Candidate> {
+    let mut expanded = Vec::new();
+    let mut remaining = 16 * 1024 * 1024;
+    let mut slots = LIMIT;
+    for mut file in files {
+        if file.kind == Kind::Fabric {
+            match file.bytes().and_then(|bytes| mcsa_jar::fabric_bundle(&bytes)) {
+                Ok(Some(children)) => {
+                    let size = children.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
+                    // При нехватке места отклоняем весь контейнер, иначе можно
+                    // случайно запустить только часть объявленных модов.
+                    if children.len() > slots || size > remaining {
+                        file.origin = Origin::Rejected("превышен общий лимит 64 JAR или 16 МиБ вложенных модов".into());
+                    } else {
+                        remaining -= size;
+                        slots -= children.len();
+                        for (member, bytes) in children {
+                            expanded.push(Candidate {
+                                kind: Kind::Fabric, path: file.path.join(&member),
+                                origin: Origin::Nested { outer: file.path.clone(), member, snapshot: Some(bytes.into()) },
+                            });
+                        }
+                        continue;
+                    }
+                }
+                Ok(None) => (),
+                Err(error) => file.origin = Origin::Rejected(error),
+            }
+        }
+        expanded.push(file);
+    }
+    expanded
+}
+
+fn candidates(root: &Path) -> Scan {
     scan(root).unwrap_or_else(|e| {
         log_warn!("Не удалось получить список JAR ({})", e);
-        Vec::new()
+        Scan::default()
     })
 }
 
 // Ручной поиск и список на диске используют ту же границу, что автозагрузка.
 fn selectable(root: &Path) -> impl Iterator<Item = Candidate> + use<> {
-    candidates(root).into_iter().take(LIMIT)
+    candidates(root).files.into_iter()
 }
 
 // Холодный запуск и предварительная проверка должны выбрать одни и те же
@@ -135,7 +207,7 @@ impl Catalog {
     fn scan(files: &[Candidate]) -> (Self, Discoveries) {
         let mut catalog = Self::default();
         let mut found = Discoveries::new();
-        for source in files.iter().take(LIMIT).filter(|s| s.kind == Kind::Fabric) {
+        for source in files.iter().filter(|s| s.kind == Kind::Fabric) {
             match source.bytes().and_then(|b| catalog.libraries.register(b)) {
                 Ok(None) => (),
                 Ok(Some(lib)) => {
@@ -179,15 +251,16 @@ pub(crate) fn check_jars(root: &Path) -> io::Result<()> {
     if !root.is_dir() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "укажи папку сервера с plugins/ и mods/"));
     }
-    let files = scan(root)?;
+    let Scan { files, skipped } = scan(root)?;
+    let total = files.len() + skipped.len();
     let (catalog, discovered) = Catalog::scan(&files);
     let mut out = io::stdout().lock();
     let mut translated = 0;
     let mut ids = BTreeSet::new();
-    for (index, source) in files.iter().enumerate() {
+    for (index, source) in files.iter().chain(&skipped).enumerate() {
         let folder = match source.kind { Kind::Bukkit => PLUGINS_DIR, Kind::Fabric => MODS_DIR };
         let path = format!("{}/{}", folder, source.label());
-        if index >= LIMIT {
+        if index >= files.len() {
             writeln!(out, "ПРОПУСК  {path} — сверх лимита {LIMIT} JAR")?;
             continue;
         }
@@ -196,6 +269,10 @@ pub(crate) fn check_jars(root: &Path) -> io::Result<()> {
                 Ok(lib) => writeln!(out, "БИБЛИОТЕКА  {path} — Fabric {} {} (нет точки запуска)", lib.id(), lib.version())?,
                 Err(e) => writeln!(out, "ОШИБКА  {path} — {}", clean(e))?,
             }
+            continue;
+        }
+        if translated >= LIMIT {
+            writeln!(out, "ОШИБКА  {path} — лимит 64 активных JAR")?;
             continue;
         }
         let checked = match source.kind {
@@ -217,13 +294,13 @@ pub(crate) fn check_jars(root: &Path) -> io::Result<()> {
         if n != 0 {
             writeln!(out, "Отдельных библиотек без точки запуска — {n}. Их методы проверяются при обращении из мода.")?;
         }
-        if n == files.len() {
+        if n == total {
             writeln!(out, "Найдены только библиотеки. Отдельных модов и плагинов для запуска нет.")?;
         } else {
-            writeln!(out, "Перевод прошли {translated} из {}. Обработчики не запускались.", files.len() - n)?;
+            writeln!(out, "Перевод прошли {translated} из {}. Обработчики не запускались.", total - n)?;
         }
     }
-    if translated + catalog.files.len() != files.len() {
+    if translated + catalog.files.len() != total {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "часть JAR не прошла проверку"));
     }
     Ok(())
@@ -243,20 +320,24 @@ pub(crate) struct Startup {
 impl Startup {
     pub fn prepare(root: &Path, enabled: bool, access: &crate::config::plugin_access::PluginAccess) -> Self {
         if !enabled { return Self::default(); }
-        let files = candidates(root);
+        let Scan { files, skipped } = candidates(root);
         let (catalog, discovered) = Catalog::scan(&files);
-        let mut batch = Self { found: files.len(), catalog, ..Self::default() };
-        if files.len() > LIMIT {
+        let mut batch = Self { found: files.len() + skipped.len(), catalog, ..Self::default() };
+        if !skipped.is_empty() {
             batch.errors.push(Err("прочитаны первые 64 JAR, остальные пропущены".into()));
         }
         let mut ids = BTreeSet::new();
-        for source in files.into_iter().take(LIMIT) {
+        for source in files {
             if source.kind == Kind::Bukkit {
                 batch.plugins.push(source);
                 continue;
             }
             if let Some(result) = discovered.get(&source.path) {
                 if let Err(e) = result { batch.errors.push(Err(format!("{} — {}", source.label(), clean(e)))); }
+                continue;
+            }
+            if batch.mods.len() == LIMIT {
+                batch.errors.push(Err(format!("{} — лимит 64 активных JAR", source.label())));
                 continue;
             }
             // Права определяет основной id, а не имя файла, библиотека
@@ -501,11 +582,13 @@ impl Host {
         Ok(())
     }
 
-    fn install_jar(&mut self, source: Candidate, plugin: Running, out: Output, replace: Option<usize>) -> Outcome {
+    fn install_jar(&mut self, mut source: Candidate, plugin: Running, out: Output, replace: Option<usize>) -> Outcome {
         let name = plugin.info().name.clone();
         self.check_jar_name(&name, replace)?;
         self.check_jar_commands(&name, plugin.commands(), replace)?;
 
+        // Снимок нужен только на время поиска библиотек и перевода.
+        if let Origin::Nested { snapshot, .. } = &mut source.origin { *snapshot = None; }
         let jar = LoadedJar { plugin, source, stats: Stats::default() };
         let summary = jar.summary();
         // При повторной регистрации слушатели одного приоритета идут за
@@ -603,7 +686,8 @@ impl Host {
                     return self.activate_jar(source,&bytes,None).map_err(|e| clean(&e));
                 }
                 let file = if explicit { source.path.file_name() } else { source.path.file_stem() };
-                if file.is_some_and(|s| s.eq_ignore_ascii_case(name)) {
+                if file.is_some_and(|s| s.eq_ignore_ascii_case(name))
+                    || (matches!(source.origin, Origin::Nested { .. }) && source.label() == name) {
                     ambiguous |= by_file.replace(source).is_some();
                 }
             }

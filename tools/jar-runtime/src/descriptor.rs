@@ -403,20 +403,52 @@ fn fabric_json(text: &str) -> Result<Value> {
 
 // Поле entrypoints в схеме Fabric 1 необязательно. Без точек входа JAR
 // можно предложить в качестве библиотеки, но нельзя запускать как мод.
-pub(crate) fn library(jar: &mut Jar<'_>) -> Result<Option<Descriptor>> {
-    if jar.index_for_name("fabric.mod.json").is_none() || jar.index_for_name("plugin.yml").is_some() {
-        return Ok(None);
+pub(crate) fn child_ids(text: &str) -> Result<Vec<String>> {
+    let v = fabric_json(text.trim_start_matches('\u{feff}'))?;
+    if !libraries(v.get("jars"))?.is_empty() { return Err("второй уровень jars в контейнере Fabric".into()); }
+    let id = scalar(&v, "id")?;
+    validate_fabric_id(&id)?;
+    let aliases = provides(v.get("provides"), &id)?;
+    Ok(std::iter::once(id).chain(aliases.iter().map(ToString::to_string)).collect())
+}
+
+fn passive_manifest(jar: &mut Jar<'_>) -> Result<Option<Value>> {
+    if jar.index_for_name("fabric.mod.json").is_none() { return Ok(None); }
+    if jar.index_for_name("plugin.yml").is_some() {
+        return Err("неоднозначный JAR с двумя описаниями".into());
     }
     let bytes = resource(jar, "fabric.mod.json", MAX_DESCRIPTOR)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "fabric.mod.json должен быть в UTF-8")?;
-    let v = fabric_json(text.trim_start_matches('\u{feff}'))?;
+    passive_json(text.trim_start_matches('\u{feff}'))
+}
+
+fn passive_json(text: &str) -> Result<Option<Value>> {
+    let v = fabric_json(text)?;
     if let Some(table) = v.get("entrypoints")
         && !table.as_object().is_some_and(|map| map.is_empty()) {
         return Ok(None);
     }
+    Ok(Some(v))
+}
+
+pub(crate) fn library(jar: &mut Jar<'_>) -> Result<Option<Descriptor>> {
+    let Some(v) = passive_manifest(jar)? else { return Ok(None) };
     let (descriptor, nested) = fabric_fields(&v, true, &crate::Libraries::default(), &mut Vec::new())?;
     if !nested.is_empty() { return Err("внешняя библиотека не должна требовать вложенных JAR".into()); }
     Ok(Some(descriptor))
+}
+
+pub(crate) fn bundle(jar: &mut Jar<'_>) -> Result<Option<(Descriptor, Vec<String>)>> {
+    let Some(v) = passive_manifest(jar)? else { return Ok(None) };
+    bundle_fields(&v)
+}
+
+fn bundle_fields(v: &Value) -> Result<Option<(Descriptor, Vec<String>)>> {
+    if v.get("jars").is_none_or(|j| j.as_array().is_some_and(Vec::is_empty)) {
+        return Ok(None);
+    }
+    // Вложенные моды пока не могут удовлетворять зависимости контейнера.
+    fabric_fields(v, true, &crate::Libraries::default(), &mut Vec::new()).map(Some)
 }
 
 #[cfg(test)]
@@ -545,6 +577,44 @@ mod tests {
 
     fn manifest(name: &str) -> Value {
         json!({"schemaVersion": 1, "id": name, "version": "1", "entrypoints": {"main": ["probe.Main"]}})
+    }
+
+    #[test]
+    fn bundle_requires_no_entrypoints_and_nonempty_jars() {
+        let mut v = manifest("container");
+        v["jars"] = json!([{"file":"second.jar"}, {"file":"first.jar"}]);
+        for entries in [v["entrypoints"].clone(), json!({"client":[]}), json!(null), json!([])] {
+            v["entrypoints"] = entries;
+            assert!(passive_json(&v.to_string()).unwrap().is_none());
+        }
+        v["entrypoints"] = json!({});
+        for _ in 0..2 {
+            let root = passive_json(&v.to_string()).unwrap().unwrap();
+            let (desc, paths) = bundle_fields(&root).unwrap().unwrap();
+            assert_eq!(desc.info.name, "container");
+            assert!(desc.entries.is_empty());
+            assert_eq!(paths, ["second.jar", "first.jar"]);
+            v.as_object_mut().unwrap().remove("entrypoints");
+        }
+        v["jars"] = json!([]);
+        assert!(bundle_fields(&v).unwrap().is_none());
+        v.as_object_mut().unwrap().remove("jars");
+        assert!(bundle_fields(&v).unwrap().is_none());
+    }
+
+    #[test]
+    fn bundle_checks_root_requirements_before_loading_children() {
+        let root = json!({"schemaVersion":1,"id":"container","version":"1","jars":[{"file":"child.jar"}]});
+        for (key, value) in [
+            ("mixins", json!(["server.json"])), ("accessWidener", json!("child.aw")),
+            ("depends", json!({"child":"*"})), ("environment", json!("client")),
+            ("languageAdapters", json!({"custom":"probe.Adapter"})),
+            ("jars", json!(null)), ("jars", json!([{"file":"../child.jar"}])),
+        ] {
+            let mut v = root.clone();
+            v[key] = value;
+            assert!(bundle_fields(&v).is_err(), "{v}");
+        }
     }
 
     #[test]

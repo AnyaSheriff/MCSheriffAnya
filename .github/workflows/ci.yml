@@ -47,6 +47,8 @@ jobs:
             --jars "$out/build/jars" --output "$out/live" --port 26868
           python3 -B tools/jar-runtime/check_libraries.py --binary target/release/mcsheriffanya \
             --jars "$out/build/library-probes" --output "$out/libraries" --port 26954
+          python3 -B tools/jar-runtime/check_bundles.py --binary target/release/mcsheriffanya \
+            --jars "$out/build/library-probes" --output "$out/bundles" --port 26957
           python3 -B tools/jar-runtime/check_extensions.py --binary target/release/mcsheriffanya \
             --fixtures "$out/build" --output "$out/extensions" --port 26960
           python3 -B tools/jar-runtime/check_access.py --binary target/release/mcsheriffanya \

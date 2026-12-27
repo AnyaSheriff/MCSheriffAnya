@@ -4,6 +4,8 @@
 mod descriptor;
 mod version;
 mod loader;
+mod bundle;
+pub use bundle::fabric_bundle;
 mod library;
 pub use library::Libraries;
 mod permissions;
