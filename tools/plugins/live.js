@@ -7,16 +7,18 @@
 // Нужны права оператора у `blackbox` (ops.json; run-ours-*.sh их выдаёт).
 // Библиотека mineflayer (MIT) — из ~/node_modules, как у чёрного ящика.
 'use strict';
+const { testPort, misbehaveIdle } = require('./checks');
+const port = testPort(process.argv[2]);
 const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const mineflayer = require(path.join(process.env.HOME, 'node_modules', 'mineflayer'));
 const Vec3 = require(path.join(process.env.HOME, 'node_modules', 'vec3')).Vec3;
 
-const [,, portArg, serverDir] = process.argv;
+const serverDir = process.argv[3];
 if (!serverDir) { console.error('использование: node live.js <порт> <папка-сервера>'); process.exit(2); }
 
-const bot = mineflayer.createBot({ host: '127.0.0.1', port: Number(portArg), username: 'blackbox', version: '26.1', auth: 'offline' });
+const bot = mineflayer.createBot({ host: '127.0.0.1', port, username: 'blackbox', version: '26.1', auth: 'offline' });
 const lines = [];
 let mark = 0;
 bot.on('messagestr', (text) => { lines.push(text); });
@@ -136,7 +138,7 @@ const has = (list, part) => list.some((line) => line.includes(part));
     const started = Date.now();
     await say(word, 600);
     text = await cmd('plugman list');
-    check(`«${word}»: плохой плагин выгружен, сервер жив`, !text.includes('misbehave 0.1.0') && text.includes('hello'), text);
+    check(`«${word}»: плохой плагин выгружен, сервер жив`, misbehaveIdle(text) && text.includes('hello'), text);
     check(`«${word}»: быстро (${Date.now() - started} мс)`, Date.now() - started < 3000);
     const reply = await cmd('plugman load misbehave');
     check(`«${word}»: можно загрузить снова`, reply.includes('Загружен misbehave'), reply);

@@ -28,6 +28,8 @@ def load(folder):
         raise Refusal('manifest', 'Нужен обычный mod.toml до 16 КиБ')
     try:
         manifest = tomllib.loads(manifest_path.read_text(encoding='utf-8'))
+    except RecursionError as error:
+        raise Refusal('manifest', 'Слишком глубокая вложенность в mod.toml') from error
     except (ValueError, UnicodeError) as error:
         raise Refusal('manifest', f'Неверный mod.toml: {error}') from error
     required = {'name', 'version', 'api', 'minecraft', 'protocol', 'source'}

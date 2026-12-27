@@ -83,8 +83,25 @@ class DispatchCompilerTests(unittest.TestCase):
                 patch.object(Path, "glob", return_value=[]):
             with self.assertRaisesRegex(ValueError, r"javac 21.*MCSA_TRANSLATOR_JAVAC"):
                 translate.dispatch_javac(21)
-        with patch.dict(os.environ, {"MCSA_TRANSLATOR_JAVAC": "/custom/javac"}, clear=True):
+        with patch.dict(os.environ, {"MCSA_TRANSLATOR_JAVAC": "/custom/javac"}, clear=True), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "javac 21.0.2")) as probe:
             self.assertEqual(translate.dispatch_javac(21), "/custom/javac")
+            self.assertEqual(probe.call_args.args[0], ["/custom/javac", "-version"])
+
+    def test_explicit_old_compiler_reports_both_versions_without_fallback(self):
+        with patch.dict(os.environ, {"MCSA_TRANSLATOR_JAVAC": "javac17"}), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "javac 17.0.13")) as probe:
+            with self.assertRaisesRegex(ValueError, r"MCSA_TRANSLATOR_JAVAC.*javac 17.*javac 21"):
+                translate.dispatch_javac(21)
+            probe.assert_called_once()
+
+    def test_unusable_explicit_compiler(self):
+        for result in (FileNotFoundError(), subprocess.TimeoutExpired("javac", 5),
+                       subprocess.CompletedProcess([], 1, "javac 25"), subprocess.CompletedProcess([], 0, "unknown")):
+            with self.subTest(result=result), patch.dict(os.environ, {"MCSA_TRANSLATOR_JAVAC": "custom"}), \
+                    patch.object(subprocess, "run", side_effect=[result]):
+                with self.assertRaisesRegex(ValueError, "MCSA_TRANSLATOR_JAVAC"):
+                    translate.dispatch_javac(21)
 
 
 if __name__ == "__main__":

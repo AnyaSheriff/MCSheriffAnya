@@ -36,9 +36,25 @@ def run(*args, **kwargs):
     guarded_run([str(a) for a in args], check=True, **kwargs)
 
 
+def javac_version(path):
+    result = subprocess.run([str(path), "-version"], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace", timeout=5)
+    match = re.search(r"^javac (?:1\.)?(\d+)", result.stdout, re.M)
+    return int(match[1]) if result.returncode == 0 and match else None
+
+
 def dispatch_javac(required):
     override = os.environ.get("MCSA_TRANSLATOR_JAVAC")
     if override:
+        try:
+            version = javac_version(override)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ValueError(f"Не удалось проверить MCSA_TRANSLATOR_JAVAC: {error}") from error
+        if version is None:
+            raise ValueError("Не удалось определить версию javac из MCSA_TRANSLATOR_JAVAC.")
+        if version < required:
+            raise ValueError(f"MCSA_TRANSLATOR_JAVAC указывает на javac {version}. "
+                             f"JAR требует javac {required} или новее.")
         return override
     candidates = [shutil.which("javac")]
     if java_home := os.environ.get("JAVA_HOME"):
@@ -51,12 +67,10 @@ def dispatch_javac(required):
             continue
         seen.add(path)
         try:
-            result = subprocess.run([str(path), "-version"], stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, timeout=5)
+            version = javac_version(path)
         except (OSError, subprocess.TimeoutExpired):
             continue
-        match = re.search(r"^javac (?:1\.)?(\d+)", result.stdout, re.M)
-        if result.returncode == 0 and match and int(match[1]) >= required:
+        if version is not None and version >= required:
             return str(path)
     raise ValueError(f"JAR требует javac {required} или новее. Укажите его через MCSA_TRANSLATOR_JAVAC.")
 
