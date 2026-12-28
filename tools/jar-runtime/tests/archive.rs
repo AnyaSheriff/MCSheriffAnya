@@ -471,6 +471,23 @@ fn libraries_are_separate_from_mods_and_only_satisfy_declared_compatible_require
 }
 
 #[test]
+fn missing_dependencies_report_only_the_declared_archive_shape() {
+    for (table, passive) in [(serde_json::json!({}), true), (serde_json::json!({"main":["test.Main"]}), false),
+                             (serde_json::json!(false), false)] {
+        for count in 0..=2 {
+            let jars = (0..count).map(|i| serde_json::json!({"file":format!("private-{i}.jar")})).collect::<Vec<_>>();
+            let doc = serde_json::json!({"schemaVersion":1,"id":"probe","version":"1", "entrypoints":table,
+                "depends":{"missing":"=1.0"},"jars":jars}).to_string();
+            let err = inspect(Fabric, &zip(&[("fabric.mod.json",doc.as_bytes())])).unwrap_err();
+            assert!(err.contains("такая библиотека Fabric недоступна"), "{err}");
+            assert_eq!(err.contains("точек входа нет"), passive);
+            assert!(err.contains(&format!("объявлено вложенных JAR: {count}")));
+            assert!(!err.contains("private-") && !err.contains("test.Main"));
+        }
+    }
+}
+
+#[test]
 fn library_metadata_never_turns_a_rejected_mod_into_a_ready_library() {
     let mut libs = mcsa_jar::Libraries::default();
     let library = |key: &str, value: serde_json::Value| {

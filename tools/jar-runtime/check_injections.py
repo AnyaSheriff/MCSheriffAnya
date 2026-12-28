@@ -39,7 +39,10 @@ STUBS = {
     'org.spongepowered.asm.mixin.injection.At': '''
         import java.lang.annotation.*;
         @Retention(RetentionPolicy.RUNTIME)
-        public @interface At { String value(); }''',
+        public @interface At {
+            enum Shift { NONE, BY }
+            String value(); Shift shift() default Shift.NONE; int by() default 0;
+        }''',
     'org.spongepowered.asm.mixin.injection.callback.CallbackInfo': 'public class CallbackInfo {}',
 }
 MAIN = '''
@@ -81,6 +84,7 @@ NEGATIVE = {
     'expect': ('at={@At("HEAD")}', 'at={@At("HEAD")}, expect=2'),
     'allow': ('at={@At("HEAD")}', 'at={@At("HEAD")}, allow=2'),
     'unknown-at': ('@At("RETURN")', '@At("UNKNOWN")'),
+    'shift-by': ('@At("RETURN")', '@At(value="RETURN", shift=At.Shift.BY, by=1)'),
     'read-ci': ('System.out.println', 'CallbackInfo copy = ci; System.out.println'),
     'field': ('class TickObserver {', 'class TickObserver { private int extra;'),
 }
@@ -89,13 +93,14 @@ REASONS = {
     'stack-value': 'Mixin: ожидается кадр с пустым стеком',
     'conditional-ci': 'Mixin: неподдерживаемая инструкция условного наблюдателя',
     'cancellable': 'cancellable=false', 'unknown-at': 'At: допустимы только HEAD и RETURN',
+    'shift-by': 'At: ожидается строка value',
     'require': 'только require=1', 'expect': 'только expect=1', 'allow': 'только allow=1',
     'read-ci': 'доступ к this и CallbackInfo', 'field': 'класс без полей и интерфейсов',
 }
 EVENT = re.compile(r'\btick probe ([^\r\n]*)')
 
 
-def build_probe(javac, root, path, observer, peer=None):
+def build_probe(javac, root, path, observer, peer=None, *, max_shift_by=None):
     classes = root/'classes'
     classes.mkdir(parents=True)
     sources = []
@@ -119,6 +124,8 @@ def build_probe(javac, root, path, observer, peer=None):
     metadata = dict(schemaVersion=1, id='tick_probe', version='1.0.0', environment='server',
                     entrypoints={'main': ['probe.Main']}, mixins=['probe.json'])
     config = {'package': 'probe', 'server': ['TickObserver'], 'required': True}
+    if max_shift_by is not None:
+        config['injectors'] = {'maxShiftBy': max_shift_by}
     if peer:
         metadata['id'] += '_'+peer
     with ZipFile(path, 'w') as archive:
@@ -221,7 +228,7 @@ def main():
                 'valid': CONDITIONAL.replace('at={@At("HEAD")}', 'at={@At("HEAD")}, require=1, expect=1, allow=1'),
             }
             for case, source in {**cases, **positives}.items():
-                build_probe(javac, root/case, path, source)
+                build_probe(javac, root/case, path, source, max_shift_by=5 if case == 'shift-by' else None)
                 report['jars'][case] = digest(path)
                 if case in positives:
                     check(*params, case, 0, 'OK  mods/tick_probe.jar', 'tick_probe', 'Перевод прошли 1 из 1')

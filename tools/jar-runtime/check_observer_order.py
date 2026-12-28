@@ -49,7 +49,8 @@ def write_probe(path, classes, owners, options=None):
         for name, group in zip(reversed(CONFIGS), (owners[8:], owners[:8])):
             # Даже при обратном порядке ключей сначала выполняется список mixins.
             config = {'package': 'probe', 'server': group[4:], 'mixins': group[:4], 'required': True}
-            config['injectors'] = {'defaultRequire': CONFIGS.index(name), 'maxShiftBy': 0}
+            index = CONFIGS.index(name)
+            config['injectors'] = {'defaultRequire': index, 'maxShiftBy': (1, 5)[index]}
             config['overwrites'] = {'requireAnnotations': True, 'conformVisibility': False}
             if name == CONFIGS[-1] and options:
                 config.update(options)
@@ -120,7 +121,7 @@ def main():
             classes = compile_sources(javac, root)
             bad_options = {
                 'count': ({'injectors': {'defaultRequire': 2}}, 'injectors.defaultRequire'),
-                'shift': ({'injectors': {'maxShiftBy': 1}}, 'injectors.maxShiftBy'),
+                'shift': ({'injectors': {'maxShiftBy': 6}}, 'injectors.maxShiftBy'),
                 'custom': ({'injectors': {'injectionPoints': ['probe.Extra']}}, 'параметр injectors'),
                 'overwrite': ({'overwrites': {'other': True}}, 'параметр overwrites'),
                 'plugin': ({'plugin': 'probe.Extra'}, 'требуется plugin'),

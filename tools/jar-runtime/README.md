@@ -238,7 +238,9 @@ Java и API загрузчика. Если запись в `mixins` явно п�
 Для каждой фазы `tickServer` предусмотрена одна точка вызова. В `@Inject`
 можно явно указать `require = 1`, `expect = 1`, `allow = 1` по отдельности
 или вместе. Иные явные значения пока отклоняются. В конфигурации поддержаны
-`injectors.defaultRequire` (0 или 1) и `injectors.maxShiftBy` (только 0).
+`injectors.defaultRequire` (0 или 1) и `injectors.maxShiftBy` (целое от 0 до 5).
+`maxShiftBy` задаёт верхнюю границу. Сам сдвиг не реализован: явные параметры
+`shift` и `by` у `@At` блокируют загрузку даже при ненулевой границе.
 Значение 0 у `defaultRequire` не разрешает пропускать неизвестные внедрения.
 Флаги `overwrites.requireAnnotations` и `overwrites.conformVisibility` допустимы
 как логические значения: они не влияют на наблюдателей, а методы `@Overwrite`

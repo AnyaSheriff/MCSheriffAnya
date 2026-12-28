@@ -50,7 +50,7 @@ def build(args, root, profile):
         if full:
             meta['mixins'] = ['diagnostic.json']
             out.writestr(ZipInfo('diagnostic.json'), json.dumps({'package':'diagnostic','required':True,
-                'server':['TickObserver'], 'injectors':{'defaultRequire':1, 'maxShiftBy':0},
+                'server':['TickObserver'], 'injectors':{'defaultRequire':1, 'maxShiftBy':5},
                 'overwrites':{'requireAnnotations':True}}))
         out.writestr(ZipInfo('fabric.mod.json'), json.dumps(meta))
         for path in sorted((classes/'diagnostic').glob('*.class')):

@@ -408,7 +408,7 @@ fn check_mixins(field: Option<&Value>, mut jar: Option<&mut Jar<'_>>, library: b
         let text = text.trim_start_matches('\u{feff}');
         if let Some(settings) = mixin::server_config(text)
             .map_err(|e| format!("{} ({config}: {e})", blocked()))? {
-            if library { return Err(blocked()); }
+            if library { return Err(format!("{} (библиотека или контейнер без точек входа)", blocked())); }
             let owners = mixin::observer_classes(&settings, observers).map_err(|e| format!("{} ({e})", blocked()))?;
             for owner in &owners {
                 if archive.index_for_name(&format!("{owner}.class")).is_none() {
@@ -450,13 +450,13 @@ fn passive_manifest(jar: &mut Jar<'_>) -> Result<Option<Value>> {
     passive_json(text.trim_start_matches('\u{feff}'))
 }
 
+fn passive_entries(v: &Value) -> bool {
+    v.get("entrypoints").is_none_or(|table| table.as_object().is_some_and(|map| map.is_empty()))
+}
+
 fn passive_json(text: &str) -> Result<Option<Value>> {
     let v = fabric_json(text)?;
-    if let Some(table) = v.get("entrypoints")
-        && !table.as_object().is_some_and(|map| map.is_empty()) {
-        return Ok(None);
-    }
-    Ok(Some(v))
+    Ok(passive_entries(&v).then_some(v))
 }
 
 pub(crate) fn library(jar: &mut Jar<'_>) -> Result<Option<Descriptor>> {
@@ -552,7 +552,12 @@ fn fabric_fields(v: &Value, library: bool, available: &crate::Libraries, require
                     info.name, info.version));
             }
             let Some((index, version)) = available.provider(name) else {
-                return Err(format!("{} требует {name} {value}, такая библиотека Fabric недоступна", info.name));
+                // Сведения о структуре описания, без имён и содержимого вложений.
+                // Наличие вложенного файла само по себе не подтверждает зависимость.
+                let entries = if passive_entries(v) { "точек входа нет" }
+                    else { "поле entrypoints непустое или неверного типа" };
+                return Err(format!("{} требует {name} {value}, такая библиотека Fabric недоступна \
+                    ({entries}; объявлено вложенных JAR: {})", info.name, libraries.len()));
             };
             if !crate::version::supports_library(version, value) {
                 return Err(format!("{} требует {name} {value}, найдена версия {version}", info.name));

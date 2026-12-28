@@ -37,8 +37,10 @@ pub(super) fn observer_classes(config: &Value, previous: &[String]) -> Result<Ve
                     match (key.as_str(), name.as_str()) {
                         ("injectors", "defaultRequire") if matches!(option.as_u64(), Some(0 | 1)) => (),
                         ("injectors", "defaultRequire") => return Err("injectors.defaultRequire: допустимы 0 и 1"),
-                        ("injectors", "maxShiftBy") if option.as_u64() == Some(0) => (),
-                        ("injectors", "maxShiftBy") => return Err("injectors.maxShiftBy: допустим только 0"),
+                        // Верхний предел не задаёт сдвиг. Сам @At по-прежнему
+                        // допускает только HEAD/RETURN без атрибутов shift и by.
+                        ("injectors", "maxShiftBy") if matches!(option.as_u64(), Some(0..=5)) => (),
+                        ("injectors", "maxShiftBy") => return Err("injectors.maxShiftBy: допустимо от 0 до 5"),
                         ("injectors", _) => return Err("неподдерживаемый параметр injectors"),
                         ("overwrites", "conformVisibility" | "requireAnnotations") if option.is_boolean() => (),
                         _ => return Err("неподдерживаемый параметр overwrites"),
@@ -153,7 +155,12 @@ mod tests {
         for n in [0, 1] {
             assert_eq!(check(&format!(r#""injectors":{{"defaultRequire":{n},"maxShiftBy":0}},"overwrites":{{"requireAnnotations":true,"conformVisibility":false}}"#)).unwrap(), ["p/T"]);
         }
-        for options in [r#""injectors":{"defaultRequire":2}"#, r#""injectors":{"maxShiftBy":1}"#,
+        for limit in 0..=5 {
+            assert_eq!(check(&format!(r#""injectors":{{"maxShiftBy":{limit}}}"#)).unwrap(), ["p/T"]);
+        }
+        for options in [r#""injectors":{"defaultRequire":2}"#, r#""injectors":{"maxShiftBy":6}"#,
+            r#""injectors":{"maxShiftBy":1.5}"#, r#""injectors":{"maxShiftBy":-1}"#,
+            r#""injectors":{"maxShiftBy":true}"#, r#""injectors":{"maxShiftBy":"5"}"#,
             r#""injectors":{"defaultRequire":0,"defaultRequire":1}"#, r#""injectors":{"injectionPoints":[]}"#,
             r#""overwrites":{"requireAnnotations":0}"#, r#""overwrites":{"unknown":true}"#,
             r#""injectors":{"defaultRequire":1},"plugin":"p.Plugin""#, r#""refmap":"a.json""#] {
