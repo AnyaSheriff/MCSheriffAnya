@@ -9,6 +9,9 @@ use crate::runtime::{Callback, Initialization, MAX_DEPTH, MAX_STRING, Object, Ru
 use crate::translate::{Call, Condition, Math, Mode, Op, Test};
 use crate::{Result, Text, api};
 
+#[cfg(test)]
+mod coverage;
+
 fn pop(s: &mut Vec<Value>) -> Result<Value> {
     s.pop().ok_or_else(|| "пустой стек".into())
 }
@@ -295,6 +298,8 @@ impl Run<'_> {
             None if call.sig.result != Type::Void => return Err(format!("нет результата {}",call.member)),
             _ => (),
         }
+        #[cfg(test)]
+        if !self.program.classes.contains_key(&call.member.owner) { coverage::hit(&call.member); }
         Ok(result)
     }
 
@@ -450,6 +455,8 @@ impl Run<'_> {
                 }
                 Op::Field { key, write, static_ } => {
                     if *static_ && let Some(handle) = api::constant(key) {
+                        #[cfg(test)]
+                        coverage::hit(key);
                         stack.push(Value::Host(handle));
                         continue;
                     }
@@ -575,6 +582,7 @@ mod tests {
     fn program_with(calls: &[&Call]) -> Program {
         Program {
             descriptor: crate::descriptor::Descriptor {
+                observer_classes: vec![], observers: vec![],
                 info: crate::Info { name: "probe".into(), version: "1".into(), kind: crate::Kind::Fabric },
                 display_name: "Probe".into(), description: None, licenses: Default::default(),
                 authors: Default::default(), contributors: Default::default(), custom_keys: Default::default(),

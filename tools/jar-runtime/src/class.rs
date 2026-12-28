@@ -6,6 +6,7 @@ use crate::{Result, Text};
 use crate::translate::{self, Op};
 
 pub(crate) mod record;
+mod injection;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Member {
@@ -619,7 +620,7 @@ impl Class {
 
 impl LibraryClass {
     pub(crate) fn parse(bytes: &[u8]) -> Result<(Class, Self)> {
-        read_class(bytes, None)
+        read_class(bytes, None, false)
     }
 
     pub(crate) fn has_method(&self, key: &Member) -> bool {
@@ -700,10 +701,26 @@ impl LibraryClass {
 /// Все методы основного мода проверяются сразу, в порядке объявления.
 /// При этом тела читаются прямо из входного среза без копирования.
 pub(crate) fn parse(bytes: &[u8], budget: &mut usize) -> Result<Class> {
-    Ok(read_class(bytes, Some(budget))?.0)
+    Ok(read_class(bytes, Some(budget), false)?.0)
 }
 
-fn read_class(bytes: &[u8], mut eager: Option<&mut usize>) -> Result<(Class, LibraryClass)> {
+pub(crate) fn parse_observer(bytes: &[u8], owner: &str, budget: &mut usize,
+                             observers: &mut Vec<(Member, bool)>) -> Result<Class> {
+    let hooks = injection::observers(bytes, owner)?;
+    let class = read_class(bytes, Some(budget), true)?.0;
+    // У наблюдателя нет своего состояния. Объект сервера и CallbackInfo
+    // недоступны даже через копирование или перезапись локальных переменных.
+    for (key, _) in &hooks {
+        let method = class.methods.iter().find(|m| m.key == *key).ok_or("нет обработчика Mixin")?;
+        if method.ops.iter().any(|op| matches!(op, Op::Load(0..=1, _) | Op::Store(0..=1, _) | Op::Increment(0..=1, _))) {
+            return Err("Mixin: доступ к this и CallbackInfo пока не поддерживается".into());
+        }
+    }
+    observers.extend(hooks);
+    Ok(class)
+}
+
+fn read_class(bytes: &[u8], mut eager: Option<&mut usize>, observer: bool) -> Result<(Class, LibraryClass)> {
     if bytes.len() > crate::MAX_CLASS { return Err("слишком большой class-файл".into()); }
     let mut r = Reader::new(bytes);
     if r.u32()? != 0xcafebabe { return Err("нет заголовка class".into()); }
@@ -731,7 +748,7 @@ fn read_class(bytes: &[u8], mut eager: Option<&mut usize>) -> Result<(Class, Lib
         if access & !(PUBLIC | 0x0020 | ABSTRACT | SYNTHETIC) != 0 {
             return Err("недопустимые флаги абстрактного класса".into());
         }
-    } else if access & (ABSTRACT | 0x8000) != 0 {
+    } else if !observer && access & (ABSTRACT | 0x8000) != 0 {
         return Err("ожидается конкретный класс".into());
     }
     let name = p.class(r.u16()?)?;
@@ -819,7 +836,8 @@ fn read_class(bytes: &[u8], mut eager: Option<&mut usize>) -> Result<(Class, Lib
                 _ => (),
             }
         }
-        let event = annotations.map(|v| p.annotations(v)).transpose()?.flatten();
+        // У наблюдателя все аннотации уже разобраны в injection::observers.
+        let event = if observer { None } else { annotations.map(|v| p.annotations(v)).transpose()?.flatten() };
         // JVMS §4.6. Абстрактное объявление не содержит Code. Не помещаем
         // его в таблицу доступных тел и не создаём вместо него заглушку.
         if flags & ABSTRACT != 0 {

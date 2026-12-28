@@ -20,6 +20,22 @@ fn number(value: &Value) -> bool {
     value.as_u64().is_some_and(|n| n <= i32::MAX as u64)
 }
 
+// В первом профиле разрешён один класс наблюдателя. Никаких плагинов,
+// наследования конфигурации, таблиц переименований или других внедрений.
+pub(super) fn observer_class(text: &str) -> Option<String> {
+    // client_only уже проверил повторы ключей, вложенность и типы полей.
+    let config: Value = serde_json::from_str(text).ok()?;
+    let fields = config.as_object()?;
+    if fields.keys().any(|k| !matches!(k.as_str(), "required" | "minVersion" | "compatibilityLevel"
+        | "package" | "mixins" | "server" | "client")) { return None; }
+    let package = fields.get("package")?.as_str()?;
+    let mut classes = ["mixins", "server"].into_iter().filter_map(|k| fields.get(k)?.as_array()).flatten();
+    let name = classes.next()?.as_str()?;
+    if classes.next().is_some() { return None; }
+    let owner = format!("{package}.{name}");
+    class_name(&owner).then(|| owner.replace('.', "/"))
+}
+
 // Предел для разбора клиентских деклараций. Сам Mixin здесь не запускается.
 fn min_version(text: &str) -> bool {
     let mut version = [0_u32; 4];

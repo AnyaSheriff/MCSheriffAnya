@@ -533,6 +533,7 @@ mod tests {
     fn with_run(test: impl FnOnce(&mut Run<'_>)) {
         let program = crate::runtime::Program {
             descriptor: crate::descriptor::Descriptor {
+                observer_classes: vec![], observers: vec![],
                 info: crate::Info { name: "probe".into(), version: "1".into(), kind: crate::Kind::Bukkit },
                 display_name: "Probe".into(), description: None, licenses: Default::default(),
                 authors: Default::default(), contributors: Default::default(), custom_keys: Default::default(),

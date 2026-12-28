@@ -173,7 +173,7 @@ verification. Earlier tick-by-tick 26.1.2 results do not establish full 26.3 par
 | Weather | ✅ | |
 | Known differences | 🟡 | Enderman stare, shulker bullets, riptide side effects, mace wind burst particles |
 | Plugins | 🟡 | [WebAssembly and TeaVM](docs/plugins.md). Supported Bukkit JARs in `plugins/` can run [without Java](tools/jar-runtime/README.md) or [in the launcher JVM](tools/jar-launcher/README.md) if explicitly trusted. |
-| Mods | 🟡 | [Client features for 1.21.11](docs/mods.md) include AppleSkin, PatPat and the FourLegacy demo. The [built-in translator](tools/jar-runtime/README.md) accepts a limited set of Fabric server JARs in `mods/`. Server Mixins and general modpack support remain open. |
+| Mods | 🟡 | [Client features for 1.21.11](docs/mods.md) include AppleSkin, PatPat and the FourLegacy demo. The [built-in translator](tools/jar-runtime/README.md) accepts a limited set of Fabric server JARs in `mods/`. Server Mixin support is limited to observing tick start and end. General modpack support remains open. |
 | Multiple protocol versions | 🟡 | Java 26.3 and 1.21.11 clients can share a 26.3 world. [Tested interactions and remaining gaps](tools/protocol-bridge/observations-shared-survival.md). |
 | Ender chests, shulker boxes | ❌ | |
 | Packet compression | ❌ | |

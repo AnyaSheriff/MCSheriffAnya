@@ -71,7 +71,9 @@ pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode, available: &crate::Libr
     -> Result<(Descriptor, BTreeMap<Text, Class>)> {
     let mut jar = crate::root_archive(bytes, kind)?;
     let mut required = Vec::new();
-    let (descriptor, libraries) = descriptor::read(&mut jar, kind, available, &mut required)?;
+    let (mut descriptor, libraries) = descriptor::read(&mut jar, kind, available, &mut required)?;
+    // По одному описанию нельзя отличить наблюдателя от отменяющего внедрения.
+    let mode = if descriptor.observer_classes.is_empty() { mode } else { Mode::Translate };
     let mut classes = BTreeMap::new();
     if mode == Mode::Metadata && libraries.is_empty() { return Ok((descriptor, classes)); }
     let mut sources = BTreeMap::new();
@@ -98,7 +100,12 @@ pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode, available: &crate::Libr
     if sources.is_empty() { return Err("ожидается 1–128 классов".into()); }
     let mut ops = MAX_OPS;
     for (path, source) in sources {
-        let class = class::parse(&source.bytes, &mut ops).map_err(|e| format!("{path} ({e})"))?;
+        let owner = path.strip_suffix(".class").ok_or("неверный путь класса")?;
+        let class = if descriptor.observer_classes.iter().any(|name| name == owner) {
+            if source.library.is_some() { return Err("Mixin должен находиться в основном JAR".into()); }
+            class::parse_observer(&source.bytes, owner, &mut ops, &mut descriptor.observers)
+                .map_err(|e| format!("требует Mixin на сервере: {path} ({e})"))?
+        } else { class::parse(&source.bytes, &mut ops).map_err(|e| format!("{path} ({e})"))? };
         crate::api::fabric::validate_listeners(&class)?;
         if !matches!(class.parent.as_ref(), "java/lang/Object" | JAVA_PLUGIN) {
             return Err(format!("неподдерживаемый родитель {}", class.parent));
@@ -116,6 +123,23 @@ pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode, available: &crate::Libr
     if !required.is_empty() {
         let limits = crate::library::Limits { entries_left, bytes_left, code_left, ops };
         available.link(&required, &mut classes, limits)?;
+    }
+    // Обычный код не должен создавать экземпляр Mixin или вызывать его
+    // обработчики в обход порядка фаз. Проверяем также подключённые библиотеки.
+    for owner in &descriptor.observer_classes {
+        use crate::translate::Op;
+        if descriptor.observers.is_empty() { return Err("не найден наблюдатель Mixin".into()); }
+        for op in classes.values().flat_map(|c| &c.methods).flat_map(|m| &m.ops) {
+            let target = match op {
+                Op::New(name) | Op::Cast(name) | Op::InstanceOf(name) | Op::GuestArrayNew(name)
+                    | Op::Const(class::Literal::Class(name)) => name,
+                Op::Call(call) | Op::DelegateRecord(call) => &call.member.owner,
+                Op::Lambda(site) => &site.target.member.owner,
+                Op::Field { key, .. } => &key.owner,
+                _ => continue,
+            };
+            if target.as_ref() == owner { return Err("прямое обращение к классу Mixin".into()); }
+        }
     }
     Ok((descriptor, classes))
 }

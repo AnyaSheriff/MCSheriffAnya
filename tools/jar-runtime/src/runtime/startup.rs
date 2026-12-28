@@ -57,7 +57,10 @@ impl FabricStartup {
         let output = self.plugin.run_part(Input::default(), &mut self.budget, |run| {
             run.enabling = true;
             match phase {
-                FabricPhase::Main => run.initialize_entries(|i| matches!(i, Init::Main)),
+                FabricPhase::Main => {
+                    run.initialize_observers()?;
+                    run.initialize_entries(|i| matches!(i, Init::Main))
+                }
                 FabricPhase::Server => run.initialize_entries(|i| matches!(i, Init::Server | Init::Mod)),
                 FabricPhase::Commands => run.fire(Hook::Commands),
                 FabricPhase::Starting => run.fire(Hook::Starting),

@@ -119,6 +119,7 @@ mod tests {
     fn program(kind: Kind) -> Program {
         Program {
             descriptor: crate::descriptor::Descriptor {
+                observer_classes: vec![], observers: vec![],
                 info: crate::Info { kind, name: "probe".into(), version: "1".into() },
                 display_name: "Probe".into(), description: None, licenses: Default::default(),
                 authors: Default::default(), contributors: Default::default(), custom_keys: Default::default(),

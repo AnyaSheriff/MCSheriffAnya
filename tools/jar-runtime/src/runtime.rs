@@ -74,7 +74,7 @@ pub struct Output {
 pub(crate) enum Hook {
     Start, Stop, Join, Quit, Chat, Break, BeforeBreak, AfterBreak, BreakCancelled,
     Starting, Started, Stopping, Stopped, TickStart, TickEnd, Connect, Disconnect, Commands,
-    PlayerJoin, PlayerLeave,
+    PlayerJoin, PlayerLeave, TickHead, TickReturn,
 }
 
 /// Фазы одного такта. Планировщик выполняет задачи после входящих
@@ -216,6 +216,7 @@ pub(crate) struct State {
     disabled: bool,
     stopped: bool,
     open_tick: Option<u64>,
+    pending_tick: Option<(u64, Hook, Budget)>,
     pub initialization: BTreeMap<Text, Initialization>,
     statics: BTreeMap<Member,Value>,
     pub roots: Vec<Value>,
@@ -594,7 +595,8 @@ impl Plugin {
     }
 
     pub fn watches_ticks(&self) -> bool {
-        self.state.listeners.iter().any(|l| matches!(l.hook, Hook::TickStart|Hook::TickEnd))
+        self.state.listeners.iter().any(|l| matches!(l.hook,
+            Hook::TickHead | Hook::TickStart | Hook::TickEnd | Hook::TickReturn))
     }
 
     pub fn wants_tick_part(&self, now: u64, part: TickPart) -> bool {
@@ -634,14 +636,28 @@ impl Plugin {
         Ok(run.output)
     }
 
+    // При перезагрузке посреди такта закрываем его у старого экземпляра.
+    // У нового экземпляра нет соответствующего START, поэтому END он пропустит.
+    fn shutdown_part(&mut self, f: impl FnOnce(&mut Run<'_>) -> Result<()>) -> Result<Output> {
+        let mut actions = Vec::new();
+        if self.has_pending_tick_part() { actions = self.finish_tick_part()?.actions; }
+        if let Some(now) = self.state.open_tick {
+            actions.extend(self.tick_part(now, TickPart::End)?.actions);
+        }
+        let mut out = self.run(Input::default(), f)?;
+        actions.append(&mut out.actions);
+        out.actions = actions;
+        Ok(out)
+    }
+
     /// При остановке сервера игроки ещё подключены. При ручной выгрузке
     /// тот же порядок событий относится только к этому экземпляру.
     pub fn begin_stopping(&mut self) -> Result<Output> {
-        self.run(Input::default(), |run| run.begin_stopping())
+        self.shutdown_part(|run| run.begin_stopping())
     }
 
     pub fn before_save(&mut self) -> Result<Output> {
-        self.run(Input::default(), |run| run.before_save())
+        self.shutdown_part(|run| run.before_save())
     }
 
     pub fn watches_stopped(&self) -> bool {
@@ -649,7 +665,7 @@ impl Plugin {
     }
 
     pub fn stop(&mut self) -> Result<Output> {
-        self.run(Input::default(), |run| {
+        self.shutdown_part(|run| {
             run.before_save()?;
             if !run.state.stopped {
                 run.state.stopped = true;
@@ -660,21 +676,50 @@ impl Plugin {
     }
 
     pub fn tick_part(&mut self, now: u64, part: TickPart) -> Result<Output> {
+        let mut out = self.begin_tick_part(now, part)?;
+        if self.has_pending_tick_part() {
+            out.actions.extend(self.finish_tick_part()?.actions);
+        }
+        Ok(out)
+    }
+
+    /// Хозяин сначала вызывает HEAD у всех модов, затем START у всех.
+    /// В конце такта аналогично разделяем END и RETURN. Бюджет общий для пары.
+    pub fn begin_tick_part(&mut self, now: u64, part: TickPart) -> Result<Output> {
+        if self.has_pending_tick_part() { return Err("не завершён этап такта".into()); }
         if !self.wants_tick_part(now, part) {
             return Ok(Output { success: true, ..Output::default() });
         }
         self.state.tick = now;
-        self.run(Input::default(), |run| match part {
+        let (first, second) = match part {
             TickPart::Start => {
-                run.state.open_tick = Some(now);
-                run.fire(Hook::TickStart)
+                self.state.open_tick = Some(now);
+                (Hook::TickHead, Hook::TickStart)
             }
-            TickPart::Tasks => run.run_tasks(now),
+            TickPart::Tasks => return self.run(Input::default(), |run| run.run_tasks(now)),
             TickPart::End => {
-                run.state.open_tick = None;
-                run.fire(Hook::TickEnd)
+                self.state.open_tick = None;
+                (Hook::TickEnd, Hook::TickReturn)
             }
-        })
+        };
+        let mut budget = Budget::default();
+        let out = if self.state.listeners.iter().any(|l| l.hook == first) {
+            self.run_part(Input::default(), &mut budget, |run| run.fire(first))?
+        } else {
+            Output { success: true, ..Output::default() }
+        };
+        if self.state.listeners.iter().any(|l| l.hook == second) {
+            self.state.pending_tick = Some((now, second, budget));
+        }
+        Ok(out)
+    }
+
+    pub fn has_pending_tick_part(&self) -> bool { self.state.pending_tick.is_some() }
+
+    pub fn finish_tick_part(&mut self) -> Result<Output> {
+        let (now, hook, mut budget) = self.state.pending_tick.take().ok_or("нет начатого этапа такта")?;
+        self.state.tick = now;
+        self.run_part(Input::default(), &mut budget, |run| run.fire(hook))
     }
 
     pub fn tick(&mut self, now: u64) -> Result<Output> {
@@ -796,12 +841,30 @@ impl Run<'_> {
 
     fn enable(&mut self) -> Result<()> {
         self.enabling = true;
+        self.initialize_observers()?;
         self.initialize_entries(|_| true)?;
         self.fire(Hook::Commands)?;
         self.fire(Hook::Starting)?;
         self.fire(Hook::Start)?;
         self.fire(Hook::Started)?;
         self.enabling = false;
+        Ok(())
+    }
+
+    fn initialize_observers(&mut self) -> Result<()> {
+        let mut receivers = BTreeMap::new();
+        for (method, head) in &self.program.descriptor.observers {
+            let receiver = match receivers.entry(method.owner.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let this = self.new_object(&method.owner, 0)?;
+                    self.named(&method.owner, "<init>", "()V", vec![this.clone()])?;
+                    entry.insert(this)
+                }
+            };
+            let hook = if *head { Hook::TickHead } else { Hook::TickReturn };
+            self.listen(hook, Callback { receiver: receiver.clone(), method: Some(method.clone()) })?;
+        }
         Ok(())
     }
 
@@ -838,6 +901,7 @@ impl Run<'_> {
     fn begin_stopping(&mut self) -> Result<()> {
         if self.state.stopping { return Ok(()); }
         self.state.stopping = true;
+        self.state.pending_tick = None;
         self.state.open_tick = None;
         self.fire(Hook::Stopping)
     }
@@ -876,6 +940,11 @@ impl Run<'_> {
     fn fire_listener(&mut self, hook: Hook, cb: &Callback) -> Result<()> {
         use Handle::*;
         let id = self.state.serial;
+        if matches!(hook, self::Hook::TickHead | self::Hook::TickReturn) {
+            // Проверка при загрузке запрещает читать аргумент CallbackInfo.
+            self.callback(cb, vec![Value::Null])?;
+            return Ok(());
+        }
         if matches!(hook, self::Hook::BeforeBreak | self::Hook::AfterBreak | self::Hook::BreakCancelled) {
             let block = self.input.block.as_ref().ok_or("нет снимка блока")?;
             let mut args = vec![Value::Host(World(id)), Value::Host(Actor(id)), Value::Host(Block(id)),
@@ -955,7 +1024,7 @@ mod tests {
             display_name: "Probe".into(), description: None, licenses: Default::default(),
             authors: Default::default(), contributors: Default::default(), custom_keys: Default::default(),
             provides: Default::default(), permissions: Default::default(),
-            entries: vec![], commands: vec![],
+            entries: vec![], commands: vec![], observer_classes: vec![], observers: vec![],
         };
         let mut program = Program {
             descriptor, classes: BTreeMap::from([(class.name.clone(), class)]), bindings: BTreeMap::new(),
@@ -969,6 +1038,61 @@ mod tests {
             run.new_object(&"Probe".into(), 0)?;
             Ok(())
         })
+    }
+
+    #[test]
+    fn tick_observers_share_receiver_and_close_the_old_instance_once() {
+        let mut p = probe(false);
+        p.program.descriptor.info.kind = Kind::Fabric;
+        let trace = key("Probe", "trace", "I");
+        let class = p.program.classes.get_mut("Probe").unwrap();
+        class.fields = vec![Field { key: trace.clone(), static_: true, ty: Type::Int, initial: None }];
+        class.methods = vec![Method {
+            key: key("Probe", "<init>", "()V"), signature: Signature::parse("()V").unwrap(),
+            public: true, static_: false, event: None, locals: 1, stack: 0, ops: vec![Op::Return(Type::Void)],
+        }];
+        let observer = "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V";
+        let server = "(Lnet/minecraft/server/MinecraftServer;)V";
+        for (name, desc, digit) in [("head", observer, 1), ("start", server, 2), ("end", server, 3), ("ret", observer, 4)] {
+            let method = key("Probe", name, desc);
+            if desc == observer { p.program.descriptor.observers.push((method.clone(), digit == 1)); }
+            class.methods.push(Method {
+                key: method, signature: Signature::parse(desc).unwrap(), public: false, static_: false,
+                event: None, locals: 2, stack: 2, ops: vec![
+                    Op::Field { key: trace.clone(), write: false, static_: true },
+                    Op::Const(Literal::Integer(10)), Op::Math(Math::Mul),
+                    Op::Const(Literal::Integer(digit)), Op::Math(Math::Add),
+                    Op::Field { key: trace.clone(), write: true, static_: true }, Op::Return(Type::Void),
+                ],
+            });
+        }
+        p.run(Input::default(), |run| run.enable()).unwrap();
+        assert!(p.watches_ticks());
+        assert!(!p.wants_tick_part(1, TickPart::End));
+        let receiver = p.state.listeners[0].callback.receiver.clone();
+        assert_eq!(receiver, p.state.listeners[1].callback.receiver);
+        p.run(Input::default(), |run| {
+            run.enabling = true;
+            for (hook, name) in [(Hook::TickStart, "start"), (Hook::TickEnd, "end")] {
+                run.listen(hook, Callback { receiver: receiver.clone(), method: Some(key("Probe", name, server)) })?;
+            }
+            Ok(())
+        }).unwrap();
+        p.begin_tick_part(1, TickPart::Start).unwrap();
+        assert_eq!(p.state.statics[&trace], Value::Int(1));
+        p.finish_tick_part().unwrap();
+        p.tick_part(1, TickPart::Start).unwrap();
+        assert_eq!(p.state.statics[&trace], Value::Int(12));
+        p.begin_tick_part(1, TickPart::End).unwrap();
+        assert_eq!(p.state.statics[&trace], Value::Int(123));
+        p.finish_tick_part().unwrap();
+        p.tick_part(1, TickPart::End).unwrap();
+        assert_eq!(p.state.statics[&trace], Value::Int(1234));
+        p.tick_part(2, TickPart::Start).unwrap();
+        p.begin_stopping().unwrap();
+        p.stop().unwrap();
+        p.tick_part(2, TickPart::End).unwrap();
+        assert_eq!(p.state.statics[&trace], Value::Int(12_341_234));
     }
 
     #[test]

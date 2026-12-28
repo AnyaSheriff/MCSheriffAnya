@@ -463,7 +463,7 @@ impl Running {
     }
 
     fn tick_part(&mut self, now: u64, part: TickPart) -> Result<Output, String> {
-        match self { Self::Translated(p) => p.tick_part(now, part), Self::Jvm(p) => p.tasks(now) }
+        match self { Self::Translated(p) => p.begin_tick_part(now, part), Self::Jvm(p) => p.tasks(now) }
     }
 }
 
@@ -724,6 +724,8 @@ impl Host {
     }
 
     pub(in crate::plugins) fn begin_stopping(&mut self) {
+        // После запроса остановки обычный tick_end может уже не прийти.
+        self.tick_jars(self.shared_tick(), TickPart::End);
         let mut failures = Vec::new();
         for i in 0..self.jars.len() {
             if let Err(crash) = self.call_jar(i, Running::begin_stopping) {
@@ -1007,6 +1009,14 @@ impl Host {
             if self.jars[i].plugin.wants_tick_part(now, part)
                 && let Err(crash) = self.call_jar(i, |p| p.tick_part(now, part)) {
                 failures.push(crash);
+            }
+        }
+        if part != TickPart::Tasks {
+            for i in 0..self.jars.len() {
+                if self.jars[i].plugin.translated().is_some_and(Plugin::has_pending_tick_part)
+                    && let Err(crash) = self.call_jar(i, |p| p.fabric()?.finish_tick_part()) {
+                    failures.push(crash);
+                }
             }
         }
         self.bury(failures);

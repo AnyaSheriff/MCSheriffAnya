@@ -265,6 +265,7 @@ mod tests {
 
     fn descriptor(kind: Kind) -> Descriptor {
         Descriptor {
+            observer_classes: vec![], observers: vec![],
             info: crate::Info { kind, name: "sample".into(), version: "1.0".into() },
             display_name: "Проба".into(), description: None, licenses: Default::default(),
             authors: Default::default(), contributors: Default::default(), custom_keys: Default::default(),

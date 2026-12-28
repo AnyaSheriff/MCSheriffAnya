@@ -612,6 +612,7 @@ fn permission_checks_require_the_current_sender_of_the_declared_type() -> Result
     }}))?;
     let mut program = Program {
         descriptor: Descriptor {
+            observer_classes: vec![], observers: vec![],
             info: crate::Info { name: "probe".into(), version: "1".into(), kind: crate::Kind::Bukkit },
             display_name: "Probe".into(), description: None, licenses: Default::default(),
             authors: Default::default(), contributors: Default::default(), custom_keys: Default::default(),

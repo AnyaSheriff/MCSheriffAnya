@@ -76,6 +76,19 @@ jobs:
             --binary "$out/hosting-core" --probe "$out/jvm/libs/jvm-probe.jar" \
             --java "$MCSA_TEST_JAVA" --jars "$out/build/jars" --output "$out/jvm-live" --port 26991
           python3 -B tools/check_server_layout.py --binary target/release/mcsheriffanya --port 26902
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Check tick injections and diagnostic mod
+        run: |
+          python3 -B tools/jar-runtime/check_injections.py --binary target/release/mcsheriffanya \
+            --output "$MCSA_PROBES/injections" --port 26958
+          export MCSA_DIAGNOSTIC="$MCSA_PROBES/diagnostic"
+          python3 -B tools/jar-runtime/check_diagnostic.py --binary target/release/mcsheriffanya \
+            --contracts "$MCSA_PROBES/build/classes/java/contracts" --output "$MCSA_DIAGNOSTIC" --port 26930
+          cargo test --release --locked -p mcsa-jar --lib diagnostic_contracts -- --ignored
+          cat "$MCSA_DIAGNOSTIC/coverage.md" >> "$GITHUB_STEP_SUMMARY"
       - run: cargo test --release --locked --no-default-features
       - name: Check both launcher modes and build Linux x64 server.jar
         if: inputs.hosting

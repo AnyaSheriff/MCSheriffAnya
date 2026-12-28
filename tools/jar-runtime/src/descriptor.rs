@@ -63,6 +63,8 @@ impl Command {
 pub(crate) enum Init { Plugin, Main, Server, Mod }
 
 pub(crate) struct Descriptor {
+    pub observer_classes: Vec<String>,
+    pub observers: Vec<(crate::class::Member, bool)>,
     pub info: Info,
     pub display_name: String,
     pub description: Option<String>,
@@ -197,7 +199,7 @@ fn bukkit(text: &str) -> Result<Descriptor> {
         }
     }
     let description = v.get("description").and_then(Value::as_str).map(str::to_owned);
-    Ok(Descriptor { info, display_name, description, licenses: Arc::default(), provides: Arc::default(),
+    Ok(Descriptor { observer_classes: vec![], observers: vec![], info, display_name, description, licenses: Arc::default(), provides: Arc::default(),
         authors: Arc::default(), contributors: Arc::default(), custom_keys: Arc::default(),
         permissions, entries, commands })
 }
@@ -363,7 +365,7 @@ fn libraries(field: Option<&Value>) -> Result<Vec<String>> {
 // Fabric, схема 1. Строка или объект без environment относятся и к серверу.
 // Для общего файла дополнительно проверяем стороны внутри самой конфигурации.
 // https://docs.fabricmc.net/1.21.11/develop/getting-started/project-structure
-fn check_mixins(field: Option<&Value>, mut jar: Option<&mut Jar<'_>>) -> Result<()> {
+fn check_mixins(field: Option<&Value>, mut jar: Option<&mut Jar<'_>>, library: bool, observers: &mut Vec<String>) -> Result<()> {
     let Some(value) = field else { return Ok(()) };
     let entries = value.as_array().ok_or("в fabric.mod.json поле mixins должно быть списком")?;
     let mut budget = 256 * 1024;
@@ -392,7 +394,7 @@ fn check_mixins(field: Option<&Value>, mut jar: Option<&mut Jar<'_>>) -> Result<
             Some(Value::String(s)) if matches!(s.as_str(), "*" | "server") => (),
             _ => return Err(format!("в mixins[{i}].environment ожидается строка client, server или *")),
         }
-        if !checked.insert(config) { continue; }
+        if !checked.insert(config) { return Err(format!("повтор mixins[{i}].config")); }
         let scope = if environment.is_none() { " без environment" } else { "" };
         let blocked = || format!("mixins[{i}]{scope} требует Mixin на сервере, это пока не поддерживается");
         let Some(archive) = jar.as_deref_mut() else { return Err(blocked()); };
@@ -403,9 +405,13 @@ fn check_mixins(field: Option<&Value>, mut jar: Option<&mut Jar<'_>>) -> Result<
             .map_err(|e| format!("{} ({e})", blocked()))?;
         budget -= data.len();
         let text = std::str::from_utf8(&data).map_err(|_| format!("{} ({config}: нужен UTF-8)", blocked()))?;
-        if !mixin::client_only(text.trim_start_matches('\u{feff}'))
+        let text = text.trim_start_matches('\u{feff}');
+        if !mixin::client_only(text)
             .map_err(|e| format!("{} ({config}: {e})", blocked()))? {
-            return Err(blocked());
+            if library || !observers.is_empty() { return Err(blocked()); }
+            let owner = mixin::observer_class(text).ok_or_else(blocked)?;
+            if archive.index_for_name(&format!("{owner}.class")).is_none() { return Err(blocked()); }
+            observers.push(owner);
         }
     }
     Ok(())
@@ -513,7 +519,8 @@ fn fabric_fields(v: &Value, library: bool, available: &crate::Libraries, require
         _ => return Err("неподдерживаемое поле environment мода Fabric".into()),
     }
     let libraries = libraries(v.get("jars"))?;
-    check_mixins(v.get("mixins"), jar)?;
+    let mut observer_classes = Vec::new();
+    check_mixins(v.get("mixins"), jar, library, &mut observer_classes)?;
     // У accessWidener нет допустимой пустой формы. Для словарей разрешаем
     // только отсутствие поля или пустой объект, без подмены на null и [].
     if v.get("accessWidener").is_some() {
@@ -556,7 +563,7 @@ fn fabric_fields(v: &Value, library: bool, available: &crate::Libraries, require
         Some(_) => return Err("некорректное описание мода".into()),
         None => None,
     };
-    Ok((Descriptor { display_name, info, description, licenses: licenses(v.get("license"))?, provides,
+    Ok((Descriptor { observer_classes, observers: vec![], display_name, info, description, licenses: licenses(v.get("license"))?, provides,
         authors: people(v, "authors")?, contributors: people(v, "contributors")?, custom_keys: custom_keys(v.get("custom"))?,
         permissions: Permissions::default(), entries, commands: vec![] }, libraries))
 }

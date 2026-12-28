@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Синтетическая проверка HEAD/RETURN серверного такта без Java в PATH сервера."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from zipfile import ZipFile, ZipInfo
+
+from check_bundles import check_port
+from check_libraries import check
+from check_server import Check, configure, digest, require, stop_server
+
+STUBS = {
+    'net.fabricmc.fabric.api.event.Event': 'public abstract class Event<T> { public abstract void register(T handler); }',
+    'net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents': '''
+        import net.fabricmc.fabric.api.event.Event;
+        import net.minecraft.server.MinecraftServer;
+        public class ServerTickEvents {
+            public interface StartTick { void onStartTick(MinecraftServer server); }
+            public interface EndTick { void onEndTick(MinecraftServer server); }
+            public static final Event<StartTick> START_SERVER_TICK = null;
+            public static final Event<EndTick> END_SERVER_TICK = null;
+        }''',
+    'net.fabricmc.api.ModInitializer': 'public interface ModInitializer { void onInitialize(); }',
+    'net.minecraft.server.MinecraftServer': 'public class MinecraftServer {}',
+    'org.spongepowered.asm.mixin.Mixin': '''
+        import java.lang.annotation.*;
+        @Retention(RetentionPolicy.CLASS) @Target(ElementType.TYPE)
+        public @interface Mixin { Class<?>[] value(); }''',
+    'org.spongepowered.asm.mixin.injection.Inject': '''
+        import java.lang.annotation.*;
+        @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD)
+        public @interface Inject {
+            String[] method(); At[] at(); boolean cancellable() default false;
+        }''',
+    'org.spongepowered.asm.mixin.injection.At': '''
+        import java.lang.annotation.*;
+        @Retention(RetentionPolicy.RUNTIME)
+        public @interface At { String value(); }''',
+    'org.spongepowered.asm.mixin.injection.callback.CallbackInfo': 'public class CallbackInfo {}',
+}
+MAIN = '''
+public class Main implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() { System.out.println("tick probe init"); }
+}
+'''
+OBSERVER = '''
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+@Mixin(net.minecraft.server.MinecraftServer.class)
+public class TickObserver {
+    @Inject(method={"tickServer(Ljava/util/function/BooleanSupplier;)V"}, at={@At("HEAD")})
+    private void beforeTick(CallbackInfo ci) { System.out.println("tick probe head"); }
+
+    @Inject(method={"tickServer(Ljava/util/function/BooleanSupplier;)V"}, at={@At("RETURN")})
+    private void afterTick(CallbackInfo ci) { System.out.println("tick probe return"); }
+}
+'''
+# Меняем только один признак. В частности, первый обработчик остаётся корректным
+# при неизвестной точке второго: частичный запуск должен быть запрещён.
+NEGATIVE = {
+    'target': ('tickServer(', 'otherMethod('),
+    'cancellable': ('at={@At("HEAD")}', 'at={@At("HEAD")}, cancellable=true'),
+    'unknown-at': ('@At("RETURN")', '@At("UNKNOWN")'),
+    'read-ci': ('System.out.println', 'CallbackInfo copy = ci; System.out.println'),
+    'field': ('class TickObserver {', 'class TickObserver { private int extra;'),
+}
+EVENT = re.compile(r'\btick probe (init|head|return)\b')
+
+
+def build_probe(javac, root, path, observer, peer=None):
+    classes = root/'classes'
+    classes.mkdir(parents=True)
+    sources = []
+    main = MAIN
+    if peer:
+        main = '''import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+        public class Main implements net.fabricmc.api.ModInitializer {
+            public void onInitialize() {
+                ServerTickEvents.START_SERVER_TICK.register(server -> System.out.println("pair PEER start"));
+                ServerTickEvents.END_SERVER_TICK.register(server -> System.out.println("pair PEER end"));
+            }
+        }'''.replace('PEER',peer)
+        observer = observer.replace('tick probe ', 'pair '+peer+' ')
+    for name, body in {**STUBS, 'probe.Main': main, 'probe.TickObserver': observer}.items():
+        source = root/(name.replace('.', '/') + '.java')
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(f'package {name.rsplit(".", 1)[0]};\n{body}\n', encoding='utf-8')
+        sources.append(source)
+    subprocess.run([javac, '-proc:none', '--release', '17', '-classpath', classes,
+                    '-d', classes, *sources], cwd=root, check=True, timeout=60)
+    metadata = dict(schemaVersion=1, id='tick_probe', version='1.0.0', environment='server',
+                    entrypoints={'main': ['probe.Main']}, mixins=['probe.json'])
+    config = {'package': 'probe', 'server': ['TickObserver'], 'required': True}
+    if peer:
+        metadata['id'] += '_'+peer
+    with ZipFile(path, 'w') as archive:
+        archive.writestr(ZipInfo('fabric.mod.json'), json.dumps(metadata))
+        archive.writestr(ZipInfo('probe.json'), json.dumps(config))
+        for name in ('probe/Main.class', 'probe/TickObserver.class'):
+            archive.writestr(ZipInfo(name), (classes/name).read_bytes())
+
+
+def wait_ticks(session):
+    offset = len(session.log.read_text(encoding='utf-8', errors='replace'))
+    for _ in range(3):
+        session.wait_log('tick probe return', offset)
+        offset = len(session.log.read_text(encoding='utf-8', errors='replace'))
+
+
+def global_order(args, root, binary, report):
+    work = root/'pair'
+    for folder in ('config','plugins','mods','empty-path'):
+        (work/folder).mkdir(parents=True)
+    for peer in ('a','b'):
+        build_probe(args.javac, root/peer, work/'mods'/(peer+'.jar'), OBSERVER, peer)
+    port = args.port + 1
+    check_port(port)
+    env = configure(work, port)
+    log = args.output/'pair.log'
+    with log.open('wb') as stream:
+        server = subprocess.Popen([binary], cwd=work, env=env, stdin=subprocess.PIPE, stdout=stream,
+                                  stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        session = Check(server,report,log)
+        session.wait_log('Готово (',timeout=120)
+        for _ in range(4):
+            session.wait_log('pair b return',len(log.read_text(encoding='utf-8')))
+    finally:
+        report['pair_stop'] = stop_server(server)
+    require(server.returncode == 0, 'остановка сервера с двумя модами')
+    sequence = re.findall(r'\bpair ([ab]) (head|start|end|return)\b',log.read_text(encoding='utf-8'))
+    expected = [(peer, phase) for phase in ('head','start','end','return') for peer in ('a','b')]
+    ticks = len(sequence)//len(expected)
+    require(ticks >= 4 and sequence == expected*ticks, f'порядок двух модов: {sequence[:24]}')
+    report['pair_ticks'] = ticks
+
+
+def launch(binary, work, env, out, report):
+    log = out/'active.log'
+    check_port(report['port'])
+    with log.open('wb') as stream:
+        server = subprocess.Popen([binary], cwd=work, env=env, stdin=subprocess.PIPE, stdout=stream,
+                                  stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        session = Check(server, report, log)
+        session.wait_log('Готово (', timeout=120)
+        session.wait_log('tick probe init')
+        session.console('plugman list', 'Загружено (1): tick_probe')
+        wait_ticks(session)
+        session.console('plugman reload tick_probe', 'tick probe init', 'перезагружен tick_probe')
+        session.console('plugman list', 'Загружено (1): tick_probe')
+        wait_ticks(session)
+    finally:
+        report['active'] = dict(stop=stop_server(server), exit=server.returncode)
+    require(report['active'] == dict(stop='stop-and-stdin-eof', exit=0), 'остановка сервера')
+    text = log.read_text(encoding='utf-8')
+    require('panicked at' not in text, 'паника сервера')
+    events = EVENT.findall(text)
+    require(events[:1] == ['init'] and events.count('init') == 2, 'ожидалось два запуска')
+    reload_at = events.index('init', 1)
+    for phase, sequence in [('startup', events[1:reload_at]), ('reload', events[reload_at+1:])]:
+        pairs = len(sequence) // 2
+        require(pairs >= 3 and sequence == ['head', 'return'] * pairs,
+                f'{phase}: нарушен порядок HEAD/RETURN: {sequence}')
+        report['active'][phase] = pairs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--port', type=int, default=26958)
+    parser.add_argument('--javac', default='javac')
+    args = parser.parse_args()
+    check_port(args.port)
+    binary = args.binary.resolve(strict=True)
+    javac = Path(args.javac).resolve(strict=True) if '/' in args.javac else args.javac
+    args.output.mkdir(parents=True, exist_ok=False)
+    report = dict(sha256=digest(binary), port=args.port, jars={}, checks=[], commands=[], rows=[])
+    with tempfile.TemporaryDirectory(prefix='mcsa-inject-') as name:
+        root = Path(name)
+        work = root/'server'
+        for folder in ('config', 'plugins', 'mods', 'empty-path'):
+            (work/folder).mkdir(parents=True)
+        path = work/'mods/tick_probe.jar'
+        params = (binary, work, configure(work, args.port), args.output, report)
+        try:
+            cases = {case: OBSERVER.replace(old, new, 1) for case, (old, new) in NEGATIVE.items()}
+            for case, source in {**cases, 'valid': OBSERVER}.items():
+                build_probe(javac, root/case, path, source)
+                report['jars'][case] = digest(path)
+                if case == 'valid':
+                    check(*params, case, 0, 'OK  mods/tick_probe.jar', 'tick_probe', 'Перевод прошли 1 из 1')
+                else:
+                    check(*params, case, 1, 'ОШИБКА  mods/tick_probe.jar', 'Перевод прошли 0 из 1')
+                text = (args.output/f'{case}.log').read_text(encoding='utf-8')
+                require(not EVENT.search(text), f'{case}: запуск во время проверки')
+            launch(*params)
+            require(digest(path) == report['jars']['valid'], 'изменился файл пробы')
+            global_order(args,root,binary,report)
+            report['passed'] = True
+        finally:
+            (args.output/'result.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    print('Проверки HEAD/RETURN, перезагрузки и остановки прошли.')
+
+
+if __name__ == '__main__':
+    main()
