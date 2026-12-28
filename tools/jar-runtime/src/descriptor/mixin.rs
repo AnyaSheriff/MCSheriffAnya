@@ -24,12 +24,36 @@ const MAX_OBSERVERS: usize = 16;
 
 // На весь мод один предел. Сначала общие классы, затем серверные,
 // независимо от порядка ключей JSON. Приоритеты и плагины запрещены.
-pub(super) fn observer_classes(text: &str, previous: &[String]) -> Result<Vec<String>, &'static str> {
-    // client_only уже проверил повторы ключей, вложенность и типы полей.
-    let config: Value = serde_json::from_str(text).map_err(|_| "неверный JSON")?;
+pub(super) fn observer_classes(config: &Value, previous: &[String]) -> Result<Vec<String>, &'static str> {
+    // server_config уже проверил повторы ключей, вложенность и типы полей.
     let fields = config.as_object().ok_or("ожидается объект")?;
-    if fields.keys().any(|k| !matches!(k.as_str(), "required" | "minVersion" | "compatibilityLevel"
-        | "package" | "mixins" | "server" | "client")) { return Err("неподдерживаемая настройка"); }
+    for (key, value) in fields {
+        match key.as_str() {
+            "required" | "minVersion" | "compatibilityLevel" | "package" | "mixins" | "server" | "client" => (),
+            // На каждую фазу есть ровно одна точка вызова. Сдвиги, произвольные
+            // места внедрения и методы с @Overwrite не проходят проверку класса.
+            "injectors" | "overwrites" => {
+                for (name, option) in value.as_object().ok_or("ожидаются параметры Mixin")? {
+                    match (key.as_str(), name.as_str()) {
+                        ("injectors", "defaultRequire") if matches!(option.as_u64(), Some(0 | 1)) => (),
+                        ("injectors", "defaultRequire") => return Err("injectors.defaultRequire: допустимы 0 и 1"),
+                        ("injectors", "maxShiftBy") if option.as_u64() == Some(0) => (),
+                        ("injectors", "maxShiftBy") => return Err("injectors.maxShiftBy: допустим только 0"),
+                        ("injectors", _) => return Err("неподдерживаемый параметр injectors"),
+                        ("overwrites", "conformVisibility" | "requireAnnotations") if option.is_boolean() => (),
+                        _ => return Err("неподдерживаемый параметр overwrites"),
+                    }
+                }
+            }
+            "plugin" => return Err("требуется plugin"),
+            "parent" => return Err("требуется parent"),
+            "refmap" => return Err("требуется refmap"),
+            "priority" | "mixinPriority" => return Err("неподдерживаемый приоритет Mixin"),
+            "verbose" => return Err("настройка verbose"),
+            "setSourceFile" => return Err("настройка setSourceFile"),
+            _ => return Err("неизвестная настройка Mixin"),
+        }
+    }
     let package = config["package"].as_str().ok_or("нет пакета")?;
     let mut owners = Vec::new();
     for key in ["mixins", "server"] {
@@ -64,7 +88,7 @@ fn min_version(text: &str) -> bool {
 
 // Пропускаем только известные декларативные настройки. Даже пустой список
 // server не исключает загрузку классов через плагин или родительский файл.
-pub(super) fn client_only(text: &str) -> crate::Result<bool> {
+pub(super) fn server_config(text: &str) -> crate::Result<Option<Value>> {
     let mut json = serde_json::Deserializer::from_str(text);
     let config = super::Json(0).deserialize(&mut json).and_then(|v| json.end().map(|()| v))
         .map_err(|e| format!("конфигурация Mixin ({e})"))?;
@@ -109,12 +133,33 @@ pub(super) fn client_only(text: &str) -> crate::Result<bool> {
         };
         if !valid { return Err(format!("проверь поле Mixin {key}")); }
     }
-    Ok(safe && client && fields.contains_key("package"))
+    Ok((!safe || !client || !fields.contains_key("package")).then_some(config))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{client_only, observer_classes};
+    use super::server_config;
+
+    fn client_only(text: &str) -> crate::Result<bool> { Ok(server_config(text)?.is_none()) }
+
+    fn observer_classes(text: &str, previous: &[String]) -> crate::Result<Vec<String>> {
+        let config = server_config(text)?.ok_or("только клиент")?;
+        Ok(super::observer_classes(&config, previous)?)
+    }
+
+    #[test]
+    fn options_do_not_expand_the_single_site_profile() {
+        let check = |options: &str| observer_classes(&format!(r#"{{"package":"p","server":["T"],{options}}}"#), &[]);
+        for n in [0, 1] {
+            assert_eq!(check(&format!(r#""injectors":{{"defaultRequire":{n},"maxShiftBy":0}},"overwrites":{{"requireAnnotations":true,"conformVisibility":false}}"#)).unwrap(), ["p/T"]);
+        }
+        for options in [r#""injectors":{"defaultRequire":2}"#, r#""injectors":{"maxShiftBy":1}"#,
+            r#""injectors":{"defaultRequire":0,"defaultRequire":1}"#, r#""injectors":{"injectionPoints":[]}"#,
+            r#""overwrites":{"requireAnnotations":0}"#, r#""overwrites":{"unknown":true}"#,
+            r#""injectors":{"defaultRequire":1},"plugin":"p.Plugin""#, r#""refmap":"a.json""#] {
+            assert!(check(options).is_err(), "{options}");
+        }
+    }
 
     #[test]
     fn ordered_unique_observers_across_configs() {

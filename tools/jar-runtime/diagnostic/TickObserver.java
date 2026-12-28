@@ -7,7 +7,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(net.minecraft.server.MinecraftServer.class)
 public class TickObserver {
-    @Inject(method = "tickServer", at = @At("HEAD"))
+    @Inject(method = "tickServer", at = @At("HEAD"), require = 1, expect = 1, allow = 1)
     private void before(CallbackInfo ci) { if (Diagnostics.active()) Diagnostics.head(); }
 
     @Inject(method = "tickServer(Ljava/util/function/BooleanSupplier;)V", at = @At("RETURN"))

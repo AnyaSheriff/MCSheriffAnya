@@ -34,6 +34,7 @@ STUBS = {
         @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD)
         public @interface Inject {
             String[] method(); At[] at(); boolean cancellable() default false;
+            int require() default -1; int expect() default -1; int allow() default -1;
         }''',
     'org.spongepowered.asm.mixin.injection.At': '''
         import java.lang.annotation.*;
@@ -76,6 +77,9 @@ NEGATIVE = {
     'conditional-ci': ('System.out.println', 'if (ci == null) System.out.println'),
     'target': ('tickServer(', 'otherMethod('),
     'cancellable': ('at={@At("HEAD")}', 'at={@At("HEAD")}, cancellable=true'),
+    'require': ('at={@At("HEAD")}', 'at={@At("HEAD")}, require=2'),
+    'expect': ('at={@At("HEAD")}', 'at={@At("HEAD")}, expect=2'),
+    'allow': ('at={@At("HEAD")}', 'at={@At("HEAD")}, allow=2'),
     'unknown-at': ('@At("RETURN")', '@At("UNKNOWN")'),
     'read-ci': ('System.out.println', 'CallbackInfo copy = ci; System.out.println'),
     'field': ('class TickObserver {', 'class TickObserver { private int extra;'),
@@ -85,6 +89,7 @@ REASONS = {
     'stack-value': 'Mixin: ожидается кадр с пустым стеком',
     'conditional-ci': 'Mixin: неподдерживаемая инструкция условного наблюдателя',
     'cancellable': 'cancellable=false', 'unknown-at': 'At: допустимы только HEAD и RETURN',
+    'require': 'только require=1', 'expect': 'только expect=1', 'allow': 'только allow=1',
     'read-ci': 'доступ к this и CallbackInfo', 'field': 'класс без полей и интерфейсов',
 }
 EVENT = re.compile(r'\btick probe ([^\r\n]*)')
@@ -213,7 +218,7 @@ def main():
             positives = {
                 'short': OBSERVER.replace('tickServer(Ljava/util/function/BooleanSupplier;)V', 'tickServer'),
                 'branch': CONDITIONAL.replace('"tickServer"', '"tickServer(Ljava/util/function/BooleanSupplier;)V"'),
-                'valid': CONDITIONAL,
+                'valid': CONDITIONAL.replace('at={@At("HEAD")}', 'at={@At("HEAD")}, require=1, expect=1, allow=1'),
             }
             for case, source in {**cases, **positives}.items():
                 build_probe(javac, root/case, path, source)

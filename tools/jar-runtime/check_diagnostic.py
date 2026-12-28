@@ -49,7 +49,9 @@ def build(args, root, profile):
     with ZipFile(jar, 'x') as out:
         if full:
             meta['mixins'] = ['diagnostic.json']
-            out.writestr(ZipInfo('diagnostic.json'), json.dumps({'package':'diagnostic','required':True,'server':['TickObserver']}))
+            out.writestr(ZipInfo('diagnostic.json'), json.dumps({'package':'diagnostic','required':True,
+                'server':['TickObserver'], 'injectors':{'defaultRequire':1, 'maxShiftBy':0},
+                'overwrites':{'requireAnnotations':True}}))
         out.writestr(ZipInfo('fabric.mod.json'), json.dumps(meta))
         for path in sorted((classes/'diagnostic').glob('*.class')):
             out.writestr(ZipInfo('diagnostic/'+path.name), path.read_bytes())

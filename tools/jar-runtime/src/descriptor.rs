@@ -406,10 +406,10 @@ fn check_mixins(field: Option<&Value>, mut jar: Option<&mut Jar<'_>>, library: b
         budget -= data.len();
         let text = std::str::from_utf8(&data).map_err(|_| format!("{} ({config}: нужен UTF-8)", blocked()))?;
         let text = text.trim_start_matches('\u{feff}');
-        if !mixin::client_only(text)
+        if let Some(settings) = mixin::server_config(text)
             .map_err(|e| format!("{} ({config}: {e})", blocked()))? {
             if library { return Err(blocked()); }
-            let owners = mixin::observer_classes(text, observers).map_err(|e| format!("{} ({e})", blocked()))?;
+            let owners = mixin::observer_classes(&settings, observers).map_err(|e| format!("{} ({e})", blocked()))?;
             for owner in &owners {
                 if archive.index_for_name(&format!("{owner}.class")).is_none() {
                     return Err(format!("{} (не найден класс {owner})", blocked()));

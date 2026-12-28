@@ -138,6 +138,32 @@ fn fabric_accepts_client_only_mixin_configs_in_each_archive_role() {
 }
 
 #[test]
+fn observer_options_do_not_activate_passive_archives() {
+    assert_mixin_metadata(r#""demo.json""#, Some(r#"{"package":"probe","client":["Hud"],
+        "injectors":{"defaultRequire":2,"maxShiftBy":1},"overwrites":{"requireAnnotations":true}}"#), true);
+    let child = zip(&[("fabric.mod.json", MOD.as_bytes())]);
+    let class = simple_class("probe/Tick", false, 0);
+    let main = simple_class("probe/Good", false, 0);
+    let config = br#"{"package":"probe","server":["Tick"],"injectors":{"defaultRequire":1},
+        "overwrites":{"conformVisibility":false}}"#;
+    let pack = |extra: &str, nested: bool| {
+        let doc = format!(r#"{{"schemaVersion":1,"id":"probe","version":"1","mixins":["demo.json"]{extra}}}"#);
+        let mut files = vec![("fabric.mod.json", doc.as_bytes()), ("demo.json", &config[..]),
+                             ("probe/Tick.class", class.as_slice()), ("probe/Good.class", main.as_slice())];
+        if nested { files.push(("child.jar", child.as_slice())); }
+        zip(&files)
+    };
+    // Для активного Mixin даже inspect обязан проверить тело класса без аннотаций.
+    let active = pack(r#","entrypoints":{"main":["probe.Good"]}"#, false);
+    let err = inspect(Fabric, &active).unwrap_err();
+    assert!(err.contains("требует Mixin на сервере: probe/Tick.class"), "{err}");
+    let library = mcsa_jar::Libraries::default().register(pack("", false));
+    assert!(matches!(library, Err(e) if e.contains("требует Mixin на сервере")));
+    let bundle = pack(r#","jars":[{"file":"child.jar"}]"#, true);
+    assert!(matches!(mcsa_jar::fabric_bundle(&bundle), Err(e) if e.contains("требует Mixin на сервере")));
+}
+
+#[test]
 fn fabric_rejects_ambiguous_or_server_mixin_configs_in_each_archive_role() {
     assert_mixin_metadata(r#""demo.json""#, None, false);
     for config in [r#"{"package":"test.probe", "client":["Hud"]"#,

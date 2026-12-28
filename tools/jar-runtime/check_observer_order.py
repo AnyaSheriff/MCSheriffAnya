@@ -41,7 +41,7 @@ def compile_sources(javac, root):
     return classes
 
 
-def write_probe(path, classes, owners):
+def write_probe(path, classes, owners, options=None):
     metadata = dict(schemaVersion=1, id='tick_probe', version='1.0.0', environment='server',
                     entrypoints={'main': ['probe.Main']}, mixins=CONFIGS)
     with ZipFile(path, 'w') as archive:
@@ -49,6 +49,10 @@ def write_probe(path, classes, owners):
         for name, group in zip(reversed(CONFIGS), (owners[8:], owners[:8])):
             # Даже при обратном порядке ключей сначала выполняется список mixins.
             config = {'package': 'probe', 'server': group[4:], 'mixins': group[:4], 'required': True}
+            config['injectors'] = {'defaultRequire': CONFIGS.index(name), 'maxShiftBy': 0}
+            config['overwrites'] = {'requireAnnotations': True, 'conformVisibility': False}
+            if name == CONFIGS[-1] and options:
+                config.update(options)
             archive.writestr(ZipInfo(name), json.dumps(config))
         for owner in sorted({'Main', *owners} - {'Missing'}):
             name = f'probe/{owner}.class'
@@ -114,6 +118,19 @@ def main():
         params = (binary, work, configure(work, args.port), args.output, report)
         try:
             classes = compile_sources(javac, root)
+            bad_options = {
+                'count': ({'injectors': {'defaultRequire': 2}}, 'injectors.defaultRequire'),
+                'shift': ({'injectors': {'maxShiftBy': 1}}, 'injectors.maxShiftBy'),
+                'custom': ({'injectors': {'injectionPoints': ['probe.Extra']}}, 'параметр injectors'),
+                'overwrite': ({'overwrites': {'other': True}}, 'параметр overwrites'),
+                'plugin': ({'plugin': 'probe.Extra'}, 'требуется plugin'),
+                'refmap': ({'refmap': 'test.json'}, 'требуется refmap'),
+            }
+            for case, (options, reason) in bad_options.items():
+                write_probe(path, classes, OWNERS, options)
+                report['jars'][case] = digest(path)
+                check(*params, case, 1, 'ОШИБКА  mods/tick_probe.jar', 'mixins[1]', reason, 'Перевод прошли 0 из 1')
+                require(not EVENT.search((args.output/f'{case}.log').read_text(encoding='utf-8')), case)
             cases = {
                 'duplicate': OWNERS[:-1] + (OWNERS[0],),
                 'missing': OWNERS[:-1] + ('Missing',),
@@ -138,7 +155,7 @@ def main():
             report['passed'] = True
         finally:
             (args.output/'result.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
-    print('Проверены порядок HEAD/RETURN для 16 классов, перезагрузка, остановка и четыре отказа.')
+    print('Проверены порядок HEAD/RETURN для 16 классов, перезагрузка, остановка и десять отказов.')
 
 
 if __name__ == '__main__':

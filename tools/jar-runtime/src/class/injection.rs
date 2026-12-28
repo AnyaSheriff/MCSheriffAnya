@@ -22,7 +22,8 @@ fn single(r: &mut Reader<'_>, tag: u8) -> Result<()> {
 fn pairs(p: &Pool, r: &mut Reader<'_>, kind: &str,
          mut value: impl FnMut(&str, &mut Reader<'_>) -> Result<()>) -> Result<()> {
     let count = r.u16()?;
-    if !(1..=4).contains(&count) { return Err("Mixin: неверное число параметров".into()); }
+    let limit = if kind == INJECT { 7 } else { 4 };
+    if !(1..=limit).contains(&count) { return Err("Mixin: неверное число параметров".into()); }
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..count {
         let name = p.symbol(r.u16()?)?;
@@ -52,6 +53,12 @@ fn annotation(p: &Pool, r: &mut Reader<'_>, kind: &str) -> Result<Option<bool>> 
             (MIXIN, "value") => {
                 single(r, b'c')?;
                 if p.symbol(r.u16()?)?.as_ref() != SERVER { return Err("Mixin: другая цель".into()); }
+            }
+            // У наблюдателя одна цель и одна точка вызова выбранной фазы.
+            (INJECT, "require" | "expect" | "allow") => {
+                if r.u8()? != b'I' || !matches!(p.get(r.u16()?)?, Constant::Integer(1)) {
+                    return Err(format!("Inject: допустимо только {name}=1"));
+                }
             }
             (INJECT, "method") => {
                 single(r, b's')?;
@@ -227,6 +234,59 @@ pub(crate) fn observers(bytes: &[u8], owner: &str) -> Result<Vec<(Member, bool)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_annotation(kind: &str, data: &[u8]) -> Result<Option<bool>> {
+        use Constant::{Empty, Integer, Utf};
+        let p = Pool { table: vec![
+            Empty, Utf(INJECT.into()), Utf("method".into()), Utf(TICK.into()),
+            Utf("at".into()), Utf(AT.into()), Utf("value".into()), Utf("HEAD".into()),
+            Utf("require".into()), Utf("expect".into()), Utf("allow".into()), Integer(1),
+            Integer(0), Integer(-1), Integer(2), Utf("remap".into()), Utf("cancellable".into()),
+            Utf(MIXIN.into()), Utf(SERVER.into()), Utf("require".into()), Utf("RETURN".into()),
+        ], boot: vec![] };
+        let mut r = Reader::new(data);
+        let phase = annotation(&p, &mut r, kind)?;
+        r.done()?;
+        Ok(phase)
+    }
+
+    fn inject(extra: &[[u8; 5]], phase: u8) -> Vec<u8> {
+        let mut data = vec![0, 1, 0, 1, 0, 2 + extra.len() as u8,
+            0, 2, b'[', 0, 1, b's', 0, 3,
+            0, 4, b'[', 0, 1, b'@', 0, 5, 0, 1, 0, 6, b's', 0, phase];
+        for pair in extra { data.extend_from_slice(pair); }
+        data
+    }
+
+    #[test]
+    fn inject_accepts_optional_single_site_counts() {
+        for key in 8..=10 {
+            assert_eq!(parse_annotation(INJECT, &inject(&[[0, key, b'I', 0, 11]], 7)), Ok(Some(true)));
+        }
+        let all = [[0, 8, b'I', 0, 11], [0, 9, b'I', 0, 11], [0, 10, b'I', 0, 11],
+                   [0, 15, b'Z', 0, 12], [0, 16, b'Z', 0, 12]];
+        assert_eq!(parse_annotation(INJECT, &inject(&all, 20)), Ok(Some(false)));
+    }
+
+    #[test]
+    fn inject_rejects_bad_counts_and_wrong_levels() {
+        for key in 8..=10 {
+            for (tag, index) in [(b'I', 12), (b'I', 13), (b'I', 14), (b'I', 7), (b'Z', 11), (b'B', 11)] {
+                assert!(parse_annotation(INJECT, &inject(&[[0, key, tag, 0, index]], 7)).is_err());
+            }
+            let pair = [0, key, b'I', 0, 11];
+            assert!(parse_annotation(INJECT, &inject(&[pair, pair], 7)).is_err());
+            let mut nested = inject(&[], 7);
+            nested[23] = 2; // Два параметра у At.
+            nested.extend_from_slice(&pair);
+            assert!(parse_annotation(INJECT, &nested).is_err());
+            let mut class = vec![0, 1, 0, 17, 0, 2, 0, 6, b'[', 0, 1, b'c', 0, 18];
+            class.extend_from_slice(&pair);
+            assert!(parse_annotation(MIXIN, &class).is_err());
+        }
+        let aliases = [[0, 8, b'I', 0, 11], [0, 19, b'I', 0, 11]];
+        assert!(parse_annotation(INJECT, &inject(&aliases, 7)).is_err());
+    }
 
     #[test]
     fn same_frames_use_relative_offsets_and_exact_lengths() {
