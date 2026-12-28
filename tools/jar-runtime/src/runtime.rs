@@ -85,7 +85,7 @@ pub enum TickPart { Start, Tasks, End }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Handle {
     Logger, ServerLogger, NamedLogger(Text), Slf4jLogger(Text), Print, ErrorPrint,
-    Server, Manager, Scheduler, Context, Loader, Dedicated, Description,
+    Server, Manager, Scheduler, Context, Loader, Dedicated, ClientEnvironment, Description,
     Actor(u64), Event(u64), Source(u64), Connection(u64),
     Block(u64), Material(Text), World(u64), BlockState(u64), BlockEntity(u64),
     Command(Text), Hook(Hook), Task(tasks::TaskHandle), Dispatcher, Registry, Environment, Sender,
@@ -136,6 +136,8 @@ impl Value {
     }
     pub fn display(&self) -> Result<String> {
         match self {
+            Self::Host(Handle::Dedicated) => Ok("SERVER".into()),
+            Self::Host(Handle::ClientEnvironment) => Ok("CLIENT".into()),
             Self::Int(n)|Self::Host(Handle::BoxedInt(n)) => Ok(n.to_string()),
             Self::Long(n)|Self::Host(Handle::BoxedLong(n)) => Ok(n.to_string()),
             Self::Host(Handle::BoxedBool(b)) => Ok(b.to_string()),

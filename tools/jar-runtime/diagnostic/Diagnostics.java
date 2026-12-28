@@ -14,6 +14,7 @@ import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.loader.api.ModContainer;
+import net.fabricmc.loader.api.Version;
 import net.fabricmc.loader.api.metadata.ModMetadata;
 import net.fabricmc.loader.api.metadata.Person;
 
@@ -23,7 +24,7 @@ public final class Diagnostics implements ModInitializer, DedicatedServerModInit
     private static int stage, failed, step, phase, heads, starts, ends, returns;
     private static boolean order = true;
     private static final String ID = "mcsa_diagnostic";
-    private static final int LAST = 36;
+    private static final int LAST = 40;
 
     private static void advance(int expected) {
         if (stage != expected) order = false;
@@ -142,14 +143,27 @@ public final class Diagnostics implements ModInitializer, DedicatedServerModInit
                 System.out.println(true);
                 System.out.println(36);
                 System.out.println();
-                check("output", order && phase == 0 && starts == LAST && ends == LAST
-                    && (!Profile.MIXIN || (heads == LAST && returns == LAST))); break;
+                check("output", order && phase == 0 && starts == step && ends == step); break;
+            case 37:
+                EnvType[] first = EnvType.values();
+                EnvType[] second = EnvType.values();
+                boolean valid = first.length == 2 && first[0] == EnvType.CLIENT && first[1] == EnvType.SERVER;
+                first[0] = EnvType.SERVER;
+                check("environments", valid && first != second && second[0] == EnvType.CLIENT); break;
+            case 38:
+                check("environment-name", EnvType.valueOf("SERVER") == loader.getEnvironmentType()
+                    && EnvType.valueOf("CLIENT") == EnvType.CLIENT); break;
+            case 39: check("game-version", "26.3".equals(loader.getRawGameVersion())); break;
+            case 40:
+                check("version-parse", "1.2.3-beta+7".equals(Version.parse("1.2.3-beta+7").getFriendlyString())
+                    && "snapshot".equals(Version.parse("snapshot").getFriendlyString())); break;
             default:
                 if (step <= 24) check("java-" + (step-17), JavaChecks.run(step-17));
                 else check("collection-" + (step-25), CollectionChecks.run(step-25));
                 break;
         }
         if (step == LAST) {
+            if (!order || starts != LAST || ends != LAST || (Profile.MIXIN && (heads != LAST || returns != LAST))) failed++;
             System.out.println("MCSA-CHECK DONE failed=" + failed + " skipped=" + (Profile.MIXIN ? 0 : 2));
         }
     }

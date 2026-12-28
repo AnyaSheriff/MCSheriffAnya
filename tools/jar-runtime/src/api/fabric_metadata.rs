@@ -14,6 +14,7 @@ const CONTAINER: &str = "net/fabricmc/loader/api/ModContainer";
 const METADATA: &str = "net/fabricmc/loader/api/metadata/ModMetadata";
 const PERSON: &str = "net/fabricmc/loader/api/metadata/Person";
 const VERSION: &str = "net/fabricmc/loader/api/Version";
+const PARSE: &str = "(Ljava/lang/String;)Lnet/fabricmc/loader/api/Version;";
 const OPTIONAL: &str = "java/util/Optional";
 const COLLECTION: &str = "java/util/Collection";
 const INVALID: &str = "неверный вызов для сведений о моде Fabric";
@@ -84,6 +85,17 @@ impl PartialEq for FabricMod {
 
 impl Eq for FabricMod {}
 
+// Ветвления JVM сравнивают ссылки. Даже повторный parse той же строки
+// создаёт отдельную версию; содержимое сравнивают через getFriendlyString.
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedVersion(Text);
+
+impl PartialEq for ParsedVersion {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+
+impl Eq for ParsedVersion {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Group { Authors, Contributors }
 
@@ -99,6 +111,7 @@ pub(crate) enum View {
     Container(FabricMod),
     Metadata(FabricMod),
     Version(FabricMod),
+    Parsed(ParsedVersion),
     All(Arc<[FabricMod]>),
     Licenses(FabricMod),
     Provides(FabricMod),
@@ -114,7 +127,7 @@ impl View {
             (Self::Optional(_), OPTIONAL) |
             (Self::Container(_), CONTAINER) |
             (Self::Metadata(_), METADATA) |
-            (Self::Version(_), VERSION | "java/lang/Comparable") |
+            (Self::Version(_) | Self::Parsed(_), VERSION | "java/lang/Comparable") |
             (Self::Person(..), PERSON) |
             (Self::All(_) | Self::Licenses(_) | Self::Provides(_) | Self::People(..), COLLECTION | "java/lang/Iterable")
         )
@@ -155,6 +168,9 @@ impl View {
 }
 
 pub(super) fn resolve(k: &Member, mode: Mode) -> bool {
+    if mode == Mode::Static {
+        return (k.owner.as_ref(), k.name.as_ref(), k.desc.as_ref()) == (VERSION, "parse", PARSE);
+    }
     mode == Mode::Virtual && matches!((k.owner.as_ref(), k.name.as_ref(), k.desc.as_ref()),
         (LOADER, "isModLoaded", "(Ljava/lang/String;)Z") |
         (LOADER, "getModContainer", "(Ljava/lang/String;)Ljava/util/Optional;") |
@@ -179,6 +195,15 @@ fn flag(value: bool) -> Value { Value::Int(i32::from(value)) }
 fn read(mods: &Arc<[FabricMod]>, k: &Member, this: &Value, args: &[Value]) -> Result<Value> {
     let owner = k.owner.as_ref();
     let name = k.name.as_ref();
+    if owner == VERSION && name == "parse" {
+        // Fabric Loader 0.18.4, Version.parse: поддерживаем те же записи,
+        // что и для версий библиотек, без операторов условий и масок.
+        return match (this, args) {
+            (Value::Null, [Value::Str(s)]) if k.desc.as_ref() == PARSE && crate::version::valid_version(s) =>
+                Ok(View::Parsed(ParsedVersion(Arc::from(s.as_ref()))).value()),
+            _ => Err("неверная версия Fabric".into()),
+        };
+    }
     if owner == LOADER && matches!(this, Value::Host(Handle::Loader)) {
         return match (name, args) {
             ("getAllMods", []) => Ok(View::All(mods.clone()).value()),
@@ -225,6 +250,7 @@ fn read(mods: &Arc<[FabricMod]>, k: &Member, this: &Value, args: &[Value]) -> Re
         (View::Metadata(m), "getDescription", []) => Value::text(m.0.description.clone()),
         (View::Metadata(m), "getVersion", []) => Ok(View::Version(m.clone()).value()),
         (View::Version(m), "getFriendlyString", []) => Value::text(m.0.version.clone()),
+        (View::Parsed(v), "getFriendlyString", []) => Value::text(v.0.clone()),
         _ => Err(INVALID.into()),
     }
 }
@@ -233,6 +259,10 @@ pub(super) fn apply(run: &mut Run<'_>, k: &Member, this: &Value, args: &[Value])
     // В каждом моде сверяем основной id и ищем псевдоним двоичным поиском.
     // Один id занимает не более 64 байт.
     let cost = match (this, k.name.as_ref()) {
+        (Value::Null, "parse") => match args {
+            [Value::Str(s)] => 1 + s.len().min(crate::version::MAX_BYTES) / 16,
+            _ => 0,
+        },
         (Value::Host(Handle::Loader), "isModLoaded" | "getModContainer") =>
             run.state.fabric_mods.iter().map(FabricMod::lookup_cost).sum(),
         (Value::Host(Handle::FabricInfo(View::All(all))), "contains") => all.len(),
@@ -283,6 +313,71 @@ mod tests {
             program, state, input: Default::default(), output: Default::default(),
             fuel: 64, enabling: false, completing: false,
         }
+    }
+
+    #[test]
+    fn version_calls_require_exact_owner_mode_and_descriptor() {
+        for (name, desc, expected) in [("parse", PARSE, Mode::Static),
+            ("getFriendlyString", "()Ljava/lang/String;", Mode::Virtual)] {
+            let k = key(VERSION, name, desc);
+            for mode in [Mode::Static, Mode::Virtual, Mode::Special] {
+                assert_eq!(crate::api::resolve(&k, false, mode).is_some(), mode == expected);
+            }
+            assert!(!resolve(&key(METADATA, name, desc), expected));
+            assert!(!resolve(&key(VERSION, name, "()Ljava/lang/Object;"), expected));
+        }
+        assert!(!resolve(&key(VERSION, "parse", "(Ljava/lang/Object;)Lnet/fabricmc/loader/api/Version;"), Mode::Static));
+    }
+
+    #[test]
+    fn parsed_versions_preserve_spelling_and_have_independent_references() {
+        let mods = Arc::default();
+        let parse = key(VERSION, "parse", PARSE);
+        let friendly = key(VERSION, "getFriendlyString", "()Ljava/lang/String;");
+        let m = FabricMod::from_descriptor(&descriptor(Kind::Fabric)).unwrap();
+        let metadata = View::Metadata(m).value();
+        let get = key(METADATA, "getVersion", "()Lnet/fabricmc/loader/api/Version;");
+        let original = read(&mods, &get, &metadata, &[]).unwrap();
+        assert_eq!(read(&mods, &get, &metadata, &[]).unwrap(), original);
+        for text in ["1.0", "26.3.0", "1.2.3-rc.2+Build.007", "nightly-42", "dev_local"] {
+            let args = [Value::Str(text.into())];
+            let version = read(&mods, &parse, &Value::Null, &args).unwrap();
+            assert_eq!(version, version.clone());
+            assert_ne!(version, read(&mods, &parse, &Value::Null, &args).unwrap());
+            assert_ne!(version, original);
+            let Value::Host(Handle::FabricInfo(view)) = &version else { panic!() };
+            assert!(view.instance(VERSION) && view.instance("java/lang/Comparable"));
+            assert!(!view.instance(METADATA));
+            assert_eq!(read(&mods, &friendly, &version, &[]), Value::text(text));
+            assert_eq!(read(&mods, &friendly, &version, &[]) == read(&mods, &friendly, &original, &[]), text == "1.0");
+            assert!(read(&mods, &friendly, &version, &args).is_err());
+        }
+        assert!(read(&mods, &friendly, &metadata, &[]).is_err());
+        assert!(read(&mods, &friendly, &Value::Null, &[]).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_bad_inputs_and_charges_for_version_bytes() {
+        let program = program();
+        let mut state = State::default();
+        let mut run = session(&program, &mut state);
+        let parse = key(VERSION, "parse", PARSE);
+        let mods = Arc::default();
+        for text in ["", " ", " 1", "a\0b", "dev\n", "a/b", "1..2", "1.2-rc.01", "1.2+", "*", "1.x", ">=1"] {
+            assert!(read(&mods, &parse, &Value::Null, &[Value::Str(text.into())]).is_err(), "{text:?}");
+        }
+        let max = crate::version::MAX_BYTES;
+        let args = [Value::Str("a".repeat(max).into())];
+        let long = Value::Str("a".repeat(max + 1).into());
+        for bad in [vec![], vec![Value::Null], vec![Value::Int(1)], vec![long], vec![args[0].clone(); 2]] {
+            assert!(read(&mods, &parse, &Value::Null, &bad).is_err());
+        }
+        assert!(read(&mods, &parse, &Value::Host(Handle::Loader), &args).is_err());
+        run.fuel = 16;
+        assert!(apply(&mut run, &parse, &Value::Null, &args).is_err());
+        run.fuel = 17;
+        assert!(apply(&mut run, &parse, &Value::Null, &args).unwrap().is_some());
+        assert_eq!(run.fuel, 0);
     }
 
     #[test]

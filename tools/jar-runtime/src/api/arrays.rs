@@ -99,6 +99,13 @@ pub(crate) fn array_access(run: &mut Run<'_>, id: &Value, at: usize, write: Opti
     match array {
         Object::StringArray(_) if !matches!(value, Value::Str(_) | Value::Null) =>
             return Err(WRONG_COMPONENT.into()),
+        // Константы EnvType представлены встроенными объектами, а не ссылками на кучу мода.
+        Object::GuestArray { element, .. } if element.as_ref() == "net/fabricmc/api/EnvType" => {
+            use crate::runtime::Handle;
+            if !matches!(value, Value::Null | Value::Host(Handle::Dedicated | Handle::ClientEnvironment)) {
+                return Err(WRONG_COMPONENT.into());
+            }
+        }
         Object::GuestArray { element, .. } if value != Value::Null
             && (!matches!(value, Value::Ref(_)) || !super::instance(run, &value, element)?) =>
                 return Err(WRONG_COMPONENT.into()),

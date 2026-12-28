@@ -18,6 +18,7 @@ LABELS = ('startup-order environment loader metadata version alias custom enumer
           'list set tick-start tick-end inject-head inject-return').split()
 LABELS += [f'{prefix}-{n}' for prefix in ['java','collection'] for n in range(8)]
 LABELS += ['containers','description','people','output']
+LABELS += ['environments','environment-name','game-version','version-parse']
 
 
 def build(args, root, profile):

@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use serde_json::Value;
 
 const MAX_ALTERNATIVES: usize = 32;
-const MAX_BYTES: usize = 256;
+pub(crate) const MAX_BYTES: usize = 256;
 const MAX_TERMS: usize = 16;
 
 // Согласно SemanticVersion.getVersionComponent недостающие числа равны нулю.
@@ -161,15 +161,29 @@ fn label(text: &str) -> bool {
         && text.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-' | b'+'))
 }
 
+enum Parsed<'a> { Numeric(Version<'a>), Label }
+
+fn parse_version(version: &str) -> Option<Parsed<'_>> {
+    if version.len() > MAX_BYTES { return None; }
+    match Term::parse(version) {
+        Some(term) if version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && matches!(term.op, Op::Equal) => Some(Parsed::Numeric(term.bound)),
+        _ if label(version) => Some(Parsed::Label),
+        _ => None,
+    }
+}
+
+pub(crate) fn valid_version(version: &str) -> bool {
+    parse_version(version).is_some()
+}
+
 /// Только для версии уже найденной библиотеки. Наличие зависимости
 /// и принадлежность имени проверяет вызывающий код.
 pub(crate) fn supports_library(version: &str, requirement: &Value) -> bool {
-    if version.len() > MAX_BYTES { return false; }
-    let numeric = match Term::parse(version) {
-        Some(term) if version.as_bytes().first().is_some_and(u8::is_ascii_digit)
-            && matches!(term.op, Op::Equal) => Some(term.bound),
-        _ if label(version) => None,
-        _ => return false,
+    let numeric = match parse_version(version) {
+        Some(Parsed::Numeric(v)) => Some(v),
+        Some(Parsed::Label) => None,
+        None => return false,
     };
     // Массив может объединять числа и имена. Корректная альтернатива
     // другого типа просто не подходит. Ошибку синтаксиса не скрываем.

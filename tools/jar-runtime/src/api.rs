@@ -69,11 +69,13 @@ fn string_array_type(ty: &str) -> bool {
 
 pub(crate) fn guest_component(program: &crate::runtime::Program, name: &str) -> bool {
     program.classes.contains_key(name) || name == crate::class::record::PARENT || io::option_type(name)
+        || name == "net/fabricmc/api/EnvType"
 }
 
 // JLS §4.10.3. Для T[] действуют те же отношения между классами
 // и интерфейсами, что для экземпляра T, даже если массив пуст.
 fn guest_type(run: &Run<'_>, class: &str, ty: &str) -> bool {
+    if class == "net/fabricmc/api/EnvType" { return fabric::environment_type(ty); }
     if class == ty || ty == "java/lang/Object" { return true; }
     let Some(c) = run.program.classes.get(class) else { return false };
     let interfaces = if c.ancestors.is_empty() { &c.interfaces } else { &c.ancestors };
@@ -516,7 +518,20 @@ pub(crate) fn invoke(run: &mut Run<'_>, k: &Member, receiver: Option<Value>, a: 
         }
         Cancelled => { current(run,&this)?; bool_value(run.output.cancelled) }
         Loader => host(Handle::Loader),
+        Environment | GameVersion | Development if this != Value::Host(Handle::Loader) => Err("ожидается FabricLoader".into()),
         Environment => host(Handle::Dedicated),
+        // Версия мира сервера. Профиль совместимости клиента 774 её не меняет.
+        GameVersion => text("26.3"),
+        // Fabric Loader 0.18.4: values() возвращает новый массив в порядке объявления.
+        EnvValues => run.state.allocate(Object::GuestArray {
+            element: "net/fabricmc/api/EnvType".into(),
+            items: vec![Value::Host(Handle::ClientEnvironment), Value::Host(Handle::Dedicated)],
+        }).map(Some),
+        EnvValueOf => match a[0].string()? {
+            "CLIENT" => host(Handle::ClientEnvironment),
+            "SERVER" => host(Handle::Dedicated),
+            _ => Err("нет такой константы EnvType".into()),
+        },
         Development => bool_value(false),
         Listen => {
             let Value::Host(Handle::Hook(hook)) = this else { return Err("неизвестное событие Fabric".into()) };

@@ -25,6 +25,7 @@ pub(crate) fn constant(k: &Member) -> Option<Handle> {
             && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_') =>
                 Handle::Material(k.name.clone()),
         ("net/fabricmc/api/EnvType","SERVER","Lnet/fabricmc/api/EnvType;") => Handle::Dedicated,
+        ("net/fabricmc/api/EnvType","CLIENT","Lnet/fabricmc/api/EnvType;") => Handle::ClientEnvironment,
         // В пробе 1.21.11 повторное чтение возвращает один объект с представлением "{}".
         ("net/minecraft/class_2583","field_24360","Lnet/minecraft/class_2583;") => Handle::Style(super::style::Style::empty()),
         // enum.name() в отдельной пробе возвращает GRAY, строковое значение — §7.
@@ -43,7 +44,7 @@ pub(crate) enum Builtin {
     TaskInfo, TaskQueue, CancelTaskId, CancelTasks, TabCompleter, FabricInfo,
     Executor, CommandAliases, Name, Op, UserId, SendMessage, EventPlayer, Broadcast, Later, CancelTask,
     EventBlock, Coordinate(usize), Material, MaterialName,
-    ChatMessage, ChatSet, Cancel, Cancelled, Loader, Environment, Development,
+    ChatMessage, ChatSet, Cancel, Cancelled, Loader, Environment, Development, GameVersion, EnvValues, EnvValueOf,
     Listen, CommandLiteral, Execute, Dispatch, Source, Player, GameText, ReadGameText, ApplyStyle, StyleColor, StyleItalic, SendText,
     SdkListen(Hook), SdkCommand, SdkEvery, SdkReply, SdkSend, SdkArg, SdkLabel, SdkUuid,
 }
@@ -82,7 +83,7 @@ pub(crate) fn resolve(key: &Member, subclass: bool, mode: Mode) -> Option<Builti
         && n == "method_10862" && d == "(Lnet/minecraft/class_2583;)Lnet/minecraft/class_5250;" {
         return Some(ApplyStyle);
     }
-    let want_static = matches!(owner, "org/bukkit/Bukkit"|"org/slf4j/LoggerFactory"|"java/util/Objects"|
+    let want_static = matches!(owner, "org/bukkit/Bukkit"|"org/slf4j/LoggerFactory"|"java/util/Objects"|"net/fabricmc/api/EnvType"|
         "net/minecraft/text/Text"|"net/minecraft/network/chat/Component"|
         "net/minecraft/server/command/CommandManager"|"net/minecraft/commands/Commands")
         || matches!((owner,n),("java/lang/String","valueOf")|
@@ -170,6 +171,9 @@ pub(crate) fn resolve(key: &Member, subclass: bool, mode: Mode) -> Option<Builti
         ("org/bukkit/event/player/AsyncPlayerChatEvent"|"org/bukkit/event/Cancellable"|BUKKIT_BREAK,"isCancelled","()Z") => Cancelled,
         ("net/fabricmc/loader/api/FabricLoader","getInstance","()Lnet/fabricmc/loader/api/FabricLoader;") => Loader,
         ("net/fabricmc/loader/api/FabricLoader","getEnvironmentType","()Lnet/fabricmc/api/EnvType;") if mode == Mode::Virtual => Environment,
+        ("net/fabricmc/loader/api/FabricLoader","getRawGameVersion","()Ljava/lang/String;") if mode == Mode::Virtual => GameVersion,
+        ("net/fabricmc/api/EnvType","values","()[Lnet/fabricmc/api/EnvType;") => EnvValues,
+        ("net/fabricmc/api/EnvType","valueOf","(Ljava/lang/String;)Lnet/fabricmc/api/EnvType;") => EnvValueOf,
         ("net/fabricmc/loader/api/FabricLoader","isDevelopmentEnvironment","()Z") if mode == Mode::Virtual => Development,
         ("net/fabricmc/fabric/api/event/Event","register","(Ljava/lang/Object;)V") if mode == Mode::Virtual => Listen,
         ("com/mojang/brigadier/builder/LiteralArgumentBuilder"|"net/minecraft/server/command/CommandManager"|
@@ -245,6 +249,7 @@ mod tests {
         for (owner, name, desc) in [
             (loader, "getEnvironmentType", "()Lnet/fabricmc/api/EnvType;"),
             (loader, "isDevelopmentEnvironment", "()Z"),
+            (loader, "getRawGameVersion", "()Ljava/lang/String;"),
             ("net/fabricmc/fabric/api/event/Event", "register", "(Ljava/lang/Object;)V"),
         ] {
             let key = Member { owner: owner.into(), name: name.into(), desc: desc.into() };

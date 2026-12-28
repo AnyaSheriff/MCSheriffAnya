@@ -39,6 +39,7 @@ declarations['net.fabricmc.api.EnvType'] = 'public enum EnvType { CLIENT, SERVER
 declarations['net.fabricmc.loader.api.FabricLoader'] = '''public interface FabricLoader {
     static FabricLoader getInstance() { throw new AssertionError(); }
     net.fabricmc.api.EnvType getEnvironmentType();
+    String getRawGameVersion();
     boolean isDevelopmentEnvironment();
     boolean isModLoaded(String id);
     java.util.Optional<ModContainer> getModContainer(String id);
@@ -62,7 +63,10 @@ declarations['net.fabricmc.loader.api.metadata.ModMetadata'] = '''public interfa
     net.fabricmc.loader.api.Version getVersion();
 }'''
 declarations['net.fabricmc.loader.api.metadata.Person'] = 'public interface Person { String getName(); }'
-declarations['net.fabricmc.loader.api.Version'] = 'public interface Version { String getFriendlyString(); }'
+declarations['net.fabricmc.loader.api.Version'] = '''public interface Version {
+    String getFriendlyString();
+    static Version parse(String value) { throw new AssertionError(); }
+}'''
 declarations[eventType] = 'public abstract class Event<T> { public abstract void register(T handler); }'
 declarations['net.fabricmc.fabric.api.networking.v1.PacketSender'] = 'public interface PacketSender {}'
 

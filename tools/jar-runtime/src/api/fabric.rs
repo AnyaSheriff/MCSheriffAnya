@@ -48,7 +48,7 @@ pub(super) fn hook(owner: &str, name: &str) -> Option<Hook> {
 pub(super) fn instance(run: &Run<'_>, handle: &Handle, ty: &str) -> Result<bool> {
     let expected = match handle {
         Handle::Hook(h) if EVENTS.iter().any(|e| e.hook == *h) => "net/fabricmc/fabric/api/event/Event",
-        Handle::Dedicated => "net/fabricmc/api/EnvType",
+        Handle::Dedicated | Handle::ClientEnvironment => return Ok(environment_type(ty)),
         Handle::Server => "net/minecraft/server/MinecraftServer",
         Handle::Dispatcher => "com/mojang/brigadier/CommandDispatcher",
         Handle::Registry => "net/minecraft/commands/CommandBuildContext",
@@ -70,6 +70,11 @@ pub(super) fn instance(run: &Run<'_>, handle: &Handle, ty: &str) -> Result<bool>
         _ => return Err(format!("неподдерживаемая проверка типа {ty}")),
     };
     Ok(ty == expected)
+}
+
+pub(super) fn environment_type(ty: &str) -> bool {
+    matches!(ty, "net/fabricmc/api/EnvType" | "java/lang/Enum" | "java/lang/Comparable"
+        | "java/io/Serializable" | "java/lang/constant/Constable" | "java/lang/Object")
 }
 
 pub(super) fn register(run: &mut Run<'_>, hook: Hook, value: &Value) -> Result<()> {
@@ -134,6 +139,47 @@ mod tests {
         Run {
             program, state, input: Default::default(), output: Default::default(),
             fuel: 50000, enabling: true, completing: false,
+        }
+    }
+
+    #[test]
+    fn environments_are_exact_and_values_are_independent() {
+        use crate::translate::Mode;
+        let mut program = program(Kind::Fabric);
+        let mut state = State::default();
+        let key = |name: &str, desc: &str| Member { owner: "net/fabricmc/api/EnvType".into(), name:name.into(), desc:desc.into() };
+        let values = key("values", "()[Lnet/fabricmc/api/EnvType;");
+        let by_name = key("valueOf", "(Ljava/lang/String;)Lnet/fabricmc/api/EnvType;");
+        for method in [&values, &by_name] {
+            assert!(api::resolve(method, false, Mode::Virtual).is_none());
+            assert!(api::resolve(method, false, Mode::Special).is_none());
+            program.bindings.insert(method.clone(), api::resolve(method, false, Mode::Static).unwrap());
+        }
+        let mut run = startup(&program, &mut state);
+        for name in ["client", "Server", " SERVER", "SERVER ", ""] {
+            assert!(api::invoke(&mut run, &by_name, None, &[Value::text(name).unwrap()]).is_err());
+        }
+        assert!(api::invoke(&mut run, &by_name, None, &[Value::Null]).is_err());
+        let first = api::invoke(&mut run, &values, None, &[]).unwrap().unwrap();
+        let second = api::invoke(&mut run, &values, None, &[]).unwrap().unwrap();
+        assert_ne!(first, second);
+        use super::super::arrays::array_access;
+        let client = Value::Host(Handle::ClientEnvironment);
+        let server = Value::Host(Handle::Dedicated);
+        array_access(&mut run, &first, 0, Some(server.clone())).unwrap();
+        assert!(array_access(&mut run, &first, 0, Some(Value::Host(Handle::Loader))).is_err());
+        assert!(array_access(&mut run, &first, 0, Some(Value::text("CLIENT").unwrap())).is_err());
+        assert_eq!(array_access(&mut run, &first, 0, None).unwrap(), Some(server));
+        assert_eq!(array_access(&mut run, &second, 0, None).unwrap(), Some(client));
+        array_access(&mut run, &first, 0, Some(Value::Null)).unwrap();
+        for ty in ["[Lnet/fabricmc/api/EnvType;", "[Ljava/lang/Enum;", "[Ljava/lang/Object;"] {
+            assert!(api::instance(&run, &first, ty).unwrap());
+        }
+        assert!(!api::instance(&run, &first, "[Ljava/lang/String;").unwrap());
+        for name in ["CLIENT", "SERVER"] {
+            let item = api::invoke(&mut run, &by_name, None, &[Value::text(name).unwrap()]).unwrap().unwrap();
+            assert_eq!(item, Value::Host(api::constant(&key(name,"Lnet/fabricmc/api/EnvType;")).unwrap()));
+            assert_eq!(item.display().unwrap(), name);
         }
     }
 
