@@ -62,6 +62,7 @@ pub mod the_end;
 pub mod noise;
 pub mod ocean;
 mod seabed;
+mod hillside;
 pub mod region;
 pub mod terrain;
 mod terrain_edges;
@@ -835,6 +836,15 @@ impl Chunk {
         generator.grow_trees(&mut chunk, chunk_x, chunk_z, &columns);
         observe("trees", &chunk);
         vegetation::decorate(generator, &mut chunk, chunk_x, chunk_z, &columns);
+        // Выход проверяем после травы: она могла закрыть единственный
+        // проход от источника до первого такта воды.
+        if let Generator::Normal(terrain) = generator
+            && terrain.preview() && terrain.style() == terrain::Style::Vanilla
+        {
+            const SIDE: i32 = CHUNK_SIZE + 2;
+            hillside::spring(&mut chunk, terrain.seed(), chunk_x, chunk_z,
+                |x, z| columns[((x + 1) * SIDE + z + 1) as usize].height);
+        }
         observe("vegetation", &chunk);
         structure_terrain::build(generator, &mut chunk, chunk_x, chunk_z);
         observe("structure_terrain", &chunk);

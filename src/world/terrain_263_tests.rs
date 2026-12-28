@@ -85,17 +85,23 @@ fn high_forest_keeps_its_soil_across_the_old_stone_cutoff() {
     let terrain = Terrain::new(SEED, Style::Vanilla).with_preview(true);
     let old = Terrain::new(SEED, Style::Vanilla);
     let plateau = Column { biome: Biome::SavannaPlateau, ..Column::flat(132) };
-    assert_eq!(terrain.surface(&plateau, -1320, 132, 2190, 0), None);
+    assert_eq!(old.surface(&plateau, -1320, 132, 2190, 0), None);
+    let cliff = Column { biome: Biome::WindsweptSavanna, ..plateau };
+    assert_eq!(terrain.surface(&cliff, -1320, 132, 2190, 0), None);
     let cold = Column { biome: Biome::Taiga, ..Column::flat(180) };
     let x = (-128..128).find(|&x| terrain.snow_falls(&cold, x, 181, 0)).unwrap();
     assert_eq!(terrain.surface(&cold, x, 180, 0, 0), Some("grass_block[snowy=true]"));
-    for biome in [Biome::Forest, Biome::DarkForest, Biome::Taiga, Biome::SparseJungle, Biome::Plains] {
-        for height in [113, 114, 132] {
+    for biome in [Biome::Forest, Biome::DarkForest, Biome::Taiga, Biome::SparseJungle, Biome::Plains,
+                  Biome::Savanna, Biome::SavannaPlateau, Biome::PaleGarden] {
+        for height in [112, 113, 114, 132] {
             for steep in [false, true] {
                 let col = Column { biome, steep, ..Column::flat(height) };
                 for (depth, expected) in [(0, Some("grass_block")), (1, Some("dirt")),
                     (2, Some("dirt")), (3, Some("dirt")), (4, None)] {
-                    assert_eq!(terrain.surface(&col, -1320, height - depth, 2190, depth), expected, "{col:?}");
+                    let cliff = steep && height > 112
+                        && matches!(biome, Biome::Savanna | Biome::SavannaPlateau | Biome::PaleGarden);
+                    assert_eq!(terrain.surface(&col, -1320, height - depth, 2190, depth),
+                        if cliff { None } else { expected }, "{col:?}");
                 }
                 if height > 113 {
                     assert_eq!(old.surface(&col, -1320, height, 2190, 0), None);

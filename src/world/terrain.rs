@@ -647,9 +647,18 @@ impl Relief {
         self.surface -= 0.8 * influence * (1.0 - cut) * smooth_step((erosion - 0.12) / 0.24);
         let weight = influence * cut;
         self.surface += (bed - self.surface) * weight;
+        // В срезах 26.3 незамёрзшая равнинная река чаще мельче на блок,
+        // ущелья местами глубже. Не меняем сухой откос и узлы у самой
+        // кромки воды. Переход к замёрзшим рекам плавный [проверить].
+        let water = SEA as f64 - self.surface;
+        let warm = smooth_step((climate.temperature + 0.45) / 0.15);
+        let shallow = smooth_step((water - 5.0) / 3.0) * smooth_step((12.0 - water) / 2.0);
+        let deep = smooth_step((water - 11.0) / 5.0);
+        let shelf = weight * warm * (0.9 * shallow * (1.0 - gorge) - 2.5 * deep * gorge);
+        self.surface += shelf;
         self.wobble += (1.5 - self.wobble) * weight;
         self.rugged *= 1.0 - weight;
-        self.cap += (bed + 1.5 - self.cap) * weight;
+        self.cap += (bed + 1.5 - self.cap) * weight + shelf;
     }
 }
 
@@ -3774,6 +3783,8 @@ impl Terrain {
                     Biome::Forest | Biome::FlowerForest | Biome::BirchForest | Biome::OldGrowthBirchForest
                     | Biome::DarkForest | Biome::Taiga | Biome::Jungle | Biome::SparseJungle
                     | Biome::BambooJungle | Biome::Plains | Biome::SunflowerPlains))
+                && !(self.preview && self.style == Style::Vanilla && !column.steep
+                    && matches!(biome, Biome::Savanna | Biome::SavannaPlateau | Biome::PaleGarden))
                 && !snowy() => None,
             _ => match depth {
                 0 => Some(grass),
@@ -4016,6 +4027,23 @@ fn named(name: &str) -> i32 {
 #[cfg(all(test, not(seedmap_core)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn river_bed_adjustment_respects_frost_and_dry_banks() {
+        let sample = |temperature, erosion, weirdness| {
+            let c = Climate { continent: 0.25, erosion, weirdness, temperature, humidity: 0.0 };
+            let mut r = Relief { surface: 64.0, wobble: 2.0, rugged: 0.5, wide: 0.0, cap: 70.0 };
+            r.inland_river(&c);
+            r
+        };
+        let frozen = sample(-0.55, 0.2, 0.0);
+        let warm = sample(0.1, 0.2, 0.0);
+        assert_eq!(frozen.surface, SEA as f64 - 8.5);
+        assert!((warm.surface - frozen.surface - 0.9).abs() < 1e-8);
+        assert!((warm.cap - warm.surface - 1.5).abs() < 1e-8);
+        assert!(sample(0.1, -0.26, 0.0).surface < sample(-0.55, -0.26, 0.0).surface);
+        assert_eq!(sample(0.1, 0.2, 0.2).surface, 64.0);
+    }
 
     #[test]
     fn ridge_changes_keep_the_density_of_unrelated_landforms() {
