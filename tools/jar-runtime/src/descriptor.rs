@@ -408,10 +408,14 @@ fn check_mixins(field: Option<&Value>, mut jar: Option<&mut Jar<'_>>, library: b
         let text = text.trim_start_matches('\u{feff}');
         if !mixin::client_only(text)
             .map_err(|e| format!("{} ({config}: {e})", blocked()))? {
-            if library || !observers.is_empty() { return Err(blocked()); }
-            let owner = mixin::observer_class(text).ok_or_else(blocked)?;
-            if archive.index_for_name(&format!("{owner}.class")).is_none() { return Err(blocked()); }
-            observers.push(owner);
+            if library { return Err(blocked()); }
+            let owners = mixin::observer_classes(text, observers).map_err(|e| format!("{} ({e})", blocked()))?;
+            for owner in &owners {
+                if archive.index_for_name(&format!("{owner}.class")).is_none() {
+                    return Err(format!("{} (не найден класс {owner})", blocked()));
+                }
+            }
+            observers.extend(owners);
         }
     }
     Ok(())

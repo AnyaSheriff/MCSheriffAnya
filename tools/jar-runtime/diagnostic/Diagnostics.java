@@ -31,15 +31,15 @@ public final class Diagnostics implements ModInitializer, DedicatedServerModInit
         stage++;
     }
 
+    public static boolean active() { return step < LAST; }
+
     public static void head() {
-        if (step >= LAST) return;
         if (phase != 0) order = false;
         heads++;
         phase = 1;
     }
 
     public static void tail() {
-        if (step >= LAST) return;
         if (phase != 3) order = false;
         returns++;
         phase = 0;

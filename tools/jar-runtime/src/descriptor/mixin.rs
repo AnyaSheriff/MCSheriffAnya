@@ -20,20 +20,30 @@ fn number(value: &Value) -> bool {
     value.as_u64().is_some_and(|n| n <= i32::MAX as u64)
 }
 
-// В первом профиле разрешён один класс наблюдателя. Никаких плагинов,
-// наследования конфигурации, таблиц переименований или других внедрений.
-pub(super) fn observer_class(text: &str) -> Option<String> {
+const MAX_OBSERVERS: usize = 16;
+
+// На весь мод один предел. Сначала общие классы, затем серверные,
+// независимо от порядка ключей JSON. Приоритеты и плагины запрещены.
+pub(super) fn observer_classes(text: &str, previous: &[String]) -> Result<Vec<String>, &'static str> {
     // client_only уже проверил повторы ключей, вложенность и типы полей.
-    let config: Value = serde_json::from_str(text).ok()?;
-    let fields = config.as_object()?;
+    let config: Value = serde_json::from_str(text).map_err(|_| "неверный JSON")?;
+    let fields = config.as_object().ok_or("ожидается объект")?;
     if fields.keys().any(|k| !matches!(k.as_str(), "required" | "minVersion" | "compatibilityLevel"
-        | "package" | "mixins" | "server" | "client")) { return None; }
-    let package = fields.get("package")?.as_str()?;
-    let mut classes = ["mixins", "server"].into_iter().filter_map(|k| fields.get(k)?.as_array()).flatten();
-    let name = classes.next()?.as_str()?;
-    if classes.next().is_some() { return None; }
-    let owner = format!("{package}.{name}");
-    class_name(&owner).then(|| owner.replace('.', "/"))
+        | "package" | "mixins" | "server" | "client")) { return Err("неподдерживаемая настройка"); }
+    let package = config["package"].as_str().ok_or("нет пакета")?;
+    let mut owners = Vec::new();
+    for key in ["mixins", "server"] {
+        let Some(classes) = fields.get(key) else { continue; };
+        for value in classes.as_array().ok_or("ожидается список классов")? {
+            if previous.len() + owners.len() >= MAX_OBSERVERS { return Err("допустимо до 16 наблюдателей"); }
+            let name = format!("{package}.{}", value.as_str().ok_or("ожидается имя класса")?);
+            if !class_name(&name) { return Err("неверное имя наблюдателя"); }
+            let owner = name.replace('.', "/");
+            if previous.contains(&owner) || owners.contains(&owner) { return Err("повтор наблюдателя"); }
+            owners.push(owner);
+        }
+    }
+    (!owners.is_empty()).then_some(owners).ok_or("нет наблюдателей")
 }
 
 // Предел для разбора клиентских деклараций. Сам Mixin здесь не запускается.
@@ -104,7 +114,29 @@ pub(super) fn client_only(text: &str) -> crate::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::client_only;
+    use super::{client_only, observer_classes};
+
+    #[test]
+    fn ordered_unique_observers_across_configs() {
+        let text = r#"{"package":"p","server":["A"],"mixins":["Z","sub.B"],"client":["Hud"]}"#;
+        let owners = observer_classes(text, &[]).unwrap();
+        assert_eq!(owners, ["p/Z", "p/sub/B", "p/A"]);
+        for bad in [
+            r#"{"package":"p.sub","server":["B"]}"#,
+            r#"{"package":"p","mixins":["X"],"server":["X"]}"#,
+            r#"{"package":"p","server":["X","X"]}"#,
+            r#"{"package":"p","server":["X"],"priority":1}"#,
+            r#"{"package":"p","server":[]}"#,
+        ] {
+            assert!(observer_classes(bad, &owners).is_err(), "{bad}");
+        }
+        let names = (0..13).map(|i| format!("C{i}")).collect::<Vec<_>>();
+        let next = serde_json::json!({"package":"p", "server":names}).to_string();
+        let mut all = owners.clone();
+        all.extend(observer_classes(&next, &owners).unwrap());
+        assert_eq!(all.len(), 16);
+        assert!(observer_classes(r#"{"package":"p","server":["Extra"]}"#, &all).is_err());
+    }
 
     #[test]
     fn declarative_client() {

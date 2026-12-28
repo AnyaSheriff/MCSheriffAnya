@@ -43,6 +43,8 @@ STUBS = {
 }
 MAIN = '''
 public class Main implements net.fabricmc.api.ModInitializer {
+    private static int ticks;
+    public static boolean odd() { return (++ticks & 1) != 0; }
     public void onInitialize() { System.out.println("tick probe init"); }
 }
 '''
@@ -63,14 +65,29 @@ public class TickObserver {
 '''
 # Меняем только один признак. В частности, первый обработчик остаётся корректным
 # при неизвестной точке второго: частичный запуск должен быть запрещён.
+CONDITIONAL = OBSERVER.replace('tickServer(Ljava/util/function/BooleanSupplier;)V', 'tickServer', 1).replace(
+    'System.out.println("tick probe head");', '''
+        if (Main.odd()) System.out.println("tick probe odd");
+        else System.out.println("tick probe even");
+        System.out.println("tick probe head");''')
 NEGATIVE = {
+    'wrong-descriptor': ('tickServer(Ljava/util/function/BooleanSupplier;)V', 'tickServer()V'),
+    'stack-value': ('System.out.println("tick probe head")', 'System.out.println(Main.odd() ? "tick probe odd" : "tick probe even")'),
+    'conditional-ci': ('System.out.println', 'if (ci == null) System.out.println'),
     'target': ('tickServer(', 'otherMethod('),
     'cancellable': ('at={@At("HEAD")}', 'at={@At("HEAD")}, cancellable=true'),
     'unknown-at': ('@At("RETURN")', '@At("UNKNOWN")'),
     'read-ci': ('System.out.println', 'CallbackInfo copy = ci; System.out.println'),
     'field': ('class TickObserver {', 'class TickObserver { private int extra;'),
 }
-EVENT = re.compile(r'\btick probe (init|head|return)\b')
+REASONS = {
+    'wrong-descriptor': 'Inject: другой метод', 'target': 'Inject: другой метод',
+    'stack-value': 'Mixin: ожидается кадр с пустым стеком',
+    'conditional-ci': 'Mixin: неподдерживаемая инструкция условного наблюдателя',
+    'cancellable': 'cancellable=false', 'unknown-at': 'At: допустимы только HEAD и RETURN',
+    'read-ci': 'доступ к this и CallbackInfo', 'field': 'класс без полей и интерфейсов',
+}
+EVENT = re.compile(r'\btick probe ([^\r\n]*)')
 
 
 def build_probe(javac, root, path, observer, peer=None):
@@ -165,8 +182,9 @@ def launch(binary, work, env, out, report):
     require(events[:1] == ['init'] and events.count('init') == 2, 'ожидалось два запуска')
     reload_at = events.index('init', 1)
     for phase, sequence in [('startup', events[1:reload_at]), ('reload', events[reload_at+1:])]:
-        pairs = len(sequence) // 2
-        require(pairs >= 3 and sequence == ['head', 'return'] * pairs,
+        pairs = len(sequence) // 3
+        expected = [item for i in range(pairs) for item in ('even' if i % 2 else 'odd', 'head', 'return')]
+        require(pairs >= 3 and sequence == expected,
                 f'{phase}: нарушен порядок HEAD/RETURN: {sequence}')
         report['active'][phase] = pairs
 
@@ -192,13 +210,18 @@ def main():
         params = (binary, work, configure(work, args.port), args.output, report)
         try:
             cases = {case: OBSERVER.replace(old, new, 1) for case, (old, new) in NEGATIVE.items()}
-            for case, source in {**cases, 'valid': OBSERVER}.items():
+            positives = {
+                'short': OBSERVER.replace('tickServer(Ljava/util/function/BooleanSupplier;)V', 'tickServer'),
+                'branch': CONDITIONAL.replace('"tickServer"', '"tickServer(Ljava/util/function/BooleanSupplier;)V"'),
+                'valid': CONDITIONAL,
+            }
+            for case, source in {**cases, **positives}.items():
                 build_probe(javac, root/case, path, source)
                 report['jars'][case] = digest(path)
-                if case == 'valid':
+                if case in positives:
                     check(*params, case, 0, 'OK  mods/tick_probe.jar', 'tick_probe', 'Перевод прошли 1 из 1')
                 else:
-                    check(*params, case, 1, 'ОШИБКА  mods/tick_probe.jar', 'Перевод прошли 0 из 1')
+                    check(*params, case, 1, 'ОШИБКА  mods/tick_probe.jar', 'Перевод прошли 0 из 1', REASONS[case])
                 text = (args.output/f'{case}.log').read_text(encoding='utf-8')
                 require(not EVENT.search(text), f'{case}: запуск во время проверки')
             launch(*params)

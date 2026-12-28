@@ -55,7 +55,7 @@ fn annotation(p: &Pool, r: &mut Reader<'_>, kind: &str) -> Result<Option<bool>> 
             }
             (INJECT, "method") => {
                 single(r, b's')?;
-                if p.symbol(r.u16()?)?.as_ref() != TICK { return Err("Inject: другой метод".into()); }
+                if !matches!(p.symbol(r.u16()?)?.as_ref(), TICK | "tickServer") { return Err("Inject: другой метод".into()); }
             }
             (INJECT, "at") => {
                 single(r, b'@')?;
@@ -75,6 +75,29 @@ fn annotation(p: &Pool, r: &mut Reader<'_>, kind: &str) -> Result<Option<bool>> 
         Ok(())
     })?;
     Ok(head)
+}
+
+// JVMS §4.7.4. Только same_frame и same_frame_extended: стек пуст,
+// локальные переменные совпадают с начальным кадром обработчика.
+pub(super) fn frames(data: &[u8], len: usize) -> Result<Vec<usize>> {
+    let mut r = Reader::new(data);
+    let count = usize::from(r.u16()?);
+    if count > 4096 { return Err("Mixin: слишком много кадров".into()); }
+    let mut result = Vec::with_capacity(count);
+    let mut base = 0;
+    for _ in 0..count {
+        let delta = match r.u8()? {
+            n @ 0..=63 => usize::from(n),
+            251 => usize::from(r.u16()?),
+            _ => return Err("Mixin: ожидается кадр с пустым стеком и прежними переменными".into()),
+        };
+        let offset = base + delta;
+        if offset >= len { return Err("Mixin: кадр вне Code".into()); }
+        result.push(offset);
+        base = offset + 1;
+    }
+    r.done()?;
+    Ok(result)
 }
 
 fn code(p: &Pool, r: &mut Reader<'_>, ctor: bool) -> Result<()> {
@@ -97,6 +120,8 @@ fn code(p: &Pool, r: &mut Reader<'_>, ctor: bool) -> Result<()> {
     let mut seen = std::collections::BTreeSet::new();
     for (name, data) in p.attributes(r)? {
         if !seen.insert(name.clone()) { return Err(format!("Mixin: повтор {name}")); }
+        // Сами кадры сверяются с адресами переходов при переводе метода.
+        if name.as_ref() == "StackMapTable" && !ctor && locals == 2 { continue; }
         let mut debug = Reader::new(data);
         let count = debug.u16()?;
         if count > 4096 { return Err("Mixin: слишком большая отладочная таблица".into()); }
@@ -197,4 +222,18 @@ pub(crate) fn observers(bytes: &[u8], owner: &str) -> Result<Vec<(Member, bool)>
     attributes(&p, &mut r, None)?;
     r.done()?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_frames_use_relative_offsets_and_exact_lengths() {
+        assert_eq!(frames(&[0, 3, 5, 0, 251, 0, 70], 78).unwrap(), [5, 6, 77]);
+        for bad in [&[0, 1, 64][..], &[0, 1, 251, 0], &[0, 1, 12], &[0, 2, 10, 1],
+                    &[0, 0, 1], &[0, 1, 255], &[16, 1]] {
+            assert!(frames(bad, 12).is_err());
+        }
+    }
 }

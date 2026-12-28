@@ -222,7 +222,8 @@ fn switch(r: &mut Reader<'_>, at: usize, table: bool, budget: &mut usize) -> Res
     Ok(Op::Switch(cases, default))
 }
 
-pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budget: &mut usize) -> Result<Vec<Op>> {
+pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budget: &mut usize,
+                   observer_frames: Option<&[usize]>) -> Result<Vec<Op>> {
     let mut r = Reader::new(bytes);
     let mut addresses = vec![usize::MAX; bytes.len()];
     let mut ops = Vec::new();
@@ -369,6 +370,7 @@ pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budge
         };
         ops.push(instruction);
     }
+    if let Some(frames) = observer_frames { check_targets(&ops, frames)?; }
     let resolve = |address: &mut usize| -> Result<()> {
         *address = addresses.get(*address).copied().filter(|&i| i != usize::MAX)
             .ok_or("переход не на начало инструкции")?;
@@ -385,6 +387,25 @@ pub(crate) fn code(bytes: &[u8], p: &Pool, locals: usize, sig: &Signature, budge
         }
     }
     Ok(ops)
+}
+
+// До замены байтовых смещений индексами инструкций проверяем полный список целей.
+fn check_targets(ops: &[Op], frames: &[usize]) -> Result<()> {
+    let mut targets = std::collections::BTreeSet::new();
+    for op in ops {
+        match op {
+            Op::Branch(_, dst) => { targets.insert(*dst); }
+            Op::Switch(cases, default) => {
+                targets.insert(*default);
+                targets.extend(cases.iter().map(|(_, dst)| *dst));
+            }
+            _ => (),
+        }
+    }
+    if targets.into_iter().ne(frames.iter().copied()) {
+        return Err("Mixin: кадры StackMapTable не совпадают с целями переходов".into());
+    }
+    Ok(())
 }
 
 impl Op {
@@ -425,9 +446,62 @@ impl Op {
     }
 }
 
-/// Все линии управления сходятся с одной высотой стека. Типы значений и
-/// ссылки на объекты дополнительно проверяются при каждом обращении.
-pub(crate) fn check_flow(ops: &[Op], max_stack: usize) -> Result<()> {
+// В условном наблюдателе все переходы и возвраты оставляют пустой стек,
+// поэтому каждый следующий блок можно проверять с нуля в порядке байткода.
+// Различаем категории JVM; конкретные классы ссылок проверяет исполнитель.
+fn observer_types(ops: &[Op]) -> Result<()> {
+    use Type::*;
+    let mut stack = Vec::new();
+    for op in ops {
+        let mut pop = |ty| if stack.pop() == Some(ty) { Ok(()) } else { Err("Mixin: неверный тип операнда") };
+        let result = match op {
+            Op::Null | Op::Const(Literal::String(_) | Literal::Class(_)) => Ref,
+            Op::Const(Literal::Integer(_)) => Int,
+            Op::Const(Literal::Long(_)) => Long,
+            Op::Const(Literal::Float(_)) => Float,
+            Op::Const(Literal::Double(_)) => Double,
+            Op::Field { key, write, static_ } => {
+                let ty = field_type(&key.desc)?;
+                if *write { pop(ty)?; }
+                if !static_ { pop(Ref)?; }
+                if *write { Void } else { ty }
+            }
+            Op::Call(call) if call.mode != Mode::Special => {
+                for &ty in call.sig.args.iter().rev() { pop(ty)?; }
+                if call.mode != Mode::Static { pop(Ref)?; }
+                call.sig.result
+            }
+            Op::Math(_) => { pop(Int)?; pop(Int)?; Int }
+            Op::Negate | Op::Narrow(_) => { pop(Int)?; Int }
+            Op::LongCompare => { pop(Long)?; pop(Long)?; Int }
+            Op::Cast(_) => { pop(Ref)?; Ref }
+            Op::InstanceOf(_) | Op::ArrayLength => { pop(Ref)?; Int }
+            Op::Branch(cond, _) => {
+                let ty = if matches!(cond, Condition::Refs(_) | Condition::Null(_)) { Ref } else { Int };
+                for _ in 0..cond.inputs() { pop(ty)?; }
+                Void
+            }
+            Op::Switch(..) => { pop(Int)?; Void }
+            Op::Return(Void) => Void,
+            Op::Drop => {
+                if !stack.pop().is_some_and(|ty: Type| ty.width() == 1) {
+                    return Err("Mixin: pop требует значение шириной в один слот".into());
+                }
+                Void
+            }
+            _ => return Err("Mixin: неподдерживаемая инструкция условного наблюдателя".into()),
+        };
+        if result != Void { stack.push(result); }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn check_flow(ops: &[Op], max_stack: usize) -> Result<()> {
+    flow(ops, max_stack, false)
+}
+
+pub(crate) fn flow(ops: &[Op], max_stack: usize, observer: bool) -> Result<()> {
     let mut depth = vec![None; ops.len()];
     let mut work = VecDeque::from([(0usize, 0usize)]);
     while let Some((pc, before)) = work.pop_front() {
@@ -440,6 +514,9 @@ pub(crate) fn check_flow(ops: &[Op], max_stack: usize) -> Result<()> {
         let (pop, push) = ops[pc].stack_effect();
         let after = before.checked_sub(pop).ok_or("пустой стек")? + push;
         if after > max_stack { return Err("стек превышает объявленный размер".into()); }
+        if observer && after != 0 && matches!(ops[pc], Op::Branch(..) | Op::Switch(..)) {
+            return Err("Mixin: непустой стек в точке перехода".into());
+        }
         match &ops[pc] {
             Op::Branch(test, dst) => {
                 work.push_back((*dst,after));
@@ -453,12 +530,38 @@ pub(crate) fn check_flow(ops: &[Op], max_stack: usize) -> Result<()> {
             _ => work.push_back((pc+1,after)),
         }
     }
+    if observer && depth.contains(&None) { return Err("Mixin: недостижимая инструкция".into()); }
+    if observer && ops.iter().any(|op| matches!(op, Op::Branch(..) | Op::Switch(..))) {
+        observer_types(ops)?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_frames_match_every_jump_and_require_empty_stack() {
+        let jump = Op::Branch(Condition::Always, 2);
+        assert!(check_targets(std::slice::from_ref(&jump), &[2]).is_ok());
+        for frames in [&[][..], &[1], &[2, 3]] {
+            assert!(check_targets(std::slice::from_ref(&jump), frames).is_err());
+        }
+        let ops = [Op::Null, jump, Op::Drop, Op::Return(Type::Void)];
+        assert!(check_flow(&ops, 1).is_ok());
+        assert!(flow(&ops, 1, true).is_err());
+        assert!(flow(&[Op::Return(Type::Void), Op::Return(Type::Void)], 0, true).is_err());
+        let test = || Op::Branch(Condition::Zero(Test::Eq), 2);
+        let ret = || Op::Return(Type::Void);
+        assert!(flow(&[Op::Null, test(), ret()], 1, true).is_err());
+        assert!(flow(&[Op::Const(Literal::Integer(1)), test(), ret()], 1, true).is_ok());
+        assert!(flow(&[Op::Const(Literal::Integer(1)), test(), Op::Const(Literal::Long(1)),
+            Op::Drop, Op::Drop, ret()], 2, true).is_err());
+        let switch = Op::Switch(vec![(1, 8), (2, 8)], 12);
+        assert!(check_targets(std::slice::from_ref(&switch), &[8, 12]).is_ok());
+        assert!(check_targets(&[switch], &[8]).is_err());
+    }
 
     #[test]
     fn primitive_array_stack_width_depends_on_element() {

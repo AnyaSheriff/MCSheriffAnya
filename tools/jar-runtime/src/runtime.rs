@@ -1043,6 +1043,47 @@ mod tests {
     }
 
     #[test]
+    fn observer_owners_keep_distinct_receivers_and_share_fuel() {
+        let mut p = probe(false);
+        p.program.descriptor.info.kind = Kind::Fabric;
+        let desc = "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V";
+        for owner in ["Zulu", "Alpha"] {
+            let mut class = probe(false).program.classes.remove("Probe").unwrap();
+            class.name = owner.into();
+            class.fields.clear();
+            class.methods.clear();
+            for (name, signature) in [("<init>", "()V"), ("head", desc), ("tail", desc)] {
+                let method = key(owner, name, signature);
+                if signature == desc { p.program.descriptor.observers.push((method.clone(), name == "head")); }
+                class.methods.push(Method {
+                    key: method, signature: Signature::parse(signature).unwrap(), public: false,
+                    static_: false, event: None, locals: 2, stack: 0, ops: vec![Op::Return(Type::Void)],
+                });
+            }
+            p.program.classes.insert(class.name.clone(), class);
+        }
+        p.run(Input::default(), |run| run.enable()).unwrap();
+        let listeners = &p.state.listeners;
+        assert_eq!(listeners.len(), 4);
+        assert_eq!(listeners[0].callback.receiver, listeners[1].callback.receiver);
+        assert_eq!(listeners[2].callback.receiver, listeners[3].callback.receiver);
+        assert_ne!(listeners[0].callback.receiver, listeners[2].callback.receiver);
+        let first = listeners[0].callback.clone();
+        p.run(Input::default(), |run| {
+            let before = run.fuel;
+            run.fire_listener(Hook::TickHead, &first)?;
+            let cost = before - run.fuel;
+            assert!(cost > 0);
+            run.fuel = cost;
+            assert!(run.fire(Hook::TickHead).is_err());
+            run.fuel = cost * 2;
+            run.fire(Hook::TickHead)?;
+            assert_eq!(run.fuel, 0);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
     fn tick_observers_share_receiver_and_close_the_old_instance_once() {
         let mut p = probe(false);
         p.program.descriptor.info.kind = Kind::Fabric;

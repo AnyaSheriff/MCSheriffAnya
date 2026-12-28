@@ -99,11 +99,13 @@ pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode, available: &crate::Libr
     if mode == Mode::Metadata { return Ok((descriptor, classes)); }
     if sources.is_empty() { return Err("ожидается 1–128 классов".into()); }
     let mut ops = MAX_OPS;
+    let mut hooks: BTreeMap<_, Vec<_>> = descriptor.observer_classes.iter()
+        .map(|owner| (owner.as_str(), Vec::new())).collect();
     for (path, source) in sources {
         let owner = path.strip_suffix(".class").ok_or("неверный путь класса")?;
-        let class = if descriptor.observer_classes.iter().any(|name| name == owner) {
+        let class = if let Some(methods) = hooks.get_mut(owner) {
             if source.library.is_some() { return Err("Mixin должен находиться в основном JAR".into()); }
-            class::parse_observer(&source.bytes, owner, &mut ops, &mut descriptor.observers)
+            class::parse_observer(&source.bytes, owner, &mut ops, methods)
                 .map_err(|e| format!("требует Mixin на сервере: {path} ({e})"))?
         } else { class::parse(&source.bytes, &mut ops).map_err(|e| format!("{path} ({e})"))? };
         crate::api::fabric::validate_listeners(&class)?;
@@ -124,11 +126,16 @@ pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode, available: &crate::Libr
         let limits = crate::library::Limits { entries_left, bytes_left, code_left, ops };
         available.link(&required, &mut classes, limits)?;
     }
+    // Регистрация следует порядку объявлений, а не сортировке путей в sources.
+    for owner in &descriptor.observer_classes {
+        let methods = hooks.get_mut(owner.as_str()).filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("не найден наблюдатель Mixin {owner}"))?;
+        descriptor.observers.append(methods);
+    }
     // Обычный код не должен создавать экземпляр Mixin или вызывать его
     // обработчики в обход порядка фаз. Проверяем также подключённые библиотеки.
-    for owner in &descriptor.observer_classes {
+    if !hooks.is_empty() {
         use crate::translate::Op;
-        if descriptor.observers.is_empty() { return Err("не найден наблюдатель Mixin".into()); }
         for op in classes.values().flat_map(|c| &c.methods).flat_map(|m| &m.ops) {
             let target = match op {
                 Op::New(name) | Op::Cast(name) | Op::InstanceOf(name) | Op::GuestArrayNew(name)
@@ -138,7 +145,7 @@ pub(crate) fn read(kind: Kind, bytes: &[u8], mode: Mode, available: &crate::Libr
                 Op::Field { key, .. } => &key.owner,
                 _ => continue,
             };
-            if target.as_ref() == owner { return Err("прямое обращение к классу Mixin".into()); }
+            if hooks.contains_key(target.as_ref()) { return Err("прямое обращение к классу Mixin".into()); }
         }
     }
     Ok((descriptor, classes))

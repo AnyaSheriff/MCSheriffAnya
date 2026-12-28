@@ -525,12 +525,13 @@ struct MethodInfo {
     locals: usize,
     stack: usize,
     handlers: bool,
+    observer_frames: Option<Vec<usize>>,
 }
 
 impl MethodInfo {
     // Здесь проверяем границы Code и таблицы исключений, не читая инструкции.
     fn read<'a>(key: &Member, flags: u16, event: Option<EventHandler>, pool: &Pool,
-                bytes: &'a [u8]) -> Result<(Self, &'a [u8])> {
+                bytes: &'a [u8], observer: bool) -> Result<(Self, &'a [u8])> {
         let static_ = flags & STATIC != 0;
         let needed = argument_slots(&key.desc)? + usize::from(!static_);
         if (key.name.as_ref() == "<clinit>" && (!static_ || key.desc.as_ref() != "()V"))
@@ -557,17 +558,24 @@ impl MethodInfo {
             }
             if catch != 0 { class_name(&pool.class(catch)?)?; }
         }
-        pool.attributes(&mut r)?;
+        let attrs = pool.attributes(&mut r)?;
+        let observer_frames = if observer {
+            let data = attrs.iter().find(|(name, _)| name.as_ref() == "StackMapTable");
+            Some(match data {
+                Some((_, bytes)) => injection::frames(bytes, len)?,
+                None => vec![],
+            })
+        } else { None };
         r.done()?;
-        Ok((Self { flags, event, locals, stack, handlers: handlers != 0 }, code))
+        Ok((Self { flags, event, locals, stack, handlers: handlers != 0, observer_frames }, code))
     }
 
     fn translate(&self, key: &Member, code: &[u8], pool: &Pool, budget: &mut usize) -> Result<Method> {
         if self.handlers { return Err(format!("{key} требует обработчиков исключений")); }
         if self.flags & SYNCHRONIZED != 0 { return Err(format!("синхронизированный метод {key}")); }
         let signature = Signature::parse(&key.desc).map_err(|e| format!("{key} ({e})"))?;
-        let ops = translate::code(code, pool, self.locals, &signature, budget).map_err(|e| format!("{key} ({e})"))?;
-        translate::check_flow(&ops, self.stack).map_err(|e| format!("{key} ({e})"))?;
+        let ops = translate::code(code, pool, self.locals, &signature, budget, self.observer_frames.as_deref()).map_err(|e| format!("{key} ({e})"))?;
+        translate::flow(&ops, self.stack, self.observer_frames.is_some()).map_err(|e| format!("{key} ({e})"))?;
         Ok(Method { key: key.clone(), signature, public: self.flags & PUBLIC != 0,
             static_: self.flags & STATIC != 0, event: self.event, locals: self.locals, stack: self.stack, ops })
     }
@@ -885,7 +893,7 @@ fn read_class(bytes: &[u8], mut eager: Option<&mut usize>, observer: bool) -> Re
     let mut methods = Vec::new();
     let mut deferred = BTreeMap::new();
     for (key, flags, event, bytes) in raw {
-        let (info, code) = MethodInfo::read(&key, flags, event, &p, bytes)?;
+        let (info, code) = MethodInfo::read(&key, flags, event, &p, bytes, observer)?;
         if let Some(budget) = eager.as_deref_mut() {
             methods.push(info.translate(&key, code, &p, budget)?);
         } else {
@@ -1135,12 +1143,12 @@ mod tests {
             0,1, 0,0, 0,0,0,3, 0xb1,0x57,0xb1, 0,1,
             0,0, 0,1, 0,1, 0,0, 0,0,
         ];
-        let (info, code) = MethodInfo::read(&key, STATIC, None, &pool, &bytes).unwrap();
+        let (info, code) = MethodInfo::read(&key, STATIC, None, &pool, &bytes, false).unwrap();
         assert!(info.translate(&key, code, &pool, &mut 32).is_err());
         for (index, bad) in [(14, 1), (16, 4), (18, 3), (20, 1)] {
             let original = bytes[index];
             bytes[index] = bad;
-            assert!(MethodInfo::read(&key, STATIC, None, &pool, &bytes).is_err());
+            assert!(MethodInfo::read(&key, STATIC, None, &pool, &bytes, false).is_err());
             bytes[index] = original;
         }
     }
@@ -1241,7 +1249,7 @@ mod tests {
             boot: vec![],
         };
         let sig = Signature::parse("()V").unwrap();
-        let decode = |bytes: &[u8]| translate::code(bytes, &p, 0, &sig, &mut 16);
+        let decode = |bytes: &[u8]| translate::code(bytes, &p, 0, &sig, &mut 16, None);
         let ops = decode(&[0xbd, 0, 2, 0xbd, 0, 4]).unwrap();
         assert!(matches!(ops.as_slice(), [Op::StringArrayNew, Op::ArrayNew]));
         assert!(matches!(decode(&[0xbd, 0, 8]).unwrap().as_slice(),

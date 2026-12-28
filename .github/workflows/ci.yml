@@ -84,6 +84,8 @@ jobs:
         run: |
           python3 -B tools/jar-runtime/check_injections.py --binary target/release/mcsheriffanya \
             --output "$MCSA_PROBES/injections" --port 26958
+          python3 -B tools/jar-runtime/check_observer_order.py --binary target/release/mcsheriffanya \
+            --output "$MCSA_PROBES/observer-order" --port 26929
           export MCSA_DIAGNOSTIC="$MCSA_PROBES/diagnostic"
           python3 -B tools/jar-runtime/check_diagnostic.py --binary target/release/mcsheriffanya \
             --contracts "$MCSA_PROBES/build/classes/java/contracts" --output "$MCSA_DIAGNOSTIC" --port 26930
