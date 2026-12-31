@@ -647,19 +647,17 @@ impl Relief {
         self.surface -= 0.8 * influence * (1.0 - cut) * smooth_step((erosion - 0.12) / 0.24);
         let weight = influence * cut;
         self.surface += (bed - self.surface) * weight;
-        // В срезах 26.3 незамёрзшая равнинная река чаще мельче на блок,
-        // ущелья местами глубже. Не меняем сухой откос и узлы у самой
-        // кромки воды. Переход к замёрзшим рекам плавный [проверить].
+        // По срезам 26.3 на равнине хватает небольшого подъёма дна.
+        // Переход к замёрзшим рекам плавный [проверить на других сидах].
         let water = SEA as f64 - self.surface;
         let warm = smooth_step((climate.temperature + 0.45) / 0.15);
         let shallow = smooth_step((water - 5.0) / 3.0) * smooth_step((12.0 - water) / 2.0);
         // У моря глубокая часть ущелья продолжается под водой. Внутри
         // материка старый дополнительный срез, наоборот, делал ямы глубже
-        // замеров 26.3. Ослабляем его вдали от устья [проверить].
+        // замеров 26.3. Оставляем его только у затопленного выхода к морю.
         let outlet = smooth_step((0.09 - climate.continent) / 0.15);
-        let deep = smooth_step((water - 11.0) / 5.0);
-        let shelf = weight * warm * (0.9 * shallow * (1.0 - gorge) - 0.5 * deep * gorge);
-        let continuation = 5.0 * channel * outlet * warm * gorge * smooth_step((water - 6.0) / 5.0)
+        let shelf = weight * warm * (0.3 * shallow * (1.0 - gorge));
+        let continuation = 10.0 * channel * outlet * warm * gorge * smooth_step((water - 6.0) / 5.0)
             * smooth_step((climate.continent + 0.1) / 0.04) * smooth_step((erosion + 0.48) / 0.15)
             * smooth_step((0.065 - offset) / 0.035);
         let shelf = shelf - continuation;
@@ -4045,10 +4043,10 @@ mod tests {
             r.surface
         };
         let extra = |c, y| bed(c, -0.6, y) - bed(c, 0.3, y);
-        assert!(extra(-0.06, 50.0) > 4.0);
+        assert!(extra(-0.06, 50.0) > 8.0);
         assert_eq!(extra(-0.06, 65.0), 0.0);
         assert_eq!(extra(-0.1, 50.0), 0.0);
-        assert!(extra(0.25, 50.0) <= 0.5);
+        assert_eq!(extra(0.25, 50.0), 0.0);
     }
 
     #[test]
@@ -4062,9 +4060,9 @@ mod tests {
         let frozen = sample(-0.55, 0.2, 0.0);
         let warm = sample(0.1, 0.2, 0.0);
         assert_eq!(frozen.surface, SEA as f64 - 8.5);
-        assert!((warm.surface - frozen.surface - 0.9).abs() < 1e-8);
+        assert!((warm.surface - frozen.surface - 0.3).abs() < 1e-8);
         assert!((warm.cap - warm.surface - 1.5).abs() < 1e-8);
-        assert!(sample(0.1, -0.26, 0.0).surface < sample(-0.55, -0.26, 0.0).surface);
+        assert_eq!(sample(0.1, -0.26, 0.0).surface, sample(-0.55, -0.26, 0.0).surface);
         assert_eq!(sample(0.1, 0.2, 0.2).surface, 64.0);
     }
 
