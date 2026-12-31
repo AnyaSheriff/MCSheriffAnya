@@ -15,7 +15,7 @@ pub(super) fn spring(chunk: &mut Chunk, seed: i64, cx: i32, cz: i32, height: imp
     let grass = state("grass_block");
     // Весь карман проверяем внутри чанка. Никаких запросов к соседним
     // чанкам: порядок их создания не влияет на выбор источника.
-    let mut best: Option<(u64, i32, i32, i32)> = None;
+    let mut best = None;
     for x in 1..CHUNK_SIZE - 1 {
         for z in 1..CHUNK_SIZE - 1 {
             let y = height(x, z) - 1;
@@ -24,6 +24,7 @@ pub(super) fn spring(chunk: &mut Chunk, seed: i64, cx: i32, cz: i32, height: imp
             if !solid(0, 0, 0) || !solid(0, -1, 0)
                 || !(solid(0, 1, 0) || chunk.block(x, y + 1, z) == grass) { continue; }
             let mut outlets = 0;
+            let mut drop = false;
             let enclosed = SIDES.iter().all(|&(dx, dz)| {
                 if solid(dx, 0, dz) { return true; }
                 // Выход ведёт на открытый склон, не в пещеру или шахту.
@@ -32,14 +33,17 @@ pub(super) fn spring(chunk: &mut Chunk, seed: i64, cx: i32, cz: i32, height: imp
                 let foot = chunk.block(x + dx, floor, z + dz);
                 if foot != grass && !bank.contains(&foot) { return false; }
                 outlets += 1;
+                // На плоском выходе вода иногда остаётся в маленькой чаше.
+                // Если есть выбор, предпочитаем свободную ступень вниз.
+                drop = floor < y - 1;
                 (floor + 1..=y + 1).all(|h| chunk.block(x + dx, h, z + dz) == AIR)
             });
             if !enclosed || outlets != 1 { continue; }
-            let key = hash(bits, x, y, z, 0x7B82_4EA3);
-            if best.is_none_or(|(old, ..)| key < old) { best = Some((key, x, y, z)); }
+            let candidate = (!drop, hash(bits, x, y, z, 0x7B82_4EA3), x, y, z);
+            if best.is_none_or(|old| candidate < old) { best = Some(candidate); }
         }
     }
-    if let Some((_, x, y, z)) = best {
+    if let Some((_, _, x, y, z)) = best {
         chunk.put_generated(x, y, z, state("water"), true);
     }
 }
@@ -47,6 +51,34 @@ pub(super) fn spring(chunk: &mut Chunk, seed: i64, cx: i32, cz: i32, height: imp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spring_prefers_a_drop_but_keeps_an_isolated_level_outlet() {
+        let stone = crate::blocks::state_by_name("stone").unwrap();
+        let water = crate::blocks::state_by_name("water").unwrap();
+        let seed = (0..4096).find(|&s| hash(s, 1, 0, -1, 0xD6B2_6E31).is_multiple_of(32)).unwrap() as i64;
+        for lower in [4, 10] {
+            for enabled in [false, true] {
+                let mut chunk = Chunk::new();
+                let height = |x, z| match (x, z) {
+                    (4 | 10, 5) => 81,
+                    (_, 5) if x == lower + 1 => 78,
+                    _ => 79,
+                };
+                for x in [4, 10] {
+                    if x == lower && !enabled { continue; }
+                    for (dx, dy, dz) in [(0, 0, 0), (0, 1, 0), (0, -1, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)] {
+                        chunk.put_generated(x + dx, 80 + dy, 5 + dz, stone, true);
+                    }
+                    chunk.put_generated(x + 1, height(x + 1, 5), 5, stone, true);
+                }
+                spring(&mut chunk, seed, 1, -1, height);
+                let selected = if enabled { lower } else { 14 - lower };
+                assert_eq!(chunk.block(selected, 80, 5), water);
+                assert_ne!(chunk.block(14 - selected, 80, 5), water);
+            }
+        }
+    }
 
     #[test]
     fn spring_needs_a_single_open_outlet_and_wakes_water() {

@@ -653,8 +653,16 @@ impl Relief {
         let water = SEA as f64 - self.surface;
         let warm = smooth_step((climate.temperature + 0.45) / 0.15);
         let shallow = smooth_step((water - 5.0) / 3.0) * smooth_step((12.0 - water) / 2.0);
+        // У моря глубокая часть ущелья продолжается под водой. Внутри
+        // материка старый дополнительный срез, наоборот, делал ямы глубже
+        // замеров 26.3. Ослабляем его вдали от устья [проверить].
+        let outlet = smooth_step((0.09 - climate.continent) / 0.15);
         let deep = smooth_step((water - 11.0) / 5.0);
-        let shelf = weight * warm * (0.9 * shallow * (1.0 - gorge) - 2.5 * deep * gorge);
+        let shelf = weight * warm * (0.9 * shallow * (1.0 - gorge) - 0.5 * deep * gorge);
+        let continuation = 5.0 * channel * outlet * warm * gorge * smooth_step((water - 6.0) / 5.0)
+            * smooth_step((climate.continent + 0.1) / 0.04) * smooth_step((erosion + 0.48) / 0.15)
+            * smooth_step((0.065 - offset) / 0.035);
+        let shelf = shelf - continuation;
         self.surface += shelf;
         self.wobble += (1.5 - self.wobble) * weight;
         self.rugged *= 1.0 - weight;
@@ -4027,6 +4035,21 @@ fn named(name: &str) -> i32 {
 #[cfg(all(test, not(seedmap_core)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gorge_outlet_deepens_only_submerged_channels() {
+        let bed = |continent, temperature, surface| {
+            let c = Climate { continent, erosion: -0.3, weirdness: 0.0, temperature, humidity: 0.0 };
+            let mut r = Relief { surface, wobble: 2.0, rugged: 0.5, wide: 0.0, cap: 70.0 };
+            r.inland_river(&c);
+            r.surface
+        };
+        let extra = |c, y| bed(c, -0.6, y) - bed(c, 0.3, y);
+        assert!(extra(-0.06, 50.0) > 4.0);
+        assert_eq!(extra(-0.06, 65.0), 0.0);
+        assert_eq!(extra(-0.1, 50.0), 0.0);
+        assert!(extra(0.25, 50.0) <= 0.5);
+    }
 
     #[test]
     fn river_bed_adjustment_respects_frost_and_dry_banks() {
