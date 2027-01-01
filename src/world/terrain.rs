@@ -672,12 +672,19 @@ impl Relief {
 /// горизонтали и 8 по высоте. Между узлами плотность интерполируется,
 /// ниже сетки — заведомо камень, выше — заведомо воздух.
 pub struct ReliefGrid {
+    mouths: Option<Box<Mouths>>,
     x0: i32,
     z0: i32,
     across_z: i32,
     y0: i32,
     layers: i32,
     nodes: Vec<f64>,
+}
+
+/// Воздушные прослойки в верхней части склона. Индексы по X и Z в блоках.
+struct Mouths {
+    stride: usize,
+    spans: Vec<(i16, i16)>,
 }
 
 impl ReliefGrid {
@@ -693,6 +700,11 @@ impl ReliefGrid {
 
     /// Та же плотность для локальной подгонки рельефа структур.
     pub(super) fn density(&self, x: i32, y: i32, z: i32) -> f64 {
+        if y > 80 && let Some(mouths) = &self.mouths {
+            let i = (x - self.x0) as usize * mouths.stride + (z - self.z0) as usize;
+            let (bottom, top) = mouths.spans[i];
+            if (i32::from(bottom)..=i32::from(top)).contains(&y) { return -1.0; }
+        }
         if y < self.y0 {
             return f64::from(self.y0 - y);
         }
@@ -1416,6 +1428,10 @@ impl Terrain {
     /// интерполируется. Узлы считаются только в полосе, где плотность может
     /// сменить знак: ниже неё заведомо камень, выше — заведомо воздух.
     pub fn relief_grid(&self, x_from: i32, z_from: i32, x_to: i32, z_to: i32) -> ReliefGrid {
+        self.relief_grid_inner(x_from, z_from, x_to, z_to, true)
+    }
+
+    fn relief_grid_inner(&self, x_from: i32, z_from: i32, x_to: i32, z_to: i32, check_width: bool) -> ReliefGrid {
         let x0 = x_from.div_euclid(CELL_WIDTH) * CELL_WIDTH;
         let z0 = z_from.div_euclid(CELL_WIDTH) * CELL_WIDTH;
         let across_x = (x_to.div_euclid(CELL_WIDTH) * CELL_WIDTH - x0) / CELL_WIDTH + 2;
@@ -1426,12 +1442,18 @@ impl Terrain {
         }
 
         let mut reliefs = Vec::with_capacity((across_x * across_z) as usize);
+        let mut candidates = Vec::new();
 
         for cx in 0..across_x {
             for cz in 0..across_z {
                 let (x, z) = (x0 + cx * CELL_WIDTH, z0 + cz * CELL_WIDTH);
                 let climate = self.climate_at(x, z);
 
+                if self.preview && self.style == Style::Vanilla && climate.temperature < -0.15
+                    && climate.erosion < -0.15 && climate.weirdness.abs() < 0.85
+                    && cx + 1 < across_x && cz + 1 < across_z {
+                    candidates.push((x,z,climate));
+                }
                 reliefs.push(self.relief_at(&climate, x, z));
             }
         }
@@ -1461,14 +1483,117 @@ impl Terrain {
             }
         }
 
-        ReliefGrid {
+        let mut grid = ReliefGrid {
+            mouths: None,
             x0,
             z0,
             across_z,
             y0,
             layers,
             nodes,
+        };
+        if y_top >= 86 && !candidates.is_empty() {
+            self.open_slope_caves(&mut grid, across_x, &candidates);
+            if check_width && grid.mouths.is_some() {
+                self.keep_wide_openings(&mut grid, across_x);
+            }
         }
+        grid
+    }
+
+    /// У входа должна быть ещё хотя бы одна открытая клетка с таким же
+    /// или близким дном. Смотрим исходные проёмы до фильтрации, чтобы
+    /// соседние столбцы подтверждали друг друга независимо от порядка.
+    fn keep_wide_openings(&self, grid: &mut ReliefGrid, across_x: i32) {
+        let Some(mut mouths) = grid.mouths.take() else { return; };
+        let width = (across_x - 1) * CELL_WIDTH;
+        let length = (grid.across_z - 1) * CELL_WIDTH;
+        let mut halo = None;
+        let mut rejected = Vec::new();
+        for (i, &(floor, roof)) in mouths.spans.iter().enumerate() {
+            if floor > roof { continue; }
+            let x = grid.x0 + (i / mouths.stride) as i32;
+            let z = grid.z0 + (i % mouths.stride) as i32;
+            let top = grid.top(x, z);
+            if top > i32::from(roof) { continue; }
+            if !grid.solid(x, i32::from(floor)-1, z) { rejected.push(i); continue; }
+            let adjacent = [(1,0),(-1,0),(0,1),(0,-1)].iter().any(|&(dx,dz)| {
+                let (u,v) = (x+dx,z+dz);
+                let (base, spans) = if (0..width).contains(&(u-grid.x0)) && (0..length).contains(&(v-grid.z0)) {
+                    (&*grid, &*mouths)
+                } else {
+                    // Достраиваем недостающую кайму только у входа на шве.
+                    let (g, openings) = halo.get_or_insert_with(|| {
+                        let mut g = self.relief_grid_inner(grid.x0-1,grid.z0-1,
+                            grid.x0+width,grid.z0+length,false);
+                        let openings = g.mouths.take();
+                        (g,openings)
+                    });
+                    let Some(s) = openings.as_deref() else { return false; };
+                    (&*g, s)
+                };
+                let j = (u-base.x0) as usize * spans.stride + (v-base.z0) as usize;
+                let (lo,hi) = spans.spans[j];
+                if lo > hi || (lo-floor).abs() > 3 || hi.min(roof)-lo.max(floor) < 2 { return false; }
+                base.top(u,v) == i32::from(hi) && base.solid(u,i32::from(lo)-1,v)
+            });
+            if !adjacent { rejected.push(i); }
+        }
+        for i in rejected { mouths.spans[i] = (1,0); }
+        grid.mouths = Some(mouths);
+    }
+
+    /// https://minecraft.wiki/w/Cave#Noise_caves — «entrances».
+    /// Пересечение двух шумов открывает верхний ход со стороны склона.
+    /// В глубине порог ниже, поэтому над частью хода остаётся навес.
+    /// Форма и частота — оценка по разрезам 26.3 [проверить].
+    fn open_slope_caves(&self, grid: &mut ReliefGrid, across_x: i32, cells: &[(i32,i32,Climate)]) {
+        let stride = ((grid.across_z - 1) * CELL_WIDTH) as usize;
+        let mut spans = Vec::new();
+        for &(x,z,c) in cells {
+            let penalty = 0.2 * (1.0 - smooth_step((-0.15 - c.erosion) / 0.225))
+                + 0.3 * smooth_step((c.temperature + 0.45) / 0.3)
+                + 0.25 * smooth_step((c.weirdness.abs() - 0.65) / 0.2);
+            if penalty >= 0.3 { continue; }
+            let mut tops = [0;16];
+            for dx in 0..4 { for dz in 0..4 {
+                tops[(dx*4+dz) as usize] = grid.top(x+dx,z+dz);
+            }}
+            let high = *tops.iter().max().unwrap();
+            if high < 86 { continue; }
+            let low = (*tops.iter().min().unwrap()-24).max(80);
+            let cave = self.cave_grid_from(x,z,x,z,low,high);
+            for dx in 0..4 { for dz in 0..4 {
+                let top = tops[(dx*4+dz) as usize];
+                if top < 86 { continue; }
+                let (u,v) = (x+dx,z+dz);
+                let [_,across,room] = cave.values(u,top,v);
+                if across < 0.35 || room < -0.04 { continue; }
+                let limit = 0.5 + penalty + 0.25 * smooth_step((0.08 - room) / 0.12);
+                let mut ceiling = None;
+                let mut floor = top;
+                for depth in 0..24 {
+                    let y = top - depth;
+                    if y <= 80 { break; }
+                    // При углублении порода у края может остаться над входом.
+                    // Свойства нижнего слоя проверяем в той же мировой сетке.
+                    let lower = cave.values(u,(top-12-depth.min(6)).max(80),v)[2];
+                    let threshold = limit + 0.25 * smooth_step((lower + 0.16) / 0.12)
+                        - 0.007 * f64::from(depth)
+                        + 0.3 * smooth_step(f64::from(96 - y) / 16.0)
+                        + 0.85 * smooth_step(f64::from(depth - 16) / 8.0);
+                    if cave.values(u,y,v)[1] > threshold {
+                        ceiling.get_or_insert(y);
+                        floor = y;
+                    } else if ceiling.is_some() || depth >= 6 { break; }
+                }
+                if let Some(roof) = ceiling && roof - floor >= 2 {
+                    if spans.is_empty() { spans.resize(((across_x-1)*CELL_WIDTH) as usize * stride,(1,0)); }
+                    spans[(u-grid.x0) as usize * stride+(v-grid.z0) as usize] = (floor as i16,roof as i16);
+                }
+            }}
+        }
+        if !spans.is_empty() { grid.mouths = Some(Box::new(Mouths { stride, spans })); }
     }
 
     /// Плотность в узле: больше нуля — камень. Поверхность там, где
@@ -2216,11 +2341,15 @@ impl Terrain {
 
     /// Сетка шумов пещер над участком — от дна мира до `y_to`.
     pub fn cave_grid(&self, x_from: i32, z_from: i32, x_to: i32, z_to: i32, y_to: i32) -> CaveGrid {
+        self.cave_grid_from(x_from,z_from,x_to,z_to,BOTTOM,y_to)
+    }
+
+    fn cave_grid_from(&self, x_from: i32, z_from: i32, x_to: i32, z_to: i32, y_from: i32, y_to: i32) -> CaveGrid {
         let x0 = x_from.div_euclid(CELL_WIDTH) * CELL_WIDTH;
         let z0 = z_from.div_euclid(CELL_WIDTH) * CELL_WIDTH;
         let across_x = (x_to.div_euclid(CELL_WIDTH) * CELL_WIDTH - x0) / CELL_WIDTH + 2;
         let across_z = (z_to.div_euclid(CELL_WIDTH) * CELL_WIDTH - z0) / CELL_WIDTH + 2;
-        let y0 = BOTTOM.div_euclid(CELL_HEIGHT) * CELL_HEIGHT;
+        let y0 = y_from.div_euclid(CELL_HEIGHT) * CELL_HEIGHT;
         let layers = (y_to.max(y0).div_euclid(CELL_HEIGHT) * CELL_HEIGHT - y0) / CELL_HEIGHT + 2;
         let mut nodes = Vec::with_capacity((across_x * across_z * layers) as usize);
 
@@ -4028,6 +4157,53 @@ pub(super) fn supports_sea(chunk: &super::Chunk, x: i32, y: i32, z: i32) -> bool
 
 fn named(name: &str) -> i32 {
     blocks::state_by_name(name).unwrap_or_else(|| panic!("блок {} есть в таблице", name))
+}
+
+#[cfg(test)]
+mod slope_mouth_tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_mouth_columns_agree_across_a_negative_chunk_border() {
+        // Отдельный синтетический сид. Обе стороны входа оказываются
+        // в разных чанках; их запросы по одному требуют проверки каймы.
+        let t = Terrain::new(340378, Style::Vanilla).with_preview(true);
+        let (x, z) = (-149681_i32, -26022);
+        assert_eq!(x.rem_euclid(16), 15);
+        let wide = t.relief_grid(x - 16, z - 16, x + 17, z + 16);
+        for u in [x + 1, x] {
+            let single = t.relief_grid(u, z, u, z);
+            assert_eq!(single.top(u, z), 98);
+            assert_eq!(single.top(u, z), wide.top(u, z));
+            for y in 72..=120 {
+                assert_eq!(single.solid(u, y, z), wide.solid(u, y, z));
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_entrance_does_not_make_a_single_column_pit() {
+        let t = Terrain::new(344409, Style::Vanilla).with_preview(true);
+        let (x,z) = (-49813,-74668);
+        let raw = t.relief_grid_inner(x,z,x,z,false);
+        let guarded = t.relief_grid(x,z,x,z);
+        assert_eq!(raw.top(x,z),109);
+        assert_eq!(guarded.top(x,z),127);
+        let larger = t.relief_grid(x-18,z-18,x+18,z+18);
+        for y in 72..=130 {assert_eq!(guarded.solid(x,y,z),larger.solid(x,y,z));}
+    }
+
+    #[test]
+    fn upper_cave_samples_match_full_grid_across_negative_borders() {
+        let t = Terrain::new(73, Style::Vanilla).with_preview(true);
+        let full = t.cave_grid(-20, -8, 8, 20, 180);
+        for (x,z) in [(-17, -1), (-16, 0), (-15, 5), (0, 15), (4, 16)] {
+            let small = t.cave_grid_from(x, z, x, z, 87, 152);
+            for y in 87..=152 {
+                assert_eq!(small.values(x,y,z),full.values(x,y,z));
+            }
+        }
+    }
 }
 
 #[cfg(all(test, not(seedmap_core)))]

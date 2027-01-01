@@ -1,0 +1,44 @@
+name: Snow ledge 26.3 checks
+on:
+  push:
+    branches: ['feature/snow-ledge-20270101']
+permissions:
+  contents: read
+concurrency:
+  group: snow-ledge-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_BUILD_JOBS: '2'
+      RUST_TEST_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: public-container-button-source
+      - name: Install pinned dependency versions
+        run: |
+          python3 -B tools/fetch-release-lock.py
+          rustup target add wasm32-wasip2
+          cargo build --release --manifest-path plugins-examples/Cargo.toml --target wasm32-wasip2
+      - run: cargo clippy --locked --release --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --release --workspace
+      - run: cargo build --locked --release --bin mcsheriffanya
+      - name: Collect binary for local measurements
+        run: |
+          mkdir ledge-result
+          cp target/release/mcsheriffanya ledge-result/
+          git rev-parse HEAD > ledge-result/revision
+          cd ledge-result
+          sha256sum mcsheriffanya revision > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snow-ledge-${{ github.sha }}
+          path: ledge-result/
+          if-no-files-found: error
+          retention-days: 7

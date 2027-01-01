@@ -110,7 +110,7 @@ impl Router {
             let shape = self.shape(&climate(x, z));
             for layer in 0..layers { nodes.push(self.density(shape, x, y0 + layer * CELL_HEIGHT, z)); }
         } }
-        ReliefGrid { x0, z0, across_z, y0, layers, nodes }
+        ReliefGrid { mouths: None, x0, z0, across_z, y0, layers, nodes }
     }
 
     // 26.3, Noise router: «chunk_surface_level». Это поиск верха по роутеру
